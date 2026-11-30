@@ -6,7 +6,7 @@ SupportPilot handles incoming support tickets from clients and freelancers. It a
 
 The focus is not the demo. It is everything that makes an LLM feature safe to run in production: evals in CI, guardrails, cost control, observability and graceful failure.
 
-> Status: 🚧 in active development. See the [Roadmap](#roadmap).
+> Status: 🚧 in active development.
 
 ---
 
@@ -206,25 +206,3 @@ Each one gets a short ADR in [`docs/decisions`](docs/decisions).
 - **Human approval for write actions.** Accuracy is never 100%. A wrong refund costs far more than a few minutes of a human's time.
 - **Deterministic checks before LLM-as-judge.** They are cheaper, repeatable and do not share the model's blind spots.
 - **.NET for the agent, Python for RAG and evals.** Each language does the part its ecosystem is strongest at.
-
----
-
-## Roadmap
-
-- [ ] Agent loop with tool calling in .NET (Azure OpenAI)
-- [ ] Same agent prototype in Python
-- [ ] RAG service: ingestion, pgvector, hybrid search
-- [ ] Eval harness with 50+ cases, running in CI
-- [ ] MCP server over the marketplace backend
-- [ ] RabbitMQ pipeline with retries and dead-letter queue
-- [ ] Guardrails: prompt injection, tenant isolation, limits
-- [ ] Langfuse tracing and cost per ticket
-- [ ] Human approval flow for write actions
-- [ ] Results table filled from a real eval run
-- [ ] Azure deployment with Bicep
-
----
-
-## License
-
-MIT
