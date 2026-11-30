@@ -6,8 +6,10 @@
 #   docker compose -f infra/docker-compose.yml down    # add -v to also delete the data volumes
 #
 # The credentials below are dev-only defaults. Override them from the environment or a
-# gitignored .env file (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, RABBITMQ_USER,
-# RABBITMQ_PASSWORD). Ports are bound to 127.0.0.1 only.
+# gitignored infra/.env file (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, RABBITMQ_USER,
+# RABBITMQ_PASSWORD). Ports are bound to 127.0.0.1 only. The host ports default to the
+# standard ones and can be changed with POSTGRES_PORT, RABBITMQ_PORT and
+# RABBITMQ_MANAGEMENT_PORT, for example when 5432 is already taken. See infra/.env.example.
 
 services:
   postgres:
@@ -17,7 +19,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supportpilot}
       POSTGRES_DB: ${POSTGRES_DB:-supportpilot}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -34,8 +36,8 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-supportpilot}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-supportpilot}
     ports:
-      - "127.0.0.1:5672:5672"
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:

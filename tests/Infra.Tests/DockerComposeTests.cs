@@ -61,8 +61,31 @@ public class DockerComposeTests
             Assert.StartsWith("127.0.0.1:", port, StringComparison.Ordinal);
         }
 
-        var containerPorts = ports.Select(p => p.Split(':')[^1]).Order().ToArray();
+        var containerPorts = ports.Select(p => p[(p.LastIndexOf(':') + 1)..]).Order().ToArray();
         Assert.Equal(expectedContainerPorts.Order().ToArray(), containerPorts);
+    }
+
+    [Theory]
+    [InlineData("postgres", "POSTGRES_PORT", "5432")]
+    [InlineData("rabbitmq", "RABBITMQ_PORT", "5672")]
+    [InlineData("rabbitmq", "RABBITMQ_MANAGEMENT_PORT", "15672")]
+    public void HostPorts_AreVariablesWithStandardDefaults(string service, string variable, string port)
+    {
+        var ports = Assert.IsType<YamlSequenceNode>(Service(service)["ports"])
+            .Children.Select(n => ((YamlScalarNode)n).Value ?? "").ToArray();
+
+        Assert.Contains($"127.0.0.1:${{{variable}:-{port}}}:{port}", ports);
+    }
+
+    [Theory]
+    [InlineData("POSTGRES_PORT", "5432")]
+    [InlineData("RABBITMQ_PORT", "5672")]
+    [InlineData("RABBITMQ_MANAGEMENT_PORT", "15672")]
+    public void EnvExample_ListsHostPortsWithDefaults(string variable, string port)
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot.Find(), "infra", ".env.example"));
+
+        Assert.Contains($"{variable}={port}", lines);
     }
 
     [Theory]
