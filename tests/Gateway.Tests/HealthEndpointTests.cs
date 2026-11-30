@@ -6,13 +6,13 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace SupportPilot.Gateway.Tests;
 
-public class HealthEndpointTests : IClassFixture<WebApplicationFactory<Program>>
+public class HealthEndpointTests : IClassFixture<GatewayAppFactory>
 {
     private const string SecretDetail = "secret-detail";
 
-    private readonly WebApplicationFactory<Program> _factory;
+    private readonly GatewayAppFactory _factory;
 
-    public HealthEndpointTests(WebApplicationFactory<Program> factory)
+    public HealthEndpointTests(GatewayAppFactory factory)
     {
         _factory = factory;
     }

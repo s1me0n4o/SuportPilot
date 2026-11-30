@@ -13,7 +13,7 @@ using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.Gateway.Tests.Tickets;
 
-public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
+public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
 {
     private const string Tenant = "acme";
     private const string SecretDetail = "secret-detail";
@@ -21,9 +21,9 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
     private const string Body = "My order #42 never arrived.";
     private const string RequesterId = "user-42";
 
-    private readonly WebApplicationFactory<Program> _factory;
+    private readonly GatewayAppFactory _factory;
 
-    public TicketEndpointTests(WebApplicationFactory<Program> factory)
+    public TicketEndpointTests(GatewayAppFactory factory)
     {
         _factory = factory;
     }
