@@ -1,0 +1,53 @@
+# Local development infrastructure for SupportPilot: RabbitMQ and PostgreSQL (with pgvector).
+#
+# Run from the repo root:
+#   docker compose -f infra/docker-compose.yml up -d
+#   docker compose -f infra/docker-compose.yml ps      # wait until both are "healthy"
+#   docker compose -f infra/docker-compose.yml down    # add -v to also delete the data volumes
+#
+# The credentials below are dev-only defaults. Override them from the environment or a
+# gitignored infra/.env file (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, RABBITMQ_USER,
+# RABBITMQ_PASSWORD). Ports are bound to 127.0.0.1 only. The host ports default to the
+# standard ones and can be changed with POSTGRES_PORT, RABBITMQ_PORT and
+# RABBITMQ_MANAGEMENT_PORT, for example when 5432 is already taken. See infra/.env.example.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-supportpilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supportpilot}
+      POSTGRES_DB: ${POSTGRES_DB:-supportpilot}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-supportpilot}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-supportpilot}
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  postgres-data: {}
+  rabbitmq-data: {}
