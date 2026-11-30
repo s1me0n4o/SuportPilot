@@ -58,6 +58,12 @@ public class TicketContractTests
     }
 
     [Fact]
+    public void DeadLetterQueueName()
+    {
+        Assert.Equal("supportpilot.tickets.submitted.dead-letter", TicketQueues.DeadLetter);
+    }
+
+    [Fact]
     public void TicketStatus_Pending_IsStoredByName()
     {
         Assert.Equal("Pending", TicketStatus.Pending.ToString());
