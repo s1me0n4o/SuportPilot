@@ -1,5 +1,7 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using RabbitMQ.Client;
+using SupportPilot.Database;
 using SupportPilot.Gateway.Tickets;
 using SupportPilot.Shared.Tickets;
 
@@ -9,6 +11,8 @@ namespace SupportPilot.Gateway.Tests.Tickets;
 /// Opt-in tests against the real PostgreSQL and RabbitMQ from infra/docker-compose.yml.
 /// Run with SUPPORTPILOT_INTEGRATION_TESTS=1; override the connection strings with
 /// ConnectionStrings__Postgres / ConnectionStrings__RabbitMq (for example when POSTGRES_PORT=55432).
+/// The PostgreSQL tests work in a temporary schema (through the connection's search_path) that they
+/// drop afterwards, so they never touch the dev tables in public and can start without a schema.
 /// </summary>
 public class TicketInfrastructureIntegrationTests
 {
@@ -24,25 +28,30 @@ public class TicketInfrastructureIntegrationTests
     public async Task PostgresStore_AddsPendingRow()
     {
         SkipUnlessOptedIn();
-        await using var dataSource = NpgsqlDataSource.Create(ConnectionString("Postgres", DefaultPostgres));
+        await using var schema = await TempSchema.CreateAsync();
         var ticket = NewTicket();
         var second = NewTicket();
 
-        try
-        {
-            // First store creates the table; a fresh store finds it already there.
-            await new PostgresTicketStore(dataSource).AddAsync(ticket, Ct);
-            await new PostgresTicketStore(dataSource).AddAsync(second, Ct);
+        await new PostgresMigrationRunner(schema.DataSource, MigrationCatalog.Embedded, NullLogger<PostgresMigrationRunner>.Instance)
+            .MigrateAsync(Ct);
+        await new PostgresTicketStore(schema.DataSource).AddAsync(ticket, Ct);
+        await new PostgresTicketStore(schema.DataSource).AddAsync(second, Ct);
 
-            Assert.Equal(ticket, await ReadTicketAsync(dataSource, ticket.Id));
-            Assert.Equal(second, await ReadTicketAsync(dataSource, second.Id));
-        }
-        finally
-        {
-            await using var delete = dataSource.CreateCommand("DELETE FROM tickets WHERE id = ANY($1)");
-            delete.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = [ticket.Id, second.Id] });
-            await delete.ExecuteNonQueryAsync(CancellationToken.None);
-        }
+        Assert.Equal(ticket, await ReadTicketAsync(schema.DataSource, ticket.Id));
+        Assert.Equal(second, await ReadTicketAsync(schema.DataSource, second.Id));
+    }
+
+    [Fact]
+    public async Task PostgresStore_WithoutMigrations_Fails()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+
+        var exception = await Assert.ThrowsAsync<PostgresException>(() =>
+            new PostgresTicketStore(schema.DataSource).AddAsync(NewTicket(), Ct));
+
+        Assert.Equal(PostgresErrorCodes.UndefinedTable, exception.SqlState);
+        Assert.Equal("42P01", exception.SqlState);
     }
 
     [Fact]
@@ -136,5 +145,45 @@ public class TicketInfrastructureIntegrationTests
             reader.GetString(4),
             Enum.Parse<TicketStatus>(reader.GetString(5)),
             reader.GetFieldValue<DateTimeOffset>(6));
+    }
+
+    private sealed class TempSchema : IAsyncDisposable
+    {
+        private readonly NpgsqlDataSource _admin;
+        private readonly string _name;
+
+        private TempSchema(NpgsqlDataSource admin, string name, NpgsqlDataSource dataSource)
+        {
+            _admin = admin;
+            _name = name;
+            DataSource = dataSource;
+        }
+
+        public NpgsqlDataSource DataSource { get; }
+
+        public static async Task<TempSchema> CreateAsync()
+        {
+            var connectionString = ConnectionString("Postgres", DefaultPostgres);
+            var admin = NpgsqlDataSource.Create(connectionString);
+            var name = $"gw_test_{Guid.NewGuid():N}";
+            await using (var create = admin.CreateCommand($"CREATE SCHEMA {name}"))
+            {
+                await create.ExecuteNonQueryAsync(Ct);
+            }
+
+            var builder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = name };
+            return new TempSchema(admin, name, NpgsqlDataSource.Create(builder.ConnectionString));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await DataSource.DisposeAsync();
+            await using (var drop = _admin.CreateCommand($"DROP SCHEMA IF EXISTS {_name} CASCADE"))
+            {
+                await drop.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+
+            await _admin.DisposeAsync();
+        }
     }
 }

@@ -189,6 +189,14 @@ cp .env.example .env          # add your Azure OpenAI endpoint and key
 docker compose -f infra/docker-compose.yml up -d
 ```
 
+Database migrations (`src/Database/Migrations/NNNN_name.sql`) apply automatically when the Gateway starts in Development. Anywhere else, apply them explicitly before starting the services:
+
+```bash
+dotnet run --project src/Gateway -- migrate
+```
+
+Configuration: `Database:MigrateOnStartup` (default `false`, `true` in Development) and `Database:MigrationTimeout` (default `00:01:00`, including the wait for another service that is migrating).
+
 Run the evals locally:
 
 ```bash
