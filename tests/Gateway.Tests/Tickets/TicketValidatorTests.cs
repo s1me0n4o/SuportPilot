@@ -135,6 +135,52 @@ public class TicketValidatorTests
         AssertValidity(errors, "requesterId", valid);
     }
 
+    [Theory]
+    [InlineData("\0")]
+    [InlineData("before\0after")]
+    [InlineData("trailing\0")]
+    public void Validate_SubjectWithNul_ReportsSubjectError(string subject)
+    {
+        var errors = TicketValidator.Validate(Tenant, Valid with { Subject = subject });
+
+        AssertValidity(errors, "subject", valid: false);
+    }
+
+    [Theory]
+    [InlineData("\0")]
+    [InlineData("before\0after")]
+    [InlineData("line one\n\0line two")]
+    public void Validate_BodyWithNul_ReportsBodyError(string body)
+    {
+        var errors = TicketValidator.Validate(Tenant, Valid with { Body = body });
+
+        AssertValidity(errors, "body", valid: false);
+    }
+
+    [Fact]
+    public void Validate_RequesterIdWithNul_ReportsRequesterIdError()
+    {
+        var errors = TicketValidator.Validate(Tenant, Valid with { RequesterId = "user\0" + "42" });
+
+        AssertValidity(errors, "requesterId", valid: false);
+    }
+
+    [Fact]
+    public void Validate_TenantWithNul_ReportsHeaderError()
+    {
+        var errors = TicketValidator.Validate("acme\0", Valid);
+
+        AssertValidity(errors, TenantKey, valid: false);
+    }
+
+    [Fact]
+    public void Validate_TabsAndNewlines_AreAccepted()
+    {
+        var request = Valid with { Subject = "tab\there", Body = "line one\r\nline two\tend" };
+
+        Assert.Empty(TicketValidator.Validate(Tenant, request));
+    }
+
     [Fact]
     public void Validate_ValuesAreNotTrimmed()
     {

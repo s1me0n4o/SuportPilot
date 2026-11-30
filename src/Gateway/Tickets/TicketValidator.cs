@@ -61,6 +61,11 @@ public static partial class TicketValidator
         {
             errors[key] = [$"The {key} field must be at most {maxLength} characters."];
         }
+        else if (value.Contains('\0'))
+        {
+            // PostgreSQL text cannot store NUL, so reject it here instead of failing in the store.
+            errors[key] = [$"The {key} field must not contain NUL characters."];
+        }
     }
 
     // \z rather than $: $ also matches before a trailing newline.
