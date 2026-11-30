@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using SupportPilot.Shared.Tickets;
 
@@ -13,7 +14,9 @@ public static partial class TicketEndpoints
 
     public static IEndpointRouteBuilder MapTicketEndpoints(this IEndpointRouteBuilder app)
     {
-        app.MapPost(Path, SubmitAsync);
+        var maxRequestBodySize = app.ServiceProvider.GetRequiredService<IOptions<TicketOptions>>().Value.MaxRequestBodySize;
+        app.MapPost(Path, SubmitAsync)
+            .WithMetadata(new RequestSizeLimitAttribute(maxRequestBodySize));
         return app;
     }
 

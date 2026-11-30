@@ -158,6 +158,9 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
     [InlineData("requesterId", null)]
     [InlineData("requesterId", 101)]
     [InlineData("requesterId", "user 42")]
+    [InlineData("subject", "bad\0subject")]
+    [InlineData("body", "bad\0body")]
+    [InlineData("requesterId", "user\0")]
     public async Task Post_InvalidField_Returns400AndCallsNothing(string field, object? value)
     {
         var store = new FakeTicketStore();
@@ -194,6 +197,60 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.Single(store.Tickets);
+    }
+
+    [Fact]
+    public async Task Post_OversizedBodyWithContentLength_Returns413AndCallsNothing()
+    {
+        var json = JsonSerializer.Serialize(OversizedBody());
+
+        await AssertRejectedAsync(new StringContent(json, Encoding.UTF8, "application/json"), HttpStatusCode.RequestEntityTooLarge);
+    }
+
+    [Fact]
+    public async Task Post_OversizedBodyWithoutContentLength_Returns413AndCallsNothing()
+    {
+        var content = new StreamContent(new UnknownLengthStream(JsonSerializer.SerializeToUtf8Bytes(OversizedBody())));
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+
+        await AssertRejectedAsync(content, HttpStatusCode.RequestEntityTooLarge);
+    }
+
+    [Fact]
+    public async Task Post_MaxLengthFieldsFullyEscaped_FitUnderDefaultLimit()
+    {
+        var store = new FakeTicketStore();
+        using var client = CreateClient(store, new FakeTicketPublisher());
+        var body = ValidBody();
+        body["subject"] = new string('é', 200);
+        body["body"] = new string('é', 10_000);
+        body["requesterId"] = new string('r', 100);
+        var json = JsonSerializer.Serialize(body);
+        Assert.Contains("\\u00E9", json);
+        Assert.True(Encoding.UTF8.GetByteCount(json) > 60_000);
+
+        using var response = await SendAsync(client, new StringContent(json, Encoding.UTF8, "application/json"), [Tenant]);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Single(store.Tickets);
+    }
+
+    [Fact]
+    public async Task Post_ConfiguredSizeLimit_IsApplied()
+    {
+        var store = new FakeTicketStore();
+        var publisher = new FakeTicketPublisher();
+        using var client = CreateClient(store, publisher, maxRequestBodySize: 200);
+        var large = ValidBody();
+        large["body"] = new string('b', 300);
+
+        using var small = await PostAsync(client, ValidBody());
+        using var tooLarge = await SendAsync(client, new StringContent(JsonSerializer.Serialize(large), Encoding.UTF8, "application/json"), [Tenant]);
+
+        Assert.Equal(HttpStatusCode.Accepted, small.StatusCode);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, tooLarge.StatusCode);
+        Assert.Single(store.Tickets);
+        Assert.Single(publisher.Messages);
     }
 
     [Fact]
@@ -303,6 +360,7 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
         Assert.IsType<RabbitMqTicketPublisher>(services.GetRequiredService<ITicketPublisher>());
         Assert.Same(TimeProvider.System, services.GetRequiredService<TimeProvider>());
         Assert.Equal(TimeSpan.FromSeconds(5), services.GetRequiredService<IOptions<TicketOptions>>().Value.DependencyTimeout);
+        Assert.Equal(64 * 1024, services.GetRequiredService<IOptions<TicketOptions>>().Value.MaxRequestBodySize);
     }
 
     [Fact]
@@ -314,7 +372,22 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
         Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
     }
 
-    private HttpClient CreateClient(FakeTicketStore store, FakeTicketPublisher publisher, TimeSpan? dependencyTimeout = null)
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    public void Startup_NonPositiveMaxRequestBodySize_Fails(string value)
+    {
+        using var factory = _factory.WithWebHostBuilder(builder =>
+            builder.UseSetting("Tickets:MaxRequestBodySize", value));
+
+        Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+    }
+
+    private HttpClient CreateClient(
+        FakeTicketStore store,
+        FakeTicketPublisher publisher,
+        TimeSpan? dependencyTimeout = null,
+        long? maxRequestBodySize = null)
     {
         return _factory
             .WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
@@ -325,8 +398,22 @@ public class TicketEndpointTests : IClassFixture<WebApplicationFactory<Program>>
                 {
                     services.Configure<TicketOptions>(options => options.DependencyTimeout = timeout);
                 }
+
+                if (maxRequestBodySize is { } size)
+                {
+                    services.Configure<TicketOptions>(options => options.MaxRequestBodySize = size);
+                }
             }))
             .CreateClient();
+    }
+
+    // Well over the 64 KB default; the body field alone also breaks the 10,000-character rule,
+    // so a 413 (not a 400) shows the size limit ran before validation.
+    private static Dictionary<string, object?> OversizedBody()
+    {
+        var body = ValidBody();
+        body["body"] = new string('b', 70_000);
+        return body;
     }
 
     private static Dictionary<string, object?> ValidBody() => new()

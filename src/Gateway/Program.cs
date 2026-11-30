@@ -7,6 +7,7 @@ builder.Services.AddTickets(builder.Configuration);
 
 var app = builder.Build();
 
+app.UseMiddleware<RequestBodySizeLimitMiddleware>();
 app.MapHealthChecks(HealthEndpoints.Path);
 app.MapTicketEndpoints();
 

@@ -17,6 +17,7 @@ public static class TicketServiceCollectionExtensions
         services.AddOptions<TicketOptions>()
             .Bind(configuration.GetSection(TicketOptions.SectionName))
             .Validate(options => options.DependencyTimeout > TimeSpan.Zero, "Tickets:DependencyTimeout must be positive.")
+            .Validate(options => options.MaxRequestBodySize > 0, "Tickets:MaxRequestBodySize must be positive.")
             .ValidateOnStart();
 
         services.AddSingleton(sp => NpgsqlDataSource.Create(
