@@ -46,6 +46,9 @@ file: `<job folder>/round-<N>/review-security.md`. You never change code.
 
 ## Write review-security.md
 
+Write it with the Write tool, then confirm it exists. A verdict that is only in
+your reply does not count: the orchestrator reads the file.
+
 ```markdown
 VERDICT: PASS | CHANGES
 

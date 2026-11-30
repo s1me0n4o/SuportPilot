@@ -122,9 +122,12 @@ bash factory/gate.sh <worktree> <job>/round-<N>/gate.md
 2. Spawn this job's reviewers **in one message**, so they run in parallel, each
    with `<paths> Review round <N>.`
 3. **WAIT FOR ALL.** As each finishes, read the first line of its file
-   (`VERDICT: PASS` / `VERDICT: CHANGES`) and write it to job.json. If a reviewer
-   ends without its file or with a bad first line, stop and tell the user.
-4. Decide:
+   (`VERDICT: PASS` / `VERDICT: CHANGES`) and write it to job.json. The verdict
+   comes from the FILE, never from the agent's reply: a reply that states a
+   verdict without the file is a missing review. If a reviewer ends without its
+   file or with a bad first line, stop and tell the user.
+4. Before deciding, `ls <job>/round-<N>/` and confirm every expected
+   `review-*.md` is there. Spawn nothing else until it is. Then decide:
    - **All PASS** → **Decision**.
    - **Any CHANGES, N < MAX_ROUNDS** → **Build** round N+1.
    - **Any CHANGES, N = MAX_ROUNDS** → write `decision.md`:

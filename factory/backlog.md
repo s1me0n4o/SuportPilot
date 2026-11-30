@@ -6,7 +6,7 @@ enough for one builder, with a clear outcome. The milestones are in
 
 ## M0 — Skeleton
 
-- [ ] Solution skeleton: .NET solution with Gateway, AgentWorker, McpServer and Shared projects, an xUnit test project for each, and a Python rag package with a pytest test, so factory/checks.sh builds and tests everything
+- [x] Solution skeleton: .NET solution with Gateway, AgentWorker, McpServer and Shared projects, an xUnit test project for each, and a Python rag package with a pytest test, so factory/checks.sh builds and tests everything → 001-solution-skeleton
 
 ## M1 — Walking skeleton
 

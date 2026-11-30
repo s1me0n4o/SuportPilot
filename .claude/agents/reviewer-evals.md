@@ -40,6 +40,9 @@ system behaves well with a real model. Both are needed for an llm job.
 
 ## Write review-evals.md
 
+Write it with the Write tool, then confirm it exists. A verdict that is only in
+your reply does not count: the orchestrator reads the file.
+
 ```markdown
 VERDICT: PASS | CHANGES
 
