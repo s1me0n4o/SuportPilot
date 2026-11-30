@@ -21,7 +21,7 @@
 ## Validation
 
 - Run all checks: `bash factory/checks.sh .` — builds and tests the .NET solution and every `python/*` package with a `tests/` folder.
-- A fresh checkout needs no setup yet. When the solution exists, add its setup steps here (restore, Python venv).
+- Setup: the .NET 9 SDK (NuGet restore happens in `dotnet build`) and Python 3.12+ with `pytest` installed (`python -m pip install pytest`). Then run `bash factory/checks.sh .`.
 
 ## Factory
 
