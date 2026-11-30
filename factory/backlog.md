@@ -11,9 +11,11 @@ enough for one builder, with a clear outcome. The milestones are in
 ## M1 — Walking skeleton
 
 - [x] docker-compose with RabbitMQ and PostgreSQL, plus a health check endpoint on the Gateway → 003-compose-health-check
-- [ ] Gateway: POST /tickets accepts a ticket for a tenant, validates it, stores it as Pending in PostgreSQL and publishes it to RabbitMQ
+- [x] Gateway: POST /tickets accepts a ticket for a tenant, validates it, stores it as Pending in PostgreSQL and publishes it to RabbitMQ → 004-gateway-post-tickets
 - [ ] AgentWorker: consume tickets from RabbitMQ with retries and a dead-letter queue
+- [ ] Database migrations: replace the runtime CREATE TABLE IF NOT EXISTS for tickets with versioned migrations that run on startup or from a command
 - [ ] AgentWorker: answer a ticket with one model call through Microsoft.Extensions.AI (provider from config) and store the answer; GET /tickets/{id} returns status and answer
+- [ ] Authentication: per-tenant API keys on the Gateway; the tenant comes from the authenticated key instead of the trusted X-Tenant-Id header, and a key can only read and create its own tenant's tickets
 
 ## M2 — Agent with tools
 
@@ -35,3 +37,4 @@ enough for one builder, with a clear outcome. The milestones are in
 - [ ] McpServer: issue_refund tool gated by human approval, with approve and reject endpoints
 - [ ] Observability: OpenTelemetry traces and cost per ticket in Langfuse
 - [ ] AgentWorker: fall back to the secondary provider (Azure OpenAI) when the primary (Claude) fails
+- [ ] Gateway: transactional outbox so a ticket stored as Pending is always published, even when RabbitMQ was down at submit time
