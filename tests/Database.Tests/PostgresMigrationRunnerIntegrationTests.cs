@@ -1,0 +1,234 @@
+using System.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+
+namespace SupportPilot.Database.Tests;
+
+/// <summary>
+/// Opt-in tests against the real PostgreSQL from infra/docker-compose.yml. Run with
+/// SUPPORTPILOT_INTEGRATION_TESTS=1. The connection string is ConnectionStrings__Postgres if set,
+/// otherwise the compose default on POSTGRES_PORT (default 5432). Each test works in its own
+/// temporary schema (through the connection's search_path) and drops it afterwards; public is never touched.
+/// </summary>
+public class PostgresMigrationRunnerIntegrationTests
+{
+    private const string OptInVariable = "SUPPORTPILOT_INTEGRATION_TESTS";
+    private const string SkipReason = "Integration tests run only with " + OptInVariable + "=1 and infra/docker-compose.yml up.";
+
+    // The DDL PostgresTicketStore ran at runtime in job 004, copied verbatim.
+    private const string Job004SchemaSql = """
+        CREATE TABLE IF NOT EXISTS tickets (
+            id           uuid        PRIMARY KEY,
+            tenant_id    text        NOT NULL,
+            requester_id text        NOT NULL,
+            subject      text        NOT NULL,
+            body         text        NOT NULL,
+            status       text        NOT NULL,
+            created_at   timestamptz NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_tickets_tenant_id ON tickets (tenant_id);
+        """;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task FreshSchema_AppliesThenIsIdempotent()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+
+        var first = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+        var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
+        var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        var applied = Assert.Single(first);
+        Assert.Equal((1, "create_tickets"), (applied.Version, applied.Name));
+        Assert.Empty(second);
+        Assert.Equal([(1, "create_tickets")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
+        Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
+        Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
+        Assert.True(await ExistsAsync(schema.DataSource, PostgresMigrationRunner.JournalTable));
+    }
+
+    [Fact]
+    public async Task ExistingJob004Schema_IsAdoptedWithoutDataLoss()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await ExecuteAsync(schema.DataSource, Job004SchemaSql);
+        var id = Guid.CreateVersion7();
+        await using (var insert = schema.DataSource.CreateCommand(
+            "INSERT INTO tickets (id, tenant_id, requester_id, subject, body, status, created_at) VALUES ($1, 'acme', 'user-42', 's', 'b', 'Pending', now())"))
+        {
+            insert.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await insert.ExecuteNonQueryAsync(Ct);
+        }
+
+        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        Assert.Equal([1], applied.Select(migration => migration.Version));
+        Assert.Equal([(1, "create_tickets")], (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
+        await using var read = schema.DataSource.CreateCommand("SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme'");
+        read.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+        Assert.Equal(1L, await read.ExecuteScalarAsync(Ct));
+    }
+
+    [Fact]
+    public async Task ConcurrentRunners_ApplyOnce()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await using var firstSource = NpgsqlDataSource.Create(schema.ConnectionString);
+        await using var secondSource = NpgsqlDataSource.Create(schema.ConnectionString);
+
+        var results = await Task.WhenAll(
+            Task.Run(() => NewRunner(firstSource, MigrationCatalog.Embedded).MigrateAsync(Ct), Ct),
+            Task.Run(() => NewRunner(secondSource, MigrationCatalog.Embedded).MigrateAsync(Ct), Ct));
+
+        Assert.Equal(1, results.Count(result => result.Any(migration => migration.Version == 1)));
+        Assert.Equal(1, results.Count(result => result.Count == 0));
+        var journal = await ReadJournalAsync(schema.DataSource);
+        Assert.Equal(MigrationCatalog.Embedded.Select(migration => migration.Version), journal.Select(row => row.Version));
+    }
+
+    [Fact]
+    public async Task FailingMigration_RollsBackEverythingAndReleasesLock()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var broken = MigrationCatalog.Parse(
+        [
+            new("0001_create_tickets.sql", MigrationCatalog.Embedded[0].Sql),
+            new("0002_broken.sql", "THIS IS NOT SQL"),
+        ]);
+
+        await Assert.ThrowsAsync<PostgresException>(() => NewRunner(schema.DataSource, broken).MigrateAsync(Ct));
+
+        Assert.False(await ExistsAsync(schema.DataSource, "tickets"));
+        Assert.False(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
+        Assert.False(await ExistsAsync(schema.DataSource, PostgresMigrationRunner.JournalTable));
+
+        // The advisory lock went with the rolled-back transaction: a new run does not wait for it.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var stopwatch = Stopwatch.StartNew();
+        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
+        stopwatch.Stop();
+
+        Assert.Equal([1], applied.Select(migration => migration.Version));
+        Assert.Equal([1], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task Cancellation_WhileWaitingForTheLock_Stops()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await using var holder = await schema.DataSource.OpenConnectionAsync(Ct);
+        await using var holding = await holder.BeginTransactionAsync(Ct);
+        await using (var takeLock = new NpgsqlCommand("SELECT pg_advisory_xact_lock($1)", holder, holding))
+        {
+            takeLock.Parameters.Add(new NpgsqlParameter<long> { TypedValue = PostgresMigrationRunner.AdvisoryLockKey });
+            await takeLock.ExecuteNonQueryAsync(Ct);
+        }
+
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cancel.CancelAfter(TimeSpan.FromMilliseconds(300));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(cancel.Token));
+
+        await holding.RollbackAsync(Ct);
+        Assert.False(await ExistsAsync(schema.DataSource, PostgresMigrationRunner.JournalTable));
+    }
+
+    private static void SkipUnlessOptedIn() =>
+        Assert.SkipUnless(Environment.GetEnvironmentVariable(OptInVariable) == "1", SkipReason);
+
+    private static PostgresMigrationRunner NewRunner(NpgsqlDataSource dataSource, IReadOnlyList<Migration> migrations) =>
+        new(dataSource, migrations, NullLogger<PostgresMigrationRunner>.Instance);
+
+    private static async Task ExecuteAsync(NpgsqlDataSource dataSource, string sql)
+    {
+        await using var command = dataSource.CreateCommand(sql);
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    // Resolves the name through the search_path, so it only finds objects in the test's schema.
+    private static async Task<bool> ExistsAsync(NpgsqlDataSource dataSource, string relation)
+    {
+        await using var command = dataSource.CreateCommand("SELECT to_regclass($1) IS NOT NULL");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = relation });
+        return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static async Task<List<(int Version, string Name, DateTimeOffset AppliedAt)>> ReadJournalAsync(NpgsqlDataSource dataSource)
+    {
+        await using var command = dataSource.CreateCommand($"SELECT version, name, applied_at FROM {PostgresMigrationRunner.JournalTable} ORDER BY version");
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var rows = new List<(int, string, DateTimeOffset)>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add((reader.GetInt32(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2)));
+        }
+
+        return rows;
+    }
+
+    private sealed class TempSchema : IAsyncDisposable
+    {
+        private readonly NpgsqlDataSource _admin;
+        private readonly string _name;
+
+        private TempSchema(NpgsqlDataSource admin, string name, string connectionString)
+        {
+            _admin = admin;
+            _name = name;
+            ConnectionString = connectionString;
+            DataSource = NpgsqlDataSource.Create(connectionString);
+        }
+
+        public string ConnectionString { get; }
+
+        public NpgsqlDataSource DataSource { get; }
+
+        public static async Task<TempSchema> CreateAsync()
+        {
+            var baseConnectionString = BaseConnectionString();
+            var admin = NpgsqlDataSource.Create(baseConnectionString);
+            var name = $"mig_test_{Guid.NewGuid():N}";
+            await using (var create = admin.CreateCommand($"CREATE SCHEMA {name}"))
+            {
+                await create.ExecuteNonQueryAsync(Ct);
+            }
+
+            var builder = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = name };
+            return new TempSchema(admin, name, builder.ConnectionString);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await DataSource.DisposeAsync();
+            await using (var drop = _admin.CreateCommand($"DROP SCHEMA IF EXISTS {_name} CASCADE"))
+            {
+                await drop.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+
+            await _admin.DisposeAsync();
+        }
+
+        private static string BaseConnectionString()
+        {
+            var configured = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return configured;
+            }
+
+            var port = Environment.GetEnvironmentVariable("POSTGRES_PORT");
+            return $"Host=localhost;Port={(string.IsNullOrWhiteSpace(port) ? "5432" : port)};Database=supportpilot;Username=supportpilot;Password=supportpilot";
+        }
+    }
+}
