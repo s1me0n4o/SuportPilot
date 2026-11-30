@@ -1,0 +1,18 @@
+# Factory runtime state (job folders are local to the machine running the factory)
+/factory/jobs/
+
+# .NET
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Secrets
+.env
