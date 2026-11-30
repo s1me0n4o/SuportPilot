@@ -10,7 +10,7 @@ enough for one builder, with a clear outcome. The milestones are in
 
 ## M1 — Walking skeleton
 
-- [ ] docker-compose with RabbitMQ and PostgreSQL, plus a health check endpoint on the Gateway
+- [x] docker-compose with RabbitMQ and PostgreSQL, plus a health check endpoint on the Gateway → 003-compose-health-check
 - [ ] Gateway: POST /tickets accepts a ticket for a tenant, validates it, stores it as Pending in PostgreSQL and publishes it to RabbitMQ
 - [ ] AgentWorker: consume tickets from RabbitMQ with retries and a dead-letter queue
 - [ ] AgentWorker: answer a ticket with one model call through Microsoft.Extensions.AI (provider from config) and store the answer; GET /tickets/{id} returns status and answer
