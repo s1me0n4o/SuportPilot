@@ -168,6 +168,8 @@ supportpilot/
 │   ├── docker-compose.yml
 │   └── bicep/              # Azure deployment
 ├── .github/workflows/      # Build, test, evals
+├── .claude/                # Factory orchestrator and agents
+├── factory/                # Gate, checks and backlog
 └── docs/
     └── decisions/          # Architecture decision records
 ```
@@ -206,3 +208,29 @@ Each one gets a short ADR in [`docs/decisions`](docs/decisions).
 - **Human approval for write actions.** Accuracy is never 100%. A wrong refund costs far more than a few minutes of a human's time.
 - **Deterministic checks before LLM-as-judge.** They are cheaper, repeatable and do not share the model's blind spots.
 - **.NET for the agent, Python for RAG and evals.** Each language does the part its ecosystem is strongest at.
+
+---
+
+## How this project is built
+
+Features are built by a small **software factory** of Claude Code agents. The agents write the code; scripts, tests, reviewers and a human decide what gets in.
+
+```mermaid
+flowchart LR
+    F[Feature] --> S[Spec writer]
+    S --> B[Builder]
+    B --> G{"Gate<br/>build + tests"}
+    G -->|fail| B
+    G -->|pass| R["Reviewers in parallel<br/>code · tests · security · evals"]
+    R -->|changes| B
+    R -->|all pass| A[Approver]
+    A --> H["Human review<br/>merge + push"]
+```
+
+- **Spec first.** Every feature starts as a spec whose acceptance criteria each name the test that proves them.
+- **Tests are not optional.** The builder ships tests with the code. A dedicated reviewer checks that every criterion has a real test, failure paths are covered, and no test was weakened or skipped.
+- **Scripts decide whether it works.** A deterministic gate builds the solution and runs every test before any reviewer is spent. The gate runs from `main`, so a branch cannot change the checks it is judged by.
+- **Reviewers decide whether it is good.** Code and tests are always reviewed. Security review (including the OWASP Top 10 for LLM apps) and eval review join when a feature touches security or model behaviour.
+- **Nothing reaches `main` without a human.** Each job ends on its own branch with a decision and a review guide. I review, merge and push every change myself.
+
+The factory lives in [`.claude/`](.claude) and [`factory/`](factory). The upcoming work is in [`factory/backlog.md`](factory/backlog.md).
