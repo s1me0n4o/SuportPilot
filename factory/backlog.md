@@ -26,8 +26,8 @@ enough for one builder, with a clear outcome. The milestones are in
 ## M3 — Knowledge and quality
 
 - [x] RAG: sample policy documents and ingestion into pgvector with chunking and embeddings → 012-rag-policy-ingestion
-- [ ] RAG: hybrid search (BM25 + vector) endpoint that returns chunks with citations
-- [ ] AgentWorker: retrieve policies through the RAG service and answer with citations
+- [x] RAG: hybrid search (BM25 + vector) endpoint that returns chunks with citations; every query is scoped to one tenant (only that tenant's chunks can be returned), and returned chunk text is marked as untrusted data for the caller to delimit → 013-rag-hybrid-search
+- [ ] AgentWorker: retrieve policies through the RAG service and answer with citations; `tenant_id` for the search comes from the stored ticket, never from model output; retrieved chunks are delimited like tool results; when no chunk is a confident match the agent escalates instead of answering (the raw RRF score is not a confidence)
 - [ ] Evals: harness with 50+ golden cases by category and deterministic checks, runnable with pytest
 - [ ] CI: GitHub Actions running factory/checks.sh on every PR, and evals on manual trigger
 
@@ -40,3 +40,4 @@ enough for one builder, with a clear outcome. The milestones are in
 - [ ] Gateway: transactional outbox so a ticket stored as Pending is always published, even when RabbitMQ was down at submit time
 - [ ] AgentWorker hardening (job 011 security notes): neutralize any `<ticket`/`<tool_result` opening prefix even without a closing `>` or with `<` in its attributes; cap tool result text with a truncation marker so one result can't overshoot the token budget; filter McpServer stderr logging above Debug outside Development; document absolute paths for `McpServer:Command` and its dll; replace the shell denylist with an allowlist of expected executables; catch `Win32Exception` from `Kill` so it doesn't mask the startup error
 - [ ] Database: migration checksums (fail on startup when an applied migration file was changed) and a separate database role for migrations, so the services run with a role that can't change the schema
+- [ ] RAG hardening (job 012/013 security notes): refuse HTTP redirects in the Voyage client so the bearer token is never forwarded; keep the original error when `rollback()` fails; cap documents per tenant at ingestion; return 400 `invalid_request` for deeply nested JSON (`RecursionError`) instead of a 500; 10 s timeout for query embeddings; replace the shared `RAG_SERVICE_TOKEN` with per-tenant tokens or a signed tenant claim before the service runs beyond localhost
