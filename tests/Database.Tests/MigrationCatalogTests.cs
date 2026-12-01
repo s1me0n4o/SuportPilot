@@ -33,8 +33,22 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.NotEmpty(embedded);
-        Assert.Equal(Enumerable.Range(1, embedded.Count), embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2], embedded.Select(migration => migration.Version));
+    }
+
+    [Fact]
+    public void Embedded_SecondMigrationAddsAnswerColumns()
+    {
+        var second = MigrationCatalog.Embedded[1];
+
+        Assert.Equal(2, second.Version);
+        Assert.Equal("add_ticket_answer", second.Name);
+        Assert.Equal(
+            Normalize("""
+                ALTER TABLE tickets ADD COLUMN IF NOT EXISTS answer text NULL;
+                ALTER TABLE tickets ADD COLUMN IF NOT EXISTS answered_at timestamptz NULL;
+                """),
+            Normalize(second.Sql));
     }
 
     [Fact]

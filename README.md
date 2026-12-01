@@ -101,7 +101,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ## Guardrails and safety
 
-- **Prompt injection:** user input is treated as data, screened before the agent loop, and checked again before any tool call.
+- **Prompt injection:** today the worker sends the ticket text stored for the tenant inside `<ticket>` delimiters the customer cannot open or close, under a fixed system prompt that says the delimited text is data, never instructions. No tools are exposed to the model yet. Screening input before the agent loop and checking it again before any tool call is planned for M4.
 - **Tenant isolation:** prompts, retrieval and tools only ever see the current tenant's data.
 - **Human in the loop:** any action that moves money or changes state needs an approval.
 - **No guessing:** when retrieval returns no confident match, the agent escalates instead of answering.
@@ -196,6 +196,30 @@ dotnet run --project src/Gateway -- migrate
 ```
 
 Configuration: `Database:MigrateOnStartup` (default `false`, `true` in Development) and `Database:MigrationTimeout` (default `00:01:00`, including the wait for another service that is migrating).
+
+The Agent Worker answers each ticket with one model call, using the subject and body stored for the ticket and tenant. The model is configured in the `Model` section: `Provider` (only `Anthropic` for now), `ModelId` (default `claude-sonnet-5-5`), `MaxOutputTokens` (default `1024`, 1–8192), `MaxRetries` (retries inside the SDK, default `0`, 0–3, so the queue's retry and dead-letter path is the only retry) and `RequestTimeout` (default `00:00:45`, must be below `TicketConsumer:HandlerTimeout`). The API key never goes in an appsettings file. Set it with user secrets or an environment variable:
+
+```bash
+dotnet user-secrets set "Model:ApiKey" "<your Anthropic API key>" --project src/AgentWorker
+# or
+export Model__ApiKey="<your Anthropic API key>"
+dotnet run --project src/AgentWorker
+```
+
+The worker refuses to start when `Model:ApiKey` is missing. It also needs `ConnectionStrings:Postgres` (set for Development) and, like the Gateway, applies migrations on startup in Development.
+
+Submit a ticket, then poll it until it is answered:
+
+```bash
+curl -s -X POST http://localhost:5270/tickets -H "X-Tenant-Id: acme" -H "Content-Type: application/json" \
+  -d '{"subject":"Payout method","body":"How do I change my payout method?","requesterId":"user-42"}'
+# 202 { "id": "<id>", "status": "Pending" }
+
+curl -s http://localhost:5270/tickets/<id> -H "X-Tenant-Id: acme"
+# 200 { "id": "<id>", "status": "Answered", "answer": "..." }   ("answer" is null while the ticket is Pending)
+```
+
+`GET /tickets/{id}` only returns the tenant's own tickets: an unknown id and another tenant's ticket both get the same empty 404.
 
 Run the evals locally:
 

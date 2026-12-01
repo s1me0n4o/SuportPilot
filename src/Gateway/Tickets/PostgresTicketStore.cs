@@ -1,5 +1,6 @@
 using Npgsql;
 using NpgsqlTypes;
+using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.Gateway.Tickets;
 
@@ -13,6 +14,8 @@ public sealed class PostgresTicketStore : ITicketStore
         INSERT INTO tickets (id, tenant_id, requester_id, subject, body, status, created_at)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
         """;
+
+    private const string SelectSql = "SELECT id, status, answer FROM tickets WHERE id = $1 AND tenant_id = $2";
 
     private readonly NpgsqlDataSource _dataSource;
 
@@ -37,5 +40,23 @@ public sealed class PostgresTicketStore : ITicketStore
         });
 
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<TicketView?> GetAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand(SelectSql);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id, NpgsqlDbType = NpgsqlDbType.Uuid });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new TicketView(
+            reader.GetGuid(0),
+            TicketStatusText.Parse(reader.GetString(1)),
+            await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2));
     }
 }

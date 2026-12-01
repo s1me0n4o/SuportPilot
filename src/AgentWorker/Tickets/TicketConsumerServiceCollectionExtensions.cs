@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using SupportPilot.AgentWorker.Answering;
 
 namespace SupportPilot.AgentWorker.Tickets;
 
@@ -8,7 +9,8 @@ public static class TicketConsumerServiceCollectionExtensions
 
     /// <summary>
     /// Registers the ticket consumer. Nothing connects here: the connection string is read and the
-    /// connection opened only when the hosted consumer starts.
+    /// connection opened only when the hosted consumer starts. The handler is
+    /// <see cref="AnsweringTicketHandler"/>, whose dependencies come from <c>AddTicketAnswering</c>.
     /// </summary>
     public static IServiceCollection AddTicketConsumer(this IServiceCollection services, IConfiguration configuration)
     {
@@ -31,7 +33,7 @@ public static class TicketConsumerServiceCollectionExtensions
                 $"{TicketConsumerOptions.SectionName}:{nameof(TicketConsumerOptions.ReconnectDelay)} must be positive.")
             .ValidateOnStart();
 
-        services.AddSingleton<ITicketHandler, LoggingTicketHandler>();
+        services.AddSingleton<ITicketHandler, AnsweringTicketHandler>();
         services.AddSingleton(sp => TicketTopology.Default(sp.GetRequiredService<IOptions<TicketConsumerOptions>>().Value));
         services.AddSingleton<TicketDeliveryHandler>();
         services.AddSingleton<IRabbitMqConnector, RabbitMqConnector>();

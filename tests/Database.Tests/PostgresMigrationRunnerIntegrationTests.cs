@@ -41,14 +41,15 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        var applied = Assert.Single(first);
-        Assert.Equal((1, "create_tickets"), (applied.Version, applied.Name));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
         Assert.True(await ExistsAsync(schema.DataSource, PostgresMigrationRunner.JournalTable));
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "answer"));
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "answered_at"));
     }
 
     [Fact]
@@ -67,9 +68,12 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1], applied.Select(migration => migration.Version));
-        Assert.Equal([(1, "create_tickets")], (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
-        await using var read = schema.DataSource.CreateCommand("SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme'");
+        Assert.Equal([1, 2], applied.Select(migration => migration.Version));
+        Assert.Equal(
+            [(1, "create_tickets"), (2, "add_ticket_answer")],
+            (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
+        await using var read = schema.DataSource.CreateCommand(
+            "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
         read.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
         Assert.Equal(1L, await read.ExecuteScalarAsync(Ct));
     }
@@ -116,8 +120,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1], applied.Select(migration => migration.Version));
-        Assert.Equal([1], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 
@@ -161,6 +165,15 @@ public class PostgresMigrationRunnerIntegrationTests
     {
         await using var command = dataSource.CreateCommand("SELECT to_regclass($1) IS NOT NULL");
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = relation });
+        return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    // Looks in the test's schema only (the first entry of the search_path).
+    private static async Task<bool> ColumnExistsAsync(NpgsqlDataSource dataSource, string column)
+    {
+        await using var command = dataSource.CreateCommand(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tickets' AND column_name = $1)");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = column });
         return (bool)(await command.ExecuteScalarAsync(Ct))!;
     }
 
