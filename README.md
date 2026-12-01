@@ -86,6 +86,9 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - Write tools: `issue_refund`, `escalate_ticket` — **gated by human approval**.
 - Every tool call is scoped to the ticket's tenant.
 
+### `.NET` — Sample marketplace backend (`src/Marketplace`)
+- A class library with seeded sample data (users, orders, payments, disputes) for the tenants `acme` and `globex`, so the project runs without a real platform. It is read-only and tenant-scoped: every lookup takes the tenant, and another tenant's record looks the same as an unknown id. The MCP tools will read through it (`IMarketplaceReader`).
+
 ### `Python` — RAG Service (`python/rag`)
 - FastAPI service for ingestion and retrieval over the platform's policies and FAQ.
 - Chunking, embeddings, PostgreSQL + pgvector.
@@ -159,6 +162,7 @@ supportpilot/
 │   ├── Gateway/            # ASP.NET Core API
 │   ├── AgentWorker/        # RabbitMQ consumer + agent loop
 │   ├── McpServer/          # Marketplace tools over MCP
+│   ├── Marketplace/        # Sample marketplace backend (seeded, read-only)
 │   └── Shared/             # Contracts, tenancy, telemetry
 ├── python/
 │   ├── rag/                # FastAPI ingestion + retrieval

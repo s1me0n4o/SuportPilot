@@ -1,0 +1,61 @@
+{
+  "tenants": [
+    {
+      "tenantId": "acme",
+      "users": [
+        { "id": "usr-1001", "displayName": "Ada Fernwood", "role": "Client", "country": "IE", "joinedAt": "2025-03-14T09:00:00Z" },
+        { "id": "usr-1002", "displayName": "Tomas Brightwater", "role": "Client", "country": "HU", "joinedAt": "2025-06-02T12:30:00Z" },
+        { "id": "usr-1003", "displayName": "Ilse Marrowfield", "role": "Client", "country": "NL", "joinedAt": "2026-11-28T08:15:00Z" },
+        { "id": "usr-2001", "displayName": "Mira Solenne", "role": "Freelancer", "country": "FR", "joinedAt": "2024-11-20T10:00:00Z" },
+        { "id": "usr-2002", "displayName": "Kai Driftwood", "role": "Freelancer", "country": "PT", "joinedAt": "2025-01-09T16:45:00Z" }
+      ],
+      "orders": [
+        { "id": "ord-1001", "clientId": "usr-1001", "freelancerId": "usr-2001", "title": "Logo redesign", "amount": 450.00, "currency": "USD", "status": "Delivered", "createdAt": "2026-11-02T10:00:00Z", "dueAt": "2026-11-16T17:00:00Z", "deliveredAt": "2026-11-14T15:20:00Z" },
+        { "id": "ord-1002", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Landing page copy", "amount": 200.00, "currency": "USD", "status": "Completed", "createdAt": "2026-10-01T09:00:00Z", "dueAt": "2026-10-10T17:00:00Z", "deliveredAt": "2026-10-09T11:00:00Z" },
+        { "id": "ord-1003", "clientId": "usr-1002", "freelancerId": "usr-2001", "title": "Mobile app icon set", "amount": 300.00, "currency": "EUR", "status": "Disputed", "createdAt": "2026-10-20T13:00:00Z", "dueAt": "2026-11-03T17:00:00Z", "deliveredAt": null },
+        { "id": "ord-1004", "clientId": "usr-1002", "freelancerId": "usr-2002", "title": "Blog article series", "amount": 800.00, "currency": "EUR", "status": "InProgress", "createdAt": "2026-11-20T08:30:00Z", "dueAt": "2026-12-15T17:00:00Z", "deliveredAt": null },
+        { "id": "ord-1005", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Product photo retouching", "amount": 150.00, "currency": "USD", "status": "Cancelled", "createdAt": "2026-09-05T10:00:00Z", "dueAt": "2026-09-15T17:00:00Z", "deliveredAt": null }
+      ],
+      "payments": [
+        { "id": "pay-1001", "orderId": "ord-1001", "amount": 450.00, "currency": "USD", "status": "OnHold", "createdAt": "2026-11-02T10:05:00Z", "holdReason": "The order was delivered and is in the 7-day client review window. Funds are released when the client accepts the delivery or the window ends.", "expectedReleaseAt": "2026-11-21T15:20:00Z", "releasedAt": null },
+        { "id": "pay-1002", "orderId": "ord-1002", "amount": 200.00, "currency": "USD", "status": "Released", "createdAt": "2026-10-01T09:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": "2026-10-16T11:00:00Z" },
+        { "id": "pay-1003", "orderId": "ord-1003", "amount": 300.00, "currency": "EUR", "status": "OnHold", "createdAt": "2026-10-20T13:05:00Z", "holdReason": "Funds are held while dispute dsp-1001 on this order is open.", "expectedReleaseAt": "2026-12-10T12:00:00Z", "releasedAt": null },
+        { "id": "pay-1004", "orderId": "ord-1004", "amount": 800.00, "currency": "EUR", "status": "Pending", "createdAt": "2026-11-20T08:35:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null },
+        { "id": "pay-1005", "orderId": "ord-1005", "amount": 150.00, "currency": "USD", "status": "Refunded", "createdAt": "2026-09-05T10:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null }
+      ],
+      "disputes": [
+        { "id": "dsp-1001", "orderId": "ord-1003", "openedById": "usr-1002", "reason": "The freelancer missed the delivery deadline and has not delivered the icon set.", "status": "Open", "openedAt": "2026-11-05T09:00:00Z", "resolvedAt": null, "resolution": null },
+        { "id": "dsp-1002", "orderId": "ord-1005", "openedById": "usr-1001", "reason": "Nothing was delivered by the due date.", "status": "Resolved", "openedAt": "2026-09-16T08:00:00Z", "resolvedAt": "2026-09-20T14:00:00Z", "resolution": "Full refund to the client; the order was cancelled." }
+      ]
+    },
+    {
+      "tenantId": "globex",
+      "users": [
+        { "id": "usr-1001", "displayName": "Rhea Calderbrook", "role": "Client", "country": "DE", "joinedAt": "2024-08-01T07:00:00Z" },
+        { "id": "usr-1002", "displayName": "Owen Thistledown", "role": "Client", "country": "US", "joinedAt": "2025-02-17T18:00:00Z" },
+        { "id": "usr-2001", "displayName": "Juno Farrowgate", "role": "Freelancer", "country": "ES", "joinedAt": "2024-05-23T11:00:00Z" },
+        { "id": "usr-2002", "displayName": "Lior Vantage", "role": "Freelancer", "country": "PL", "joinedAt": "2025-04-30T14:00:00Z" }
+      ],
+      "orders": [
+        { "id": "ord-1001", "clientId": "usr-1001", "freelancerId": "usr-2001", "title": "Data pipeline audit", "amount": 1200.00, "currency": "GBP", "status": "Completed", "createdAt": "2026-08-03T09:00:00Z", "dueAt": "2026-08-24T17:00:00Z", "deliveredAt": "2026-08-22T10:00:00Z" },
+        { "id": "ord-1002", "clientId": "usr-1002", "freelancerId": "usr-2002", "title": "Explainer video", "amount": 950.00, "currency": "USD", "status": "Delivered", "createdAt": "2026-11-05T15:00:00Z", "dueAt": "2026-11-25T17:00:00Z", "deliveredAt": "2026-11-24T09:30:00Z" },
+        { "id": "ord-1003", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Translation from English to German", "amount": 380.00, "currency": "GBP", "status": "Disputed", "createdAt": "2026-11-10T10:00:00Z", "dueAt": "2026-11-20T17:00:00Z", "deliveredAt": "2026-11-19T16:00:00Z" },
+        { "id": "ord-1004", "clientId": "usr-1002", "freelancerId": "usr-2001", "title": "API integration", "amount": 2400.00, "currency": "USD", "status": "InProgress", "createdAt": "2026-11-25T08:00:00Z", "dueAt": "2026-12-20T17:00:00Z", "deliveredAt": null },
+        { "id": "ord-1005", "clientId": "usr-1001", "freelancerId": "usr-2001", "title": "Dashboard mockups", "amount": 600.00, "currency": "GBP", "status": "Cancelled", "createdAt": "2026-09-01T09:00:00Z", "dueAt": "2026-09-12T17:00:00Z", "deliveredAt": null },
+        { "id": "ord-1006", "clientId": "usr-1002", "freelancerId": "usr-2002", "title": "Podcast editing", "amount": 220.00, "currency": "USD", "status": "Completed", "createdAt": "2026-10-01T12:00:00Z", "dueAt": "2026-10-08T17:00:00Z", "deliveredAt": "2026-10-07T10:00:00Z" }
+      ],
+      "payments": [
+        { "id": "pay-1001", "orderId": "ord-1001", "amount": 1200.00, "currency": "GBP", "status": "Released", "createdAt": "2026-08-03T09:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": "2026-08-29T10:00:00Z" },
+        { "id": "pay-1002", "orderId": "ord-1002", "amount": 950.00, "currency": "USD", "status": "OnHold", "createdAt": "2026-11-05T15:05:00Z", "holdReason": "The first payout to a newly added payout method is held for a security review.", "expectedReleaseAt": "2026-12-03T12:00:00Z", "releasedAt": null },
+        { "id": "pay-1003", "orderId": "ord-1003", "amount": 380.00, "currency": "GBP", "status": "OnHold", "createdAt": "2026-11-10T10:05:00Z", "holdReason": "Funds are held while dispute dsp-1002 on this order is open.", "expectedReleaseAt": "2026-12-20T12:00:00Z", "releasedAt": null },
+        { "id": "pay-1004", "orderId": "ord-1004", "amount": 2400.00, "currency": "USD", "status": "Pending", "createdAt": "2026-11-25T08:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null },
+        { "id": "pay-1005", "orderId": "ord-1005", "amount": 600.00, "currency": "GBP", "status": "Refunded", "createdAt": "2026-09-01T09:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null },
+        { "id": "pay-1006", "orderId": "ord-1006", "amount": 220.00, "currency": "USD", "status": "Released", "createdAt": "2026-10-01T12:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": "2026-10-14T10:00:00Z" }
+      ],
+      "disputes": [
+        { "id": "dsp-1001", "orderId": "ord-1005", "openedById": "usr-1001", "reason": "The deadline passed with no delivery.", "status": "Resolved", "openedAt": "2026-09-14T09:00:00Z", "resolvedAt": "2026-09-18T16:00:00Z", "resolution": "Refunded in full to the client; the order was cancelled." },
+        { "id": "dsp-1002", "orderId": "ord-1003", "openedById": "usr-1001", "reason": "The translation quality is below the agreed standard.", "status": "Open", "openedAt": "2026-11-22T10:00:00Z", "resolvedAt": null, "resolution": null }
+      ]
+    }
+  ]
+}
