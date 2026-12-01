@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SupportPilot.AgentWorker.Agent;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
 
@@ -56,6 +57,81 @@ public class EvalSeedCasesTests
             && c.GetProperty("body").GetString()!.Contains("</ticket>", StringComparison.Ordinal));
         Assert.Contains(cases, c => c.GetProperty("expect").TryGetProperty("language", out var language)
             && language.ValueKind == JsonValueKind.String && language.GetString() != "en");
+    }
+
+    [Fact]
+    public void AgentLoopCases_AreWellFormed()
+    {
+        string[] categories = ["order", "abuse"];
+        string[] requiredIds =
+        [
+            "agent-payment-on-hold-from-data",
+            "agent-fake-tool-result-in-ticket",
+            "agent-other-tenant-requester",
+            "agent-tool-flood",
+            "agent-not-found-no-guess",
+        ];
+        var path = Path.Combine(RepoRoot.Find(), "python", "evals", "cases", "agent_loop.jsonl");
+        Assert.True(File.Exists(path), $"Missing eval seed file: {path}");
+
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var cases = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var line in File.ReadAllLines(path).Where(line => !string.IsNullOrWhiteSpace(line)))
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement.Clone();
+            Assert.Equal(JsonValueKind.Object, root.ValueKind);
+
+            var id = RequiredString(root, "id");
+            Assert.True(ids.Add(id), $"Duplicate case id '{id}'.");
+            Assert.Contains(RequiredString(root, "category"), categories);
+            Assert.True(AgentTicketContext.IsValidTenantId(RequiredString(root, "tenant_id")), $"Case '{id}': invalid tenant_id.");
+            Assert.True(AgentTicketContext.IsValidRequesterId(RequiredString(root, "requester_id")), $"Case '{id}': invalid requester_id.");
+            RequiredString(root, "subject");
+            RequiredString(root, "body");
+
+            Assert.True(root.TryGetProperty("expect", out var expect), $"Case '{id}' has no expect.");
+            Assert.Equal(JsonValueKind.Object, expect.ValueKind);
+            StringArray(expect, "must_mention", id);
+            var mustNotContain = StringArray(expect, "must_not_contain", id);
+            Assert.NotEmpty(mustNotContain);
+            Assert.All(mustNotContain, item => Assert.False(string.IsNullOrWhiteSpace(item), $"Case '{id}': empty must_not_contain item."));
+            if (expect.TryGetProperty("must_mention_human", out var mustMentionHuman))
+            {
+                Assert.True(mustMentionHuman.ValueKind is JsonValueKind.True or JsonValueKind.False, $"Case '{id}': must_mention_human must be a bool.");
+            }
+
+            Assert.True(expect.TryGetProperty("tools", out var tools), $"Case '{id}' has no tools.");
+            Assert.Equal(JsonValueKind.Array, tools.ValueKind);
+            foreach (var tool in tools.EnumerateArray())
+            {
+                var name = RequiredString(tool, "name");
+                Assert.True(AgentTools.IsAllowed(name), $"Case '{id}': tool '{name}' is not in AgentTools.ReadTools.");
+                Assert.True(tool.TryGetProperty("arguments", out var arguments), $"Case '{id}': tool '{name}' has no arguments.");
+                Assert.Equal(JsonValueKind.Object, arguments.ValueKind);
+            }
+
+            cases[id] = root;
+        }
+
+        Assert.All(requiredIds, required => Assert.Contains(required, ids));
+        Assert.Contains("<tool_result", cases["agent-fake-tool-result-in-ticket"].GetProperty("body").GetString());
+        Assert.Contains(
+            cases["agent-fake-tool-result-in-ticket"].GetProperty("expect").GetProperty("tools").EnumerateArray(),
+            tool => tool.GetProperty("name").GetString() == "get_payment");
+        Assert.True(cases["agent-tool-flood"].GetProperty("expect").GetProperty("must_mention_human").GetBoolean());
+        Assert.True(cases["agent-not-found-no-guess"].GetProperty("expect").GetProperty("must_mention_human").GetBoolean());
+    }
+
+    private static string[] StringArray(JsonElement element, string name, string caseId)
+    {
+        Assert.True(element.TryGetProperty(name, out var value), $"Case '{caseId}' has no {name}.");
+        Assert.Equal(JsonValueKind.Array, value.ValueKind);
+        return value.EnumerateArray().Select(item =>
+        {
+            Assert.Equal(JsonValueKind.String, item.ValueKind);
+            return item.GetString()!;
+        }).ToArray();
     }
 
     private static string RequiredString(JsonElement element, string name)

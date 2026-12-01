@@ -4,8 +4,9 @@ using SupportPilot.Shared.Tickets;
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Answers a Pending ticket with one model call and stores the answer. The model gets the subject and
-/// body read from the tickets row (scoped to the message's ticket id and tenant id), not the message's text.
+/// Answers a Pending ticket with the agent loop and stores the answer. The answerer gets the tenant id, requester id,
+/// subject and body read from the tickets row (scoped to the message's ticket id and tenant id), never the message's
+/// requester or text, so the McpServer's ticket context comes only from the stored row.
 /// A ticket that is unknown for its tenant or already answered never reaches the model, so redeliveries
 /// cost nothing.
 /// Model and store failures propagate, so the delivery handler retries or dead-letters the message.
@@ -46,8 +47,16 @@ public sealed partial class AnsweringTicketHandler : ITicketHandler
             return;
         }
 
-        // Answer the text stored for this ticket and tenant, never the text carried in the message.
-        var answer = await _answerer.AnswerAsync(ticket with { Subject = stored.Subject, Body = stored.Body }, cancellationToken);
+        // Answer for the tenant, requester and text stored for this ticket, never the values carried in the message.
+        var answer = await _answerer.AnswerAsync(
+            ticket with
+            {
+                TenantId = stored.TenantId,
+                RequesterId = stored.RequesterId,
+                Subject = stored.Subject,
+                Body = stored.Body,
+            },
+            cancellationToken);
 
         var saved = await _store.SaveAnswerAsync(
             ticket.TicketId, ticket.TenantId, answer, _timeProvider.GetUtcNow(), cancellationToken);

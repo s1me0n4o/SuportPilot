@@ -5,12 +5,12 @@ using SupportPilot.Shared.Tickets;
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Reads tickets (status, subject and body) and stores answers in PostgreSQL with parameterized SQL. The schema comes
+/// Reads tickets (tenant, requester, status, subject and body) and stores answers in PostgreSQL with parameterized SQL. The schema comes
 /// from the <c>SupportPilot.Database</c> migrations; this store never creates it.
 /// </summary>
 public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 {
-    private const string SelectSql = "SELECT status, subject, body FROM tickets WHERE id = $1 AND tenant_id = $2";
+    private const string SelectSql = "SELECT tenant_id, requester_id, status, subject, body FROM tickets WHERE id = $1 AND tenant_id = $2";
 
     private const string SaveAnswerSql = """
         UPDATE tickets SET status = 'Answered', answer = $3, answered_at = $4
@@ -36,7 +36,12 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
             return null;
         }
 
-        return new StoredTicket(TicketStatusText.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2));
+        return new StoredTicket(
+            reader.GetString(0),
+            reader.GetString(1),
+            TicketStatusText.Parse(reader.GetString(2)),
+            reader.GetString(3),
+            reader.GetString(4));
     }
 
     public async Task<bool> SaveAnswerAsync(

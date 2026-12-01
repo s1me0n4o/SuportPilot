@@ -179,6 +179,7 @@ public class ModelOptionsTests
         ["Model:ModelId"] = "claude-test-model",
         ["Model:ApiKey"] = SentinelApiKey,
         ["Model:MaxOutputTokens"] = "512",
+        ["McpServer:Command"] = "dotnet",
     };
 
     private static ServiceProvider BuildProvider(Dictionary<string, string?> settings)

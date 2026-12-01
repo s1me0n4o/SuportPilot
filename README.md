@@ -105,7 +105,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ## Guardrails and safety
 
-- **Prompt injection:** today the worker sends the ticket text stored for the tenant inside `<ticket>` delimiters the customer cannot open or close, under a fixed system prompt that says the delimited text is data, never instructions. No tools are exposed to the model yet. Screening input before the agent loop and checking it again before any tool call is planned for M4.
+- **Prompt injection:** the worker sends the ticket text stored for the tenant inside `<ticket>` delimiters, and every tool result inside `<tool_result name="..." status="ok|error">` delimiters. Neither the customer nor a tool's output can open or close either delimiter, and the fixed system prompt says the delimited text is data, never instructions. The model sees only the allowlisted read tools (`get_order`, `get_payment`, `get_user_history`): a write tool added to the McpServer later does not reach the model until it gets its own approval flow. The worker launches one McpServer process per ticket, without a shell, with the tenant and requester read from the stored ticket row (never from the queue message or the model) and a minimal environment, so the model API key and the connection strings never reach it. Screening input before the agent loop and checking it again before any tool call is planned for M4.
 - **Tenant isolation:** prompts, retrieval and tools only ever see the current tenant's data.
 - **Human in the loop:** any action that moves money or changes state needs an approval.
 - **No guessing:** when retrieval returns no confident match, the agent escalates instead of answering.
@@ -202,7 +202,7 @@ dotnet run --project src/Gateway -- migrate
 
 Configuration: `Database:MigrateOnStartup` (default `false`, `true` in Development) and `Database:MigrationTimeout` (default `00:01:00`, including the wait for another service that is migrating).
 
-The Agent Worker answers each ticket with one model call, using the subject and body stored for the ticket and tenant. The model is configured in the `Model` section: `Provider` (only `Anthropic` for now), `ModelId` (default `claude-sonnet-5-5`), `MaxOutputTokens` (default `1024`, 1–8192), `MaxRetries` (retries inside the SDK, default `0`, 0–3, so the queue's retry and dead-letter path is the only retry) and `RequestTimeout` (default `00:00:45`, must be below `TicketConsumer:HandlerTimeout`). The API key never goes in an appsettings file. Set it with user secrets or an environment variable:
+The Agent Worker answers each ticket with an agent loop, using the tenant, requester, subject and body stored for the ticket. For each ticket it starts its own McpServer process, lets the model call the read tools (`get_order`, `get_payment`, `get_user_history`) and answers from their results. The model is configured in the `Model` section: `Provider` (only `Anthropic` for now), `ModelId` (default `claude-sonnet-5-5`), `MaxOutputTokens` (default `1024`, 1–8192), `MaxRetries` (retries inside the SDK, default `0`, 0–3, so the queue's retry and dead-letter path is the only retry) and `RequestTimeout` (default `00:00:45`, must be below `TicketConsumer:HandlerTimeout`). The API key never goes in an appsettings file. Set it with user secrets or an environment variable:
 
 ```bash
 dotnet user-secrets set "Model:ApiKey" "<your Anthropic API key>" --project src/AgentWorker
@@ -212,6 +212,17 @@ dotnet run --project src/AgentWorker
 ```
 
 The worker refuses to start when `Model:ApiKey` is missing. It also needs `ConnectionStrings:Postgres` (set for Development) and, like the Gateway, applies migrations on startup in Development.
+
+The loop's per-ticket limits are in the `Agent` section: `MaxSteps` (model calls, default `6`, 1–20), `MaxToolCalls` (default `8`, 0–50, rejected calls included), `MaxTokensPerTicket` (input plus output tokens over all model calls, default `40000`, 1000–1000000), `ToolCallTimeout` (default `00:00:15`) and `McpStartupTimeout` (process start, MCP handshake and tool list, default `00:00:20`); both timeouts must be below `TicketConsumer:HandlerTimeout` (default `00:03:00`). When a limit is reached the ticket is answered with a fixed message that a human support agent will follow up, and it is not retried.
+
+How the worker launches the McpServer is in the `McpServer` section: `Command` (an executable path or name, never a shell), optional `Arguments` (base arguments; they may not set `--Ticket:` values, the worker appends the ticket context itself) and optional `WorkingDirectory`. Development runs the built dll with `dotnet`, so build the McpServer first:
+
+```bash
+dotnet build src/McpServer
+dotnet run --project src/AgentWorker
+```
+
+Outside Development there is no default `McpServer:Command`, and the worker refuses to start until one is set.
 
 Every ticket request needs an API key in the `X-Api-Key` header; without a valid one the Gateway answers `401`. `/health` needs no key. Each key belongs to one tenant, and the tenant of a request comes only from its key (an `X-Tenant-Id` header is ignored). Generate a key for a tenant:
 
@@ -246,7 +257,7 @@ curl -s http://localhost:5270/tickets/<id> -H "X-Api-Key: $SUPPORTPILOT_API_KEY"
 
 `GET /tickets/{id}` only returns the key's own tenant's tickets: an unknown id and another tenant's ticket both get the same empty 404.
 
-The MCP server speaks MCP over stdio and opens no network port: the Agent Worker will start one server process per ticket. The ticket context is configuration set at launch, `Ticket:TenantId` (the tenant slug) and `Ticket:RequesterId` (the requester's marketplace user id), and the server refuses to start when either is missing or invalid. Stdout carries the protocol, so all logs go to stderr. To try it by hand, run it and send JSON-RPC lines on stdin (or point an MCP client such as the MCP Inspector at the same command):
+The MCP server speaks MCP over stdio and opens no network port: the Agent Worker starts one server process per ticket. The ticket context is configuration set at launch, `Ticket:TenantId` (the tenant slug) and `Ticket:RequesterId` (the requester's marketplace user id), and the server refuses to start when either is missing or invalid. Stdout carries the protocol, so all logs go to stderr. To try it by hand, run it and send JSON-RPC lines on stdin (or point an MCP client such as the MCP Inspector at the same command):
 
 ```bash
 dotnet run --project src/McpServer -- --Ticket:TenantId acme --Ticket:RequesterId usr-1001

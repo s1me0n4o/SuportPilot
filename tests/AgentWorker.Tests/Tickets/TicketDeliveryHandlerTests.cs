@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Answering;
 using SupportPilot.AgentWorker.Tickets;
 using SupportPilot.Shared.Tickets;
@@ -273,7 +274,7 @@ public class TicketDeliveryHandlerTests
         var store = new FakeTicketAnswerStore { Status = TicketStatus.Pending };
         var answeringHandler = new AnsweringTicketHandler(
             store,
-            new ChatTicketAnswerer(chatClient, Options.Create(new ModelOptions { ModelId = "m", MaxOutputTokens = 64 })),
+            AgentTestFactory.CreateAnswerer(chatClient, modelOptions: new ModelOptions { ModelId = "m", MaxOutputTokens = 64 }),
             TimeProvider.System,
             NullLogger<AnsweringTicketHandler>.Instance);
         var channel = new FakeDeliveryChannel();
@@ -309,7 +310,7 @@ public class TicketDeliveryHandlerTests
         var store = new FakeTicketAnswerStore { Status = TicketStatus.Pending };
         var answeringHandler = new AnsweringTicketHandler(
             store,
-            new ChatTicketAnswerer(chatClient, Options.Create(modelOptions)),
+            AgentTestFactory.CreateAnswerer(chatClient, modelOptions: modelOptions),
             TimeProvider.System,
             NullLogger<AnsweringTicketHandler>.Instance);
         var channel = new FakeDeliveryChannel();

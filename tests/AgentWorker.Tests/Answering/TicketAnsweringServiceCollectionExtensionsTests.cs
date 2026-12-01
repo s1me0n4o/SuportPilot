@@ -1,8 +1,10 @@
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
+using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
 using SupportPilot.AgentWorker.Tickets;
 
@@ -25,7 +27,9 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         provider.GetRequiredService<Microsoft.Extensions.Options.IStartupValidator>().Validate();
         Assert.IsType<AnsweringTicketHandler>(provider.GetRequiredService<ITicketHandler>());
         Assert.IsType<AnsweringTicketHandler>(Assert.Single(provider.GetServices<ITicketHandler>()));
-        Assert.IsType<ChatTicketAnswerer>(provider.GetRequiredService<ITicketAnswerer>());
+        Assert.IsType<AgentTicketAnswerer>(provider.GetRequiredService<ITicketAnswerer>());
+        Assert.IsType<McpToolSessionFactory>(provider.GetRequiredService<IToolSessionFactory>());
+        Assert.IsType<McpServerProcessLauncher>(provider.GetRequiredService<IMcpServerProcessLauncher>());
         Assert.IsType<PostgresTicketAnswerStore>(provider.GetRequiredService<ITicketAnswerStore>());
         Assert.NotNull(provider.GetRequiredService<NpgsqlDataSource>());
         Assert.Same(TimeProvider.System, provider.GetRequiredService<TimeProvider>());
@@ -87,6 +91,32 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         Assert.Same(fake, provider.GetRequiredService<IChatClient>());
     }
 
+    [Fact]
+    public async Task Host_StartsWithoutLaunchingAnyProcess()
+    {
+        var settings = ModelOptionsTests.ValidSettings();
+        settings["ConnectionStrings:Postgres"] = UnreachablePostgres;
+        settings["ConnectionStrings:RabbitMq"] = UnreachableRabbitMq;
+        settings["McpServer:Command"] = $"supportpilot-missing-command-{Guid.NewGuid():N}";
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+        builder.Configuration.AddInMemoryCollection(settings);
+        builder.Services.AddTicketConsumer(builder.Configuration);
+        builder.Services.AddTicketAnswering(builder.Configuration);
+        // The consumer would try to reach RabbitMQ; this test is about the answering services only.
+        builder.Services.RemoveAll<IHostedService>();
+        var launcher = new CountingLauncher();
+        builder.Services.Replace(ServiceDescriptor.Singleton<IMcpServerProcessLauncher>(launcher));
+        using var host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        Assert.IsType<AgentTicketAnswerer>(host.Services.GetRequiredService<ITicketAnswerer>());
+        Assert.IsType<McpToolSessionFactory>(host.Services.GetRequiredService<IToolSessionFactory>());
+        Assert.IsType<AnsweringTicketHandler>(host.Services.GetRequiredService<ITicketHandler>());
+        await host.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, launcher.Starts);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("   ")]
@@ -101,6 +131,17 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         var exception = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<NpgsqlDataSource>());
 
         Assert.Equal("The connection string 'ConnectionStrings:Postgres' is not configured.", exception.Message);
+    }
+
+    private sealed class CountingLauncher : IMcpServerProcessLauncher
+    {
+        public int Starts { get; private set; }
+
+        public IMcpServerProcess Start(AgentTicketContext context)
+        {
+            Starts++;
+            throw new InvalidOperationException("No process may start while the host starts.");
+        }
     }
 
     private static ServiceProvider BuildProvider(Dictionary<string, string?> settings)

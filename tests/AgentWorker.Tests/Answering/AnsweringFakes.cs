@@ -5,8 +5,9 @@ using SupportPilot.Shared.Tickets;
 namespace SupportPilot.AgentWorker.Tests.Answering;
 
 /// <summary>
-/// An <see cref="IChatClient"/> that returns fixed text, throws, or waits until cancelled.
-/// Records every call's messages, options and token. Never touches the network.
+/// An <see cref="IChatClient"/> that returns queued responses (text, function calls, usage), then a repeated
+/// response or fixed text; or throws, or waits until cancelled. Records a snapshot of every call's messages,
+/// its options and token. Never touches the network.
 /// </summary>
 public sealed class FakeChatClient : IChatClient
 {
@@ -14,11 +15,28 @@ public sealed class FakeChatClient : IChatClient
 
     public string ResponseText { get; set; } = "Thanks for reaching out. A human agent will follow up.";
 
+    /// <summary>Returned in order, one per call, before <see cref="RepeatResponse"/> or <see cref="ResponseText"/>.</summary>
+    public Queue<ChatResponse> Responses { get; } = new();
+
+    /// <summary>Builds the response once the queue is empty; the argument is the 1-based call number.</summary>
+    public Func<int, ChatResponse>? RepeatResponse { get; set; }
+
     public Exception? Throw { get; set; }
 
     public bool WaitUntilCancelled { get; set; }
 
     public List<Call> Calls { get; } = [];
+
+    public static ChatResponse Text(string text, UsageDetails? usage = null) =>
+        new(new ChatMessage(ChatRole.Assistant, text)) { Usage = usage };
+
+    public static ChatResponse ToolCalls(UsageDetails? usage, params FunctionCallContent[] calls) =>
+        new(new ChatMessage(ChatRole.Assistant, [.. calls])) { Usage = usage };
+
+    public static FunctionCallContent FunctionCall(string callId, string name, Dictionary<string, object?>? arguments = null) =>
+        new(callId, name, arguments ?? []);
+
+    public static UsageDetails Usage(long input, long output) => new() { InputTokenCount = input, OutputTokenCount = output };
 
     public async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -34,7 +52,12 @@ public sealed class FakeChatClient : IChatClient
             throw Throw;
         }
 
-        return new ChatResponse(new ChatMessage(ChatRole.Assistant, ResponseText));
+        if (Responses.TryDequeue(out var queued))
+        {
+            return queued;
+        }
+
+        return RepeatResponse is not null ? RepeatResponse(Calls.Count) : Text(ResponseText);
     }
 
     public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -88,6 +111,10 @@ public sealed class FakeTicketAnswerStore : ITicketAnswerStore
     /// <summary>The stored ticket's status; null means the tenant has no ticket with this id.</summary>
     public TicketStatus? Status { get; set; } = TicketStatus.Pending;
 
+    public string StoredTenantId { get; set; } = "acme";
+
+    public string StoredRequesterId { get; set; } = "usr-stored-1";
+
     public string StoredSubject { get; set; } = "Stored subject secret";
 
     public string StoredBody { get; set; } = "Stored body secret ✓";
@@ -103,7 +130,7 @@ public sealed class FakeTicketAnswerStore : ITicketAnswerStore
     public Task<StoredTicket?> GetAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken)
     {
         GetCalls.Add((ticketId, tenantId));
-        return Task.FromResult(Status is { } status ? new StoredTicket(status, StoredSubject, StoredBody) : null);
+        return Task.FromResult(Status is { } status ? new StoredTicket(StoredTenantId, StoredRequesterId, status, StoredSubject, StoredBody) : null);
     }
 
     public Task<bool> SaveAnswerAsync(
