@@ -5,12 +5,12 @@ using SupportPilot.Shared.Tickets;
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Reads ticket status and stores answers in PostgreSQL with parameterized SQL. The schema comes
+/// Reads tickets (status, subject and body) and stores answers in PostgreSQL with parameterized SQL. The schema comes
 /// from the <c>SupportPilot.Database</c> migrations; this store never creates it.
 /// </summary>
 public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 {
-    private const string SelectStatusSql = "SELECT status FROM tickets WHERE id = $1 AND tenant_id = $2";
+    private const string SelectSql = "SELECT status, subject, body FROM tickets WHERE id = $1 AND tenant_id = $2";
 
     private const string SaveAnswerSql = """
         UPDATE tickets SET status = 'Answered', answer = $3, answered_at = $4
@@ -24,9 +24,9 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
         _dataSource = dataSource;
     }
 
-    public async Task<TicketStatus?> GetStatusAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken)
+    public async Task<StoredTicket?> GetAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken)
     {
-        await using var command = _dataSource.CreateCommand(SelectStatusSql);
+        await using var command = _dataSource.CreateCommand(SelectSql);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ticketId, NpgsqlDbType = NpgsqlDbType.Uuid });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
 
@@ -36,7 +36,7 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
             return null;
         }
 
-        return TicketStatusText.Parse(reader.GetString(0));
+        return new StoredTicket(TicketStatusText.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2));
     }
 
     public async Task<bool> SaveAnswerAsync(

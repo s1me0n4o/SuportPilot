@@ -21,7 +21,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task GetStatusAsync_ReturnsStatusForOwnTenantAndNullOtherwise()
+    public async Task GetAsync_ReturnsStoredTicketForOwnTenantAndNullOtherwise()
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -29,9 +29,11 @@ public class PostgresTicketAnswerStoreIntegrationTests
         await InsertPendingAsync(schema.DataSource, id, "acme");
         var store = new PostgresTicketAnswerStore(schema.DataSource);
 
-        Assert.Equal(TicketStatus.Pending, await store.GetStatusAsync(id, "acme", Ct));
-        Assert.Null(await store.GetStatusAsync(id, "other", Ct));
-        Assert.Null(await store.GetStatusAsync(Guid.CreateVersion7(), "acme", Ct));
+        Assert.Equal(
+            new StoredTicket(TicketStatus.Pending, "Integration subject", "Integration body"),
+            await store.GetAsync(id, "acme", Ct));
+        Assert.Null(await store.GetAsync(id, "other", Ct));
+        Assert.Null(await store.GetAsync(Guid.CreateVersion7(), "acme", Ct));
     }
 
     [Fact]
@@ -48,7 +50,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
         Assert.Equal((TicketStatus.Pending, (string?)null, (DateTimeOffset?)null), await ReadAnswerAsync(schema.DataSource, id));
 
         Assert.True(await store.SaveAnswerAsync(id, "acme", "Your order ships tomorrow.", answeredAt, Ct));
-        Assert.Equal(TicketStatus.Answered, await store.GetStatusAsync(id, "acme", Ct));
+        Assert.Equal(TicketStatus.Answered, (await store.GetAsync(id, "acme", Ct))?.Status);
 
         Assert.False(await store.SaveAnswerAsync(id, "acme", "second answer", answeredAt.AddMinutes(1), Ct));
         Assert.Equal(
@@ -57,14 +59,14 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Fact]
-    public async Task GetStatusAsync_UnknownStatusText_Throws()
+    public async Task GetAsync_UnknownStatusText_Throws()
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
         var id = Guid.CreateVersion7();
         await InsertPendingAsync(schema.DataSource, id, "acme", status: "Bogus");
 
-        await Assert.ThrowsAsync<FormatException>(() => new PostgresTicketAnswerStore(schema.DataSource).GetStatusAsync(id, "acme", Ct));
+        await Assert.ThrowsAsync<FormatException>(() => new PostgresTicketAnswerStore(schema.DataSource).GetAsync(id, "acme", Ct));
     }
 
     private static void SkipUnlessOptedIn() =>

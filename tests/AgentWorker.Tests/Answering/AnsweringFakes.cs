@@ -79,26 +79,31 @@ public sealed class FakeTicketAnswerer : ITicketAnswerer
 }
 
 /// <summary>
-/// An in-memory answer store with a configurable status and save result. Records the calls.
+/// An in-memory answer store with a configurable stored ticket and save result. Records the calls.
 /// </summary>
 public sealed class FakeTicketAnswerStore : ITicketAnswerStore
 {
     public sealed record SavedAnswer(Guid TicketId, string TenantId, string Answer, DateTimeOffset AnsweredAt);
 
+    /// <summary>The stored ticket's status; null means the tenant has no ticket with this id.</summary>
     public TicketStatus? Status { get; set; } = TicketStatus.Pending;
+
+    public string StoredSubject { get; set; } = "Stored subject secret";
+
+    public string StoredBody { get; set; } = "Stored body secret ✓";
 
     public bool SaveResult { get; set; } = true;
 
     public Exception? SaveThrows { get; set; }
 
-    public List<(Guid TicketId, string TenantId)> StatusCalls { get; } = [];
+    public List<(Guid TicketId, string TenantId)> GetCalls { get; } = [];
 
     public List<SavedAnswer> Saves { get; } = [];
 
-    public Task<TicketStatus?> GetStatusAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken)
+    public Task<StoredTicket?> GetAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken)
     {
-        StatusCalls.Add((ticketId, tenantId));
-        return Task.FromResult(Status);
+        GetCalls.Add((ticketId, tenantId));
+        return Task.FromResult(Status is { } status ? new StoredTicket(status, StoredSubject, StoredBody) : null);
     }
 
     public Task<bool> SaveAnswerAsync(
@@ -117,4 +122,39 @@ public sealed class FakeTicketAnswerStore : ITicketAnswerStore
 public sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
 {
     public override DateTimeOffset GetUtcNow() => now;
+}
+
+/// <summary>
+/// An <see cref="HttpMessageHandler"/> for the model SDK that never touches the network: it answers every
+/// request with a fixed status code or waits until the request is cancelled. Counts the requests.
+/// </summary>
+public sealed class FakeModelHttpHandler : HttpMessageHandler
+{
+    private int _requests;
+
+    public System.Net.HttpStatusCode StatusCode { get; set; } = System.Net.HttpStatusCode.InternalServerError;
+
+    public bool WaitUntilCancelled { get; set; }
+
+    public int Requests => Volatile.Read(ref _requests);
+
+    public HttpClient CreateClient() => new(this) { Timeout = Timeout.InfiniteTimeSpan };
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _requests);
+        if (WaitUntilCancelled)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+
+        return new HttpResponseMessage(StatusCode)
+        {
+            RequestMessage = request,
+            Content = new StringContent(
+                """{"type":"error","error":{"type":"api_error","message":"fake failure"}}""",
+                System.Text.Encoding.UTF8,
+                "application/json"),
+        };
+    }
 }

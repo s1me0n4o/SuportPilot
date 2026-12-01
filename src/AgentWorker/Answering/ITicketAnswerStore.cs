@@ -2,10 +2,13 @@ using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
 
+/// <summary>The stored ticket the worker answers: its status and the customer's text.</summary>
+public sealed record StoredTicket(TicketStatus Status, string Subject, string Body);
+
 public interface ITicketAnswerStore
 {
-    /// <summary>The ticket's status, or null when the tenant has no ticket with this id.</summary>
-    Task<TicketStatus?> GetStatusAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken);
+    /// <summary>The tenant's ticket with this id, or null when the tenant has no ticket with this id.</summary>
+    Task<StoredTicket?> GetAsync(Guid ticketId, string tenantId, CancellationToken cancellationToken);
 
     /// <summary>
     /// Stores the answer and marks the ticket Answered, only while it is still Pending.
