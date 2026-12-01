@@ -45,7 +45,7 @@ def schema():
     with psycopg.connect(dsn(), autocommit=True) as admin:
         admin.execute(f"CREATE SCHEMA {name}")
     try:
-        with psycopg.connect(dsn(), options=f"-c search_path={name}") as connection:
+        with psycopg.connect(dsn(), options=f"-c search_path={name},public") as connection:
             connection.execute(MIGRATION.read_text(encoding="utf-8"))
             connection.commit()
         yield name
@@ -58,7 +58,7 @@ def test_replace_tenant_replaces_only_that_tenant(schema: str):
     import psycopg
 
     def connect():
-        return psycopg.connect(dsn(), options=f"-c search_path={schema}")
+        return psycopg.connect(dsn(), options=f"-c search_path={schema},public")
 
     store = PostgresChunkStore(connect)
     store.replace_tenant("acme", [stored("acme", "fees", 0, 0.1), stored("acme", "fees", 1, 0.2)])
@@ -81,7 +81,7 @@ def test_failed_replace_keeps_previous_rows(schema: str):
     import psycopg
 
     def connect():
-        return psycopg.connect(dsn(), options=f"-c search_path={schema}")
+        return psycopg.connect(dsn(), options=f"-c search_path={schema},public")
 
     store = PostgresChunkStore(connect)
     store.replace_tenant("acme", [stored("acme", "fees", 0, 0.1)])
