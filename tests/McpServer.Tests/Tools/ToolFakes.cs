@@ -1,0 +1,77 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Protocol;
+using SupportPilot.Marketplace;
+
+namespace SupportPilot.McpServer.Tests.Tools;
+
+/// <summary>
+/// An <see cref="IMarketplaceReader"/> that records every call, delegates to an inner reader (the embedded seed
+/// by default), can throw a given exception and honours cancellation.
+/// </summary>
+internal sealed class FakeMarketplaceReader : IMarketplaceReader
+{
+    private readonly IMarketplaceReader _inner;
+
+    public FakeMarketplaceReader(IMarketplaceReader? inner = null)
+    {
+        _inner = inner ?? new InMemoryMarketplaceReader(MarketplaceSeed.LoadEmbedded());
+    }
+
+    public ConcurrentQueue<string> Calls { get; } = new();
+
+    public Exception? ThrowOnCall { get; set; }
+
+    public Task<MarketplaceUser?> GetUserAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
+        Run(nameof(GetUserAsync), cancellationToken, () => _inner.GetUserAsync(tenantId, userId, cancellationToken));
+
+    public Task<Order?> GetOrderAsync(string tenantId, string orderId, CancellationToken cancellationToken) =>
+        Run(nameof(GetOrderAsync), cancellationToken, () => _inner.GetOrderAsync(tenantId, orderId, cancellationToken));
+
+    public Task<Payment?> GetPaymentAsync(string tenantId, string paymentId, CancellationToken cancellationToken) =>
+        Run(nameof(GetPaymentAsync), cancellationToken, () => _inner.GetPaymentAsync(tenantId, paymentId, cancellationToken));
+
+    public Task<IReadOnlyList<Payment>> GetOrderPaymentsAsync(string tenantId, string orderId, CancellationToken cancellationToken) =>
+        Run(nameof(GetOrderPaymentsAsync), cancellationToken, () => _inner.GetOrderPaymentsAsync(tenantId, orderId, cancellationToken));
+
+    public Task<UserHistory?> GetUserHistoryAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
+        Run(nameof(GetUserHistoryAsync), cancellationToken, () => _inner.GetUserHistoryAsync(tenantId, userId, cancellationToken));
+
+    private async Task<T> Run<T>(string method, CancellationToken cancellationToken, Func<Task<T>> call)
+    {
+        Calls.Enqueue(method);
+        cancellationToken.ThrowIfCancellationRequested();
+        await Task.Yield();
+        if (ThrowOnCall is not null)
+        {
+            throw ThrowOnCall;
+        }
+
+        return await call();
+    }
+}
+
+/// <summary>Collects every log entry with its level and formatted message.</summary>
+internal sealed class CapturingLogger<T> : ILogger<T>
+{
+    public ConcurrentQueue<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        Entries.Enqueue((logLevel, formatter(state, exception), exception));
+    }
+}
+
+internal static class ToolResultText
+{
+    /// <summary>The text of a result that must have exactly one text block.</summary>
+    public static string Of(CallToolResult result)
+    {
+        var block = Assert.Single(result.Content);
+        return Assert.IsType<TextContentBlock>(block).Text;
+    }
+}

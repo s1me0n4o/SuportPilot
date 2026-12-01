@@ -1,8 +1,7 @@
 using Microsoft.Extensions.Hosting;
+using SupportPilot.McpServer;
 
-var builder = Host.CreateApplicationBuilder(args);
-
-var host = builder.Build();
+var host = McpServerHost.CreateBuilder(args).Build();
 host.Run();
 
 public partial class Program;
