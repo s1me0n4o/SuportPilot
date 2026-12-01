@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using SupportPilot.Gateway.Authentication;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.Gateway.Tickets;
@@ -7,7 +8,6 @@ namespace SupportPilot.Gateway.Tickets;
 public static partial class TicketEndpoints
 {
     public const string Path = "/tickets";
-    public const string TenantHeader = "X-Tenant-Id";
     public const string UnavailableTitle = "The ticket could not be accepted. Try again later.";
     public const string ReadUnavailableTitle = "The ticket could not be read. Try again later.";
 
@@ -17,8 +17,10 @@ public static partial class TicketEndpoints
     {
         var maxRequestBodySize = app.ServiceProvider.GetRequiredService<IOptions<TicketOptions>>().Value.MaxRequestBodySize;
         app.MapPost(Path, SubmitAsync)
-            .WithMetadata(new RequestSizeLimitAttribute(maxRequestBodySize));
-        app.MapGet($"{Path}/{{id:guid}}", GetAsync);
+            .WithMetadata(new RequestSizeLimitAttribute(maxRequestBodySize))
+            .RequireAuthorization();
+        app.MapGet($"{Path}/{{id:guid}}", GetAsync)
+            .RequireAuthorization();
         return app;
     }
 
@@ -31,10 +33,10 @@ public static partial class TicketEndpoints
         IOptions<TicketOptions> options,
         ILoggerFactory loggerFactory)
     {
-        // A header sent more than once is joined with commas, which the tenant pattern rejects.
-        var tenantId = context.Request.Headers[TenantHeader].ToString();
+        // The tenant comes only from the authenticated API key, never from the request.
+        var tenantId = TenantClaims.GetTenantId(context.User);
 
-        var errors = TicketValidator.Validate(tenantId, request);
+        var errors = TicketValidator.Validate(request);
         if (errors.Count > 0)
         {
             return Results.ValidationProblem(errors);
@@ -76,13 +78,7 @@ public static partial class TicketEndpoints
         IOptions<TicketOptions> options,
         ILoggerFactory loggerFactory)
     {
-        var tenantId = context.Request.Headers[TenantHeader].ToString();
-
-        var tenantError = TicketValidator.ValidateTenantId(tenantId);
-        if (tenantError is not null)
-        {
-            return Results.ValidationProblem(new Dictionary<string, string[]> { [TenantHeader] = [tenantError] });
-        }
+        var tenantId = TenantClaims.GetTenantId(context.User);
 
         var requestAborted = context.RequestAborted;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
