@@ -82,9 +82,9 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ### `.NET` — MCP Server (`src/McpServer`)
 - Exposes the marketplace backend as MCP tools, using the official C# MCP SDK.
-- Read tools: `get_order`, `get_payment`, `get_user_history`, `get_messages`.
+- Read tools: `get_order`, `get_payment`, `get_user_history` (done, over the sample backend); `get_messages` is planned.
 - Write tools: `issue_refund`, `escalate_ticket` — **gated by human approval**.
-- Every tool call is scoped to the ticket's tenant.
+- Every tool call is scoped to the ticket's tenant and requester. They come from the process's configuration, never from tool arguments: the model can only pass record ids, and a record is returned only when the requester is the client or the freelancer on it. An unknown id, another tenant's id and someone else's record all get the same "not found" result.
 
 ### `.NET` — Sample marketplace backend (`src/Marketplace`)
 - A class library with seeded sample data (users, orders, payments, disputes) for the tenants `acme` and `globex`, so the project runs without a real platform. It is read-only and tenant-scoped: every lookup takes the tenant, and another tenant's record looks the same as an unknown id. The MCP tools will read through it (`IMarketplaceReader`).
@@ -245,6 +245,15 @@ curl -s http://localhost:5270/tickets/<id> -H "X-Api-Key: $SUPPORTPILOT_API_KEY"
 ```
 
 `GET /tickets/{id}` only returns the key's own tenant's tickets: an unknown id and another tenant's ticket both get the same empty 404.
+
+The MCP server speaks MCP over stdio and opens no network port: the Agent Worker will start one server process per ticket. The ticket context is configuration set at launch, `Ticket:TenantId` (the tenant slug) and `Ticket:RequesterId` (the requester's marketplace user id), and the server refuses to start when either is missing or invalid. Stdout carries the protocol, so all logs go to stderr. To try it by hand, run it and send JSON-RPC lines on stdin (or point an MCP client such as the MCP Inspector at the same command):
+
+```bash
+dotnet run --project src/McpServer -- --Ticket:TenantId acme --Ticket:RequesterId usr-1001
+# or
+export Ticket__TenantId=acme Ticket__RequesterId=usr-1001
+dotnet run --project src/McpServer
+```
 
 Run the evals locally:
 
