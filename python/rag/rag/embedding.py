@@ -25,6 +25,13 @@ class Embedder(Protocol):
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
 
 
+class QueryEmbedder(Protocol):
+    model: str
+    dimension: int
+
+    def embed_query(self, text: str) -> list[float]: ...
+
+
 def validate_vectors(vectors: object, count: int, dimension: int) -> list[list[float]]:
     """Checks there are `count` vectors of `dimension` finite numbers each; returns them as float lists."""
     if not isinstance(vectors, list) or len(vectors) != count:
@@ -54,7 +61,7 @@ def _urllib_post(url: str, headers: dict[str, str], body: bytes, timeout: float)
 
 
 class VoyageEmbedder:
-    """Embeds documents with the Voyage AI embeddings API (input_type 'document')."""
+    """Embeds documents (input_type 'document') and queries (input_type 'query') with the Voyage AI embeddings API."""
 
     def __init__(
         self,
@@ -84,15 +91,18 @@ class VoyageEmbedder:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
-            vectors.extend(self._embed_batch(texts[start:start + self.batch_size]))
+            vectors.extend(self._embed_batch(texts[start:start + self.batch_size], "document"))
         return vectors
 
-    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed_batch([text], "query")[0]
+
+    def _embed_batch(self, batch: list[str], input_type: str) -> list[list[float]]:
         body = json.dumps(
             {
                 "input": batch,
                 "model": self.model,
-                "input_type": "document",
+                "input_type": input_type,
                 "output_dimension": self.dimension,
             }
         ).encode("utf-8")
