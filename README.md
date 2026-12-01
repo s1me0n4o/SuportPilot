@@ -92,8 +92,9 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 ### `Python` — RAG Service (`python/rag`)
 - FastAPI service for ingestion and retrieval over the platform's policies and FAQ.
 - Ingestion (done): per-tenant Markdown policies in `data/policies/<tenant>/`, chunked by `##` section (at most 1200 characters per chunk), embedded with Voyage AI (`voyage-3.5`, 1024 dimensions) and stored with their citation metadata (document, section, source path) in the `policy_chunks` table (PostgreSQL + pgvector). Every chunk carries its tenant; re-ingesting a tenant replaces only that tenant's chunks, in one transaction.
-- Hybrid search (BM25 + vector) with re-ranking.
-- Returns source citations with every result.
+- Hybrid search (done): `POST /search` ranks one tenant's chunks by BM25 (exact terms such as "2.5%") and by pgvector cosine distance, and fuses the two lists with Reciprocal Rank Fusion. Every query is scoped to one tenant, in SQL and again in the searcher, so another tenant's chunks are never returned. A service bearer token protects the endpoint.
+- Returns source citations with every result (document, title, section, source path, chunk index). Every result is labelled `"trust": "untrusted"`: the text comes from documents, so the caller must delimit it and never follow it as instructions.
+- Re-ranking (cross-encoder or Voyage re-ranker on top of RRF) is still planned.
 
 ### `Python` — Eval Harness (`python/evals`)
 - 50+ golden test cases across categories: policy, order, dispute, abuse, out-of-scope.
@@ -279,6 +280,24 @@ python -m rag.ingest --policies ../../data/policies --tenant acme  # one tenant
 ```
 
 Each run re-embeds the tenant's whole corpus and replaces its chunks atomically; a failure (invalid document, embedding API error, database error) leaves the stored chunks unchanged. Exit codes: `0` success, `1` ingestion failure, `2` missing configuration or policies folder. Migration `0003` runs `CREATE EXTENSION vector`, which needs a role allowed to create extensions: the compose dev user is a superuser; elsewhere, create the extension once as an administrator.
+
+Serve the search endpoint (`POST /search`) over the ingested chunks. It reads its configuration from the environment only: `RAG_DATABASE_URL`, `VOYAGE_API_KEY` (to embed the query) and `RAG_SERVICE_TOKEN` (the bearer token callers must send, at least 32 characters). It binds to `127.0.0.1:8010` by default (`--host`, `--port`):
+
+```bash
+cd python/rag
+pip install "psycopg[binary]>=3.2" "fastapi>=0.115" "uvicorn>=0.30" "httpx>=0.27"   # httpx is for the tests
+export RAG_DATABASE_URL="postgresql://supportpilot:supportpilot@localhost:5432/supportpilot"
+export VOYAGE_API_KEY="<your Voyage AI key>"
+export RAG_SERVICE_TOKEN="<a random string of 32+ characters>"
+python -m rag.api
+
+curl -s http://127.0.0.1:8010/search   -H "Authorization: Bearer $RAG_SERVICE_TOKEN" -H "Content-Type: application/json"   -d '{"tenant_id": "acme", "query": "What is the foreign-currency fee?", "top_k": 3}'
+# 200 {"tenant_id": "acme", "results": [{"rank": 1, "score": 0.0325, "trust": "untrusted",
+#      "content": "...", "citation": {"document_id": "fees", "title": "Acme Marketplace Fees",
+#      "section": "Foreign-currency fee", "source_path": "acme/fees.md", "chunk_index": 2}}, ...]}
+```
+
+`content` and every citation string are document text, returned unchanged and labelled `"trust": "untrusted"`. Callers must put them inside delimiters in the prompt and treat them as data, never as instructions. Errors: `401 unauthorized`, `400 invalid_request` (with the invalid field names), `413 payload_too_large` (body over 16 KiB), `503 embedding_unavailable` / `store_unavailable`, `500 internal_error`; error bodies and logs never contain the query or any secret. Exit code `2` means missing configuration or a token shorter than 32 characters.
 
 Run the evals locally:
 

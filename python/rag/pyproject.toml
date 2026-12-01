@@ -3,7 +3,10 @@ name = "supportpilot-rag"
 version = "0.1.0"
 description = "SupportPilot retrieval (RAG) service."
 requires-python = ">=3.12"
-dependencies = ["psycopg[binary]>=3.2"]
+dependencies = ["psycopg[binary]>=3.2", "fastapi>=0.115", "uvicorn>=0.30"]
+
+[project.optional-dependencies]
+test = ["pytest", "httpx>=0.27"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

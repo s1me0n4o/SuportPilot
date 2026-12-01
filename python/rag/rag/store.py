@@ -7,12 +7,20 @@ from datetime import datetime
 from typing import Any, Callable, Protocol
 
 from rag.chunking import Chunk
+from rag.search import CandidateChunk
 
 DELETE_TENANT_SQL = "DELETE FROM policy_chunks WHERE tenant_id = %s"
 INSERT_CHUNK_SQL = (
     "INSERT INTO policy_chunks "
     "(tenant_id, document_id, chunk_index, title, section, source_path, content, embedding, embedding_model, ingested_at) "
     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::public.vector, %s, %s)"
+)
+_CANDIDATE_COLUMNS = "tenant_id, document_id, chunk_index, title, section, source_path, content"
+LEXICAL_CANDIDATES_SQL = f"SELECT {_CANDIDATE_COLUMNS} FROM policy_chunks WHERE tenant_id = %s"
+VECTOR_CANDIDATES_SQL = (
+    f"SELECT {_CANDIDATE_COLUMNS} FROM policy_chunks "
+    "WHERE tenant_id = %s AND embedding_model = %s "
+    "ORDER BY embedding OPERATOR(public.<=>) %s::public.vector LIMIT %s"
 )
 
 
@@ -79,8 +87,51 @@ class PostgresChunkStore:
             connection.close()
 
 
-def connect_postgres(dsn: str) -> Any:
+class PostgresSearchStore:
+    """Read-only candidate queries for hybrid search. One connection per call; every value is a bound parameter."""
+
+    def __init__(self, connect: Callable[[], Any]) -> None:
+        self._connect = connect
+
+    def lexical_candidates(self, tenant_id: str) -> list[CandidateChunk]:
+        return self._query(LEXICAL_CANDIDATES_SQL, (tenant_id,))
+
+    def vector_candidates(
+        self, tenant_id: str, embedding: list[float], embedding_model: str, limit: int
+    ) -> list[CandidateChunk]:
+        return self._query(VECTOR_CANDIDATES_SQL, (tenant_id, embedding_model, vector_literal(embedding), limit))
+
+    def _query(self, sql: str, params: tuple) -> list[CandidateChunk]:
+        connection = self._connect()
+        try:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(sql, params)
+                rows = cursor.fetchall()
+            finally:
+                cursor.close()
+            connection.rollback()
+        finally:
+            connection.close()
+        return [
+            CandidateChunk(
+                tenant_id=row[0],
+                document_id=row[1],
+                chunk_index=row[2],
+                title=row[3],
+                section=row[4],
+                source_path=row[5],
+                content=row[6],
+            )
+            for row in rows
+        ]
+
+
+def connect_postgres(dsn: str, *, connect_timeout_s: int = 5, statement_timeout_ms: int | None = None) -> Any:
     """Opens a psycopg connection (not autocommit). The only place psycopg is imported."""
     import psycopg
 
-    return psycopg.connect(dsn)
+    kwargs: dict[str, Any] = {"connect_timeout": connect_timeout_s}
+    if statement_timeout_ms is not None:
+        kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+    return psycopg.connect(dsn, **kwargs)

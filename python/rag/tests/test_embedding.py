@@ -170,3 +170,67 @@ def test_default_post_maps_socket_timeout(monkeypatch):
 
     with pytest.raises(EmbeddingError, match="timed out"):
         VoyageEmbedder(API_KEY).embed_documents(["a"])
+
+
+def test_embed_query_sends_query_input_type():
+    post = FakePost()
+
+    vector = embedder(post, model="voyage-3.5-lite", timeout_s=7.0).embed_query("foreign-currency fee")
+
+    assert len(post.calls) == 1
+    call = post.calls[0]
+    assert call["url"] == VOYAGE_EMBEDDINGS_URL
+    assert call["headers"]["Authorization"] == f"Bearer {API_KEY}"
+    assert call["body"] == {
+        "input": ["foreign-currency fee"], "model": "voyage-3.5-lite", "input_type": "query", "output_dimension": 4,
+    }
+    assert call["timeout"] == 7.0
+    assert vector == [0.0, 20.0, 0.0, 0.0]
+
+
+def test_embed_query_documents_still_use_document_input_type():
+    post = FakePost()
+    e = embedder(post)
+
+    e.embed_query("q")
+    e.embed_documents(["d"])
+
+    assert [c["body"]["input_type"] for c in post.calls] == ["query", "document"]
+
+
+def expect_query_error(post, match: str) -> EmbeddingError:
+    with pytest.raises(EmbeddingError, match=match) as info:
+        embedder(post).embed_query("what is the fee?")
+    assert API_KEY not in str(info.value)
+    assert API_KEY not in repr(info.value)
+    return info.value
+
+
+def test_embed_query_timeout_raises():
+    def post(url, headers, body, timeout):
+        raise TimeoutError(f"timed out sending {headers['Authorization']}")
+
+    expect_query_error(post, "timed out")
+
+
+def test_embed_query_network_error_raises():
+    def post(url, headers, body, timeout):
+        raise urllib.error.URLError(f"connection refused for {headers['Authorization']}")
+
+    expect_query_error(post, "request failed")
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_embed_query_http_5xx_raises(status: int):
+    expect_query_error(lambda *a: (status, f'{{"detail": "bad key {API_KEY}"}}'.encode()), f"HTTP {status}")
+
+
+@pytest.mark.parametrize("body", [b"not json", b"{}", b'{"data": [{"no_embedding": 1}]}'])
+def test_embed_query_malformed_body_raises(body: bytes):
+    expect_query_error(lambda *a: (200, body), "malformed")
+
+
+def test_embed_query_wrong_dimension_raises():
+    body = json.dumps({"data": [{"index": 0, "embedding": [0.0] * 3}]}).encode()
+
+    expect_query_error(lambda *a: (200, body), "length 3, expected 4")
