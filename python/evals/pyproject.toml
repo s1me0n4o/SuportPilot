@@ -1,0 +1,13 @@
+[project]
+name = "supportpilot-evals"
+version = "0.1.0"
+description = "SupportPilot eval harness: golden ticket cases, deterministic checks and retrieval calibration."
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
