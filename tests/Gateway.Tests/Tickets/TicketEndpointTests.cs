@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using SupportPilot.Gateway.Authentication;
+using SupportPilot.Gateway.Tests.Authentication;
 using SupportPilot.Gateway.Tickets;
 using SupportPilot.Shared.Tickets;
 
@@ -16,7 +18,7 @@ namespace SupportPilot.Gateway.Tests.Tickets;
 
 public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
 {
-    private const string Tenant = "acme";
+    private const string Tenant = TestApiKeys.AcmeTenant;
     private const string SecretDetail = "secret-detail";
     private const string Subject = "Order not delivered";
     private const string Body = "My order #42 never arrived.";
@@ -125,30 +127,6 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.NotEqual(firstId, secondId);
     }
 
-    public static TheoryData<string[]> InvalidTenantHeaders => new(
-        [],
-        [""],
-        ["ACME"],
-        ["acme corp"],
-        ["../x"],
-        [new string('a', 64)],
-        ["acme", "acme"]);
-
-    [Theory]
-    [MemberData(nameof(InvalidTenantHeaders))]
-    public async Task Post_InvalidTenantHeader_Returns400AndCallsNothing(string[] headerValues)
-    {
-        var store = new FakeTicketStore();
-        var publisher = new FakeTicketPublisher();
-        using var client = CreateClient(store, publisher);
-
-        using var response = await PostAsync(client, ValidBody(), headerValues);
-
-        await AssertValidationProblemAsync(response, TicketEndpoints.TenantHeader);
-        Assert.Empty(store.Tickets);
-        Assert.Empty(publisher.Messages);
-    }
-
     [Theory]
     [InlineData("subject", null)]
     [InlineData("subject", "   ")]
@@ -230,7 +208,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Contains("\\u00E9", json);
         Assert.True(Encoding.UTF8.GetByteCount(json) > 60_000);
 
-        using var response = await SendAsync(client, new StringContent(json, Encoding.UTF8, "application/json"), [Tenant]);
+        using var response = await SendAsync(client, new StringContent(json, Encoding.UTF8, "application/json"), TestApiKeys.Acme);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.Single(store.Tickets);
@@ -246,7 +224,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         large["body"] = new string('b', 300);
 
         using var small = await PostAsync(client, ValidBody());
-        using var tooLarge = await SendAsync(client, new StringContent(JsonSerializer.Serialize(large), Encoding.UTF8, "application/json"), [Tenant]);
+        using var tooLarge = await SendAsync(client, new StringContent(JsonSerializer.Serialize(large), Encoding.UTF8, "application/json"), TestApiKeys.Acme);
 
         Assert.Equal(HttpStatusCode.Accepted, small.StatusCode);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, tooLarge.StatusCode);
@@ -380,7 +358,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         var store = new FakeTicketStore { GetResult = new TicketView(id, TicketStatus.Answered, answer) };
         using var client = CreateClient(store, new FakeTicketPublisher());
 
-        using var response = await GetTicketAsync(client, id.ToString(), ["acme-corp"]);
+        using var response = await GetTicketAsync(client, id.ToString(), TestApiKeys.Other);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
@@ -388,7 +366,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal(id, root.GetProperty("id").GetGuid());
         Assert.Equal("Answered", root.GetProperty("status").GetString());
         Assert.Equal(answer, root.GetProperty("answer").GetString());
-        Assert.Equal((id, "acme-corp"), Assert.Single(store.GetCalls));
+        Assert.Equal((id, TestApiKeys.OtherTenant), Assert.Single(store.GetCalls));
     }
 
     [Fact]
@@ -408,15 +386,15 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Theory]
-    [InlineData("acme")]
-    [InlineData("other-tenant")]
+    [InlineData(TestApiKeys.AcmeTenant)]
+    [InlineData(TestApiKeys.OtherTenant)]
     public async Task Get_UnknownOrOtherTenant_Returns404(string tenant)
     {
         var id = Guid.CreateVersion7();
         var store = new FakeTicketStore { GetResult = null };
         using var client = CreateClient(store, new FakeTicketPublisher());
 
-        using var response = await GetTicketAsync(client, id.ToString(), [tenant]);
+        using var response = await GetTicketAsync(client, id.ToString(), TestApiKeys.KeyFor(tenant));
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
@@ -436,19 +414,6 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
-        Assert.Empty(store.GetCalls);
-    }
-
-    [Theory]
-    [MemberData(nameof(InvalidTenantHeaders))]
-    public async Task Get_InvalidTenantHeader_Returns400AndCallsNothing(string[] headerValues)
-    {
-        var store = new FakeTicketStore { GetResult = new TicketView(Guid.CreateVersion7(), TicketStatus.Pending, null) };
-        using var client = CreateClient(store, new FakeTicketPublisher());
-
-        using var response = await GetTicketAsync(client, Guid.CreateVersion7().ToString(), headerValues);
-
-        await AssertValidationProblemAsync(response, TicketEndpoints.TenantHeader);
         Assert.Empty(store.GetCalls);
     }
 
@@ -564,31 +529,22 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         ["requesterId"] = RequesterId,
     };
 
-    private static Task<HttpResponseMessage> PostAsync(HttpClient client, Dictionary<string, object?> body, string[]? tenantHeader = null)
+    private static Task<HttpResponseMessage> PostAsync(HttpClient client, Dictionary<string, object?> body)
     {
-        return SendAsync(client, JsonContent.Create(body), tenantHeader ?? [Tenant]);
+        return SendAsync(client, JsonContent.Create(body), TestApiKeys.Acme);
     }
 
-    private static async Task<HttpResponseMessage> SendAsync(HttpClient client, HttpContent content, string[] tenantHeader)
+    private static async Task<HttpResponseMessage> SendAsync(HttpClient client, HttpContent content, string apiKey)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, TicketEndpoints.Path) { Content = content };
-        if (tenantHeader.Length > 0)
-        {
-            request.Headers.TryAddWithoutValidation(TicketEndpoints.TenantHeader, tenantHeader);
-        }
-
+        request.Headers.Add(ApiKeyAuthenticationHandler.HeaderName, apiKey);
         return await client.SendAsync(request, Ct);
     }
 
-    private static async Task<HttpResponseMessage> GetTicketAsync(HttpClient client, string id, string[]? tenantHeader = null)
+    private static async Task<HttpResponseMessage> GetTicketAsync(HttpClient client, string id, string apiKey = TestApiKeys.Acme)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{TicketEndpoints.Path}/{id}");
-        var headerValues = tenantHeader ?? [Tenant];
-        if (headerValues.Length > 0)
-        {
-            request.Headers.TryAddWithoutValidation(TicketEndpoints.TenantHeader, headerValues);
-        }
-
+        request.Headers.Add(ApiKeyAuthenticationHandler.HeaderName, apiKey);
         return await client.SendAsync(request, Ct);
     }
 
@@ -608,7 +564,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         var publisher = new FakeTicketPublisher();
         using var client = CreateClient(store, publisher);
 
-        using var response = await SendAsync(client, content, [Tenant]);
+        using var response = await SendAsync(client, content, TestApiKeys.Acme);
 
         Assert.Equal(expected, response.StatusCode);
         Assert.Empty(store.Tickets);

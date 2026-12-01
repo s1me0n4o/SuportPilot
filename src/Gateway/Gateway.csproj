@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <RootNamespace>SupportPilot.Gateway</RootNamespace>
+    <UserSecretsId>SupportPilot-Gateway-6b0f3c2e-8d41-4a7e-9f15-2c7a9e4d1b83</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>

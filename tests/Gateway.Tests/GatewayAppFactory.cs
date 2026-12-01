@@ -3,19 +3,36 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using SupportPilot.Database;
+using SupportPilot.Gateway.Authentication;
+using SupportPilot.Gateway.Tests.Authentication;
 
 namespace SupportPilot.Gateway.Tests;
 
 /// <summary>
 /// The Gateway under test, with the migration runner replaced by a fake so no test touches
-/// PostgreSQL (the factory runs in Development, where migrations run on startup).
+/// PostgreSQL (the factory runs in Development, where migrations run on startup), and the
+/// <see cref="TestApiKeys"/> configured unless <see cref="ConfigureApiKeys"/> is false.
 /// </summary>
 public class GatewayAppFactory : WebApplicationFactory<Program>
 {
     public FakeMigrationRunner MigrationRunner { get; } = new();
 
+    public bool ConfigureApiKeys { get; init; } = true;
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        if (ConfigureApiKeys)
+        {
+            for (var i = 0; i < TestApiKeys.Entries.Count; i++)
+            {
+                var entry = TestApiKeys.Entries[i];
+                var prefix = $"{ApiKeyOptions.SectionName}:Keys:{i}:";
+                builder.UseSetting(prefix + nameof(ApiKeyEntry.Name), entry.Name);
+                builder.UseSetting(prefix + nameof(ApiKeyEntry.TenantId), entry.TenantId);
+                builder.UseSetting(prefix + nameof(ApiKeyEntry.Sha256), entry.Sha256);
+            }
+        }
+
         builder.ConfigureTestServices(services => services.AddSingleton<IMigrationRunner>(MigrationRunner));
     }
 }
