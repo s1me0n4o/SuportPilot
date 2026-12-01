@@ -19,9 +19,9 @@ enough for one builder, with a clear outcome. The milestones are in
 
 ## M2 — Agent with tools
 
-- [ ] Sample marketplace backend: seeded users, orders, payments and disputes per tenant, with a small read API
-- [ ] McpServer: read tools get_order, get_payment, get_user_history over the sample backend, scoped to the tenant
-- [ ] AgentWorker: agent loop with MCP tool calling and step, tool-call and token limits
+- [x] Sample marketplace backend: seeded users, orders, payments and disputes per tenant, with a small read API → 009-sample-marketplace-backend
+- [x] McpServer: read tools get_order, get_payment, get_user_history over the sample backend, scoped to the tenant; the tenant and requester come from the ticket context, never from a tool argument the model fills in, and a tool only returns records where the requester is a party → 010-mcp-read-tools
+- [x] AgentWorker: agent loop with MCP tool calling and step, tool-call and token limits; tool results are untrusted data, delimited like ticket text; the McpServer process is started with an argument list (never a concatenated command string) and gets the tenant and requester from the stored ticket, never from model output → 011-agent-loop-mcp
 
 ## M3 — Knowledge and quality
 
@@ -38,4 +38,5 @@ enough for one builder, with a clear outcome. The milestones are in
 - [ ] Observability: OpenTelemetry traces and cost per ticket in Langfuse
 - [ ] AgentWorker: fall back to the secondary provider (Azure OpenAI) when the primary (Claude) fails
 - [ ] Gateway: transactional outbox so a ticket stored as Pending is always published, even when RabbitMQ was down at submit time
+- [ ] AgentWorker hardening (job 011 security notes): neutralize any `<ticket`/`<tool_result` opening prefix even without a closing `>` or with `<` in its attributes; cap tool result text with a truncation marker so one result can't overshoot the token budget; filter McpServer stderr logging above Debug outside Development; document absolute paths for `McpServer:Command` and its dll; replace the shell denylist with an allowlist of expected executables; catch `Win32Exception` from `Kill` so it doesn't mask the startup error
 - [ ] Database: migration checksums (fail on startup when an applied migration file was changed) and a separate database role for migrations, so the services run with a role that can't change the schema
