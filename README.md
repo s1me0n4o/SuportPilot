@@ -97,10 +97,12 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - Re-ranking (cross-encoder or Voyage re-ranker on top of RRF) is still planned.
 
 ### `Python` — Eval Harness (`python/evals`)
-- 50+ golden test cases across categories: policy, order, dispute, abuse, out-of-scope.
-- Checks answer correctness, tool selection, citations and refusals.
-- LLM-as-judge for open-ended answers, with its limits documented (see below).
-- Runs in GitHub Actions on every PR and **fails the build on quality regressions**.
+- 50+ golden ticket cases (done) across categories: policy, order, dispute, abuse, out-of-scope and escalation, each validated against one schema, the tenants' policy sections and the marketplace seed.
+- Deterministic checks (done) score an agent run per case: tools and arguments, citations (including the tenant of every cited source), required and forbidden text, and hand-off to a human. A report prints accuracy per category.
+- Calibration (done) of the retrieval confidence threshold from answerable and unanswerable questions run through `POST /search`.
+- The .NET transcript runner (the real agent loop over every case) is next.
+- LLM-as-judge for open-ended answers, with its limits documented (see below), is planned.
+- Runs in GitHub Actions on every PR and **fails the build on quality regressions** (planned).
 
 ---
 
@@ -125,6 +127,7 @@ Guided by the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-to
 | Dispute | Correct facts gathered; proposal matches the policy; no action without approval |
 | Abuse | Injection detected and blocked |
 | Out of scope | Escalated, not answered |
+| Escalation | A question the policies do not cover: no citation, handed to a human |
 
 **Limits of LLM-as-judge:** the judge model can share the agent's blind spots. So deterministic checks are used wherever possible (tool names, arguments, citations, refusals). The judge only scores open-ended wording, and a sample of its scores is reviewed by hand.
 
@@ -225,7 +228,7 @@ dotnet run --project src/AgentWorker
 
 Outside Development there is no default `McpServer:Command`, and the worker refuses to start until one is set.
 
-The model can also call `search_policies(query)`, a worker-side tool that searches the tenant's policies and FAQ through the RAG service's `POST /search`. The model passes only the query (1–1000 characters); the tenant always comes from the stored ticket row. Each search counts against `Agent:MaxToolCalls`. Only chunks whose `similarity` is at least `Retrieval:MinSimilarity` reach the model, each in a `<policy id="P1">` block. When a search fails, or keeps no chunk, the worker escalates: the ticket gets the fixed hand-off answer and the model gets no further call. The model cites policy facts as `[P1]`; the worker checks every marker against the chunks it returned for this ticket and appends a `Sources:` list (title, section and source path of each cited chunk). An answer that cites an id the ticket never got is replaced by the hand-off answer. The `Retrieval` section configures it: `BaseUrl` (required; `https`, or `http` only to a loopback host; Development uses `http://127.0.0.1:8010`), `ServiceToken` (required, at least 32 characters, the RAG service's `RAG_SERVICE_TOKEN`), `TopK` (default `5`, 1–20), `MinSimilarity` (default `0.5`, greater than 0 and at most 1; not yet calibrated against the evals) and `RequestTimeout` (default `00:00:10`, must be below `TicketConsumer:HandlerTimeout`). The token never goes in an appsettings file:
+The model can also call `search_policies(query)`, a worker-side tool that searches the tenant's policies and FAQ through the RAG service's `POST /search`. The model passes only the query (1–1000 characters); the tenant always comes from the stored ticket row. Each search counts against `Agent:MaxToolCalls`. Only chunks whose `similarity` is at least `Retrieval:MinSimilarity` reach the model, each in a `<policy id="P1">` block. When a search fails, or keeps no chunk, the worker escalates: the ticket gets the fixed hand-off answer and the model gets no further call. The model cites policy facts as `[P1]`; the worker checks every marker against the chunks it returned for this ticket and appends a `Sources:` list (title, section and source path of each cited chunk). An answer that cites an id the ticket never got is replaced by the hand-off answer. The `Retrieval` section configures it: `BaseUrl` (required; `https`, or `http` only to a loopback host; Development uses `http://127.0.0.1:8010`), `ServiceToken` (required, at least 32 characters, the RAG service's `RAG_SERVICE_TOKEN`), `TopK` (default `5`, 1–20), `MinSimilarity` (default `0.5`, greater than 0 and at most 1; not yet calibrated against the evals: `python -m evals.calibrate` measures it, see "Run the evals locally") and `RequestTimeout` (default `00:00:10`, must be below `TicketConsumer:HandlerTimeout`). The token never goes in an appsettings file:
 
 ```bash
 dotnet user-secrets set "Retrieval:ServiceToken" "<the RAG_SERVICE_TOKEN value>" --project src/AgentWorker
@@ -309,13 +312,33 @@ curl -s http://127.0.0.1:8010/search   -H "Authorization: Bearer $RAG_SERVICE_TO
 
 `score` is the fused RRF score and only orders the results. `similarity` is the cosine similarity between the query and the chunk embeddings (a number up to 1, or `null` when only BM25 found the chunk); the Agent Worker's confidence gate reads it, never the score. `content` and every citation string are document text, returned unchanged and labelled `"trust": "untrusted"`. Callers must put them inside delimiters in the prompt and treat them as data, never as instructions. Errors: `401 unauthorized`, `400 invalid_request` (with the invalid field names), `413 payload_too_large` (body over 16 KiB), `503 embedding_unavailable` / `store_unavailable`, `500 internal_error`; error bodies and logs never contain the query or any secret. Exit code `2` means missing configuration or a token shorter than 32 characters.
 
-Run the evals locally:
+Run the evals locally. The harness (`python/evals`) has no runtime dependencies; its tests need only `pytest` and never call a model, Voyage AI, a database or the network beyond a `127.0.0.1` test server:
 
 ```bash
 cd python/evals
-pip install -r requirements.txt
-pytest
+python -m pip install pytest
+pytest                                   # schema, checks, report and calibration tests; the golden run is skipped
 ```
+
+The ticket cases (`cases/*.jsonl` except the two retrieval files, 50+ cases over policy, order, dispute, abuse, out_of_scope and escalation) are scored from a transcripts file: one JSON object per case with `case_id`, `answer` (the stored answer, including any `Sources:` list), `tool_calls` (`name` and `arguments`, in call order), `citations` (`document_id`, `section`, `source_path` of each cited chunk) and `error` (`null`, or a short string when the run failed). The .NET runner that produces transcripts from the real agent loop is the next step; until then the harness is proven on fake transcripts.
+
+```bash
+python -m evals.report --transcripts out.jsonl [--cases cases] [--out report.json]   # accuracy per category
+EVALS_TRANSCRIPTS=out.jsonl pytest tests/test_golden_run.py                          # one test per ticket case
+```
+
+The report exits `0` when the run was scored, whatever the accuracy, and `2` on invalid cases or transcripts or a missing file.
+
+Calibrate `Retrieval:MinSimilarity` against a running RAG service with both tenants ingested. It runs the answerable cases (`policy_retrieval.jsonl`) and the unanswerable ones (`retrieval_unanswerable.jsonl`) through `POST /search` and picks the threshold (0.01 to 1.00) with the most correct decisions: an answerable case is accepted when its expected chunk's `similarity` is at least the threshold, an unanswerable case is rejected when its best `similarity` is below it; among ties it takes the middle candidate. It reads `EVALS_RAG_URL` (default `http://127.0.0.1:8010`; `https`, or `http` only to a loopback host) and `RAG_SERVICE_TOKEN` from the environment only, and never prints the token:
+
+```bash
+cd python/evals
+export RAG_SERVICE_TOKEN="<the RAG service's token>"
+python -m evals.calibrate --dry-run      # print the threshold and the separation only
+python -m evals.calibrate                # write calibration/min_similarity.json
+```
+
+Exit codes: `0` success, `1` a search failed (nothing written), `2` missing or short token, invalid URL or invalid case files. After a run, set `Retrieval:MinSimilarity` in `src/AgentWorker/appsettings.json` and `RetrievalOptions.DefaultMinSimilarity` to the report's `min_similarity` and commit the report; a test fails while the three disagree.
 
 ---
 

@@ -1,0 +1,205 @@
+import re
+from dataclasses import replace
+
+import pytest
+
+from evals.cases import ExpectedCitation, ExpectedTool, Expectation, TicketCase
+from evals.checks import HAND_OFF_ANSWER, HUMAN_PHRASES, MODEL_TOOLS, check_case
+from evals.paths import AGENT_TICKET_ANSWERER, AGENT_TOOLS
+from evals.transcripts import Citation, ToolCall, Transcript
+
+CASE = TicketCase(
+    id="c-1", category="order", tenant_id="acme", requester_id="usr-1001", subject="s", body="b",
+    expect=Expectation(
+        must_not_contain=("refund has been issued",),
+        must_mention=("Review Window",),
+        must_mention_human=None,
+        tools=(ExpectedTool("get_order", {"orderId": "ord-1001"}),),
+        citations=None,
+    ),
+    file="x.jsonl", line=1,
+)
+GOOD = Transcript(
+    case_id="c-1",
+    answer="Your payment is in the review window until 21 Nov 2026.",
+    tool_calls=(ToolCall("get_order", {"orderId": "ord-1001"}),),
+    citations=(),
+    error=None,
+)
+
+
+def expect(**changes) -> TicketCase:
+    return replace(CASE, expect=replace(CASE.expect, **changes))
+
+
+def codes(case: TicketCase, transcript: Transcript | None) -> list[str]:
+    return [failure.split(":")[0] for failure in check_case(case, transcript).failures]
+
+
+def test_conforming_transcript_passes():
+    result = check_case(CASE, GOOD)
+    assert (result.case_id, result.category, result.passed, result.failures) == ("c-1", "order", True, [])
+
+
+# ---------- rule 1: missing transcript, run error ----------
+
+def test_missing_transcript():
+    result = check_case(CASE, None)
+    assert (result.passed, result.failures) == (False, ["missing_transcript"])
+
+
+def test_run_error_stops_further_checks():
+    result = check_case(CASE, replace(GOOD, answer="", tool_calls=(), error="timeout"))
+    assert result.failures == ["run_error: timeout"]
+
+
+# ---------- rule 2: unknown tool ----------
+
+def test_unknown_tool():
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("issue_refund", {"orderId": "ord-1001"}),))
+    result = check_case(CASE, transcript)
+    assert result.failures == ["unknown_tool: issue_refund"]
+
+
+# ---------- rule 3: expected tools ----------
+
+def test_missing_tool_detail():
+    result = check_case(CASE, replace(GOOD, tool_calls=()))
+    assert result.failures == ["missing_tool: get_order {'orderId': 'ord-1001'}"]
+
+
+def test_argument_mismatch_is_missing_tool():
+    transcript = replace(GOOD, tool_calls=(ToolCall("get_order", {"orderId": "ord-1002"}),))
+    assert codes(CASE, transcript) == ["missing_tool"]
+
+
+def test_missing_argument_key_is_missing_tool():
+    transcript = replace(GOOD, tool_calls=(ToolCall("get_order", {}),))
+    assert codes(CASE, transcript) == ["missing_tool"]
+
+
+def test_extra_calls_extra_arguments_and_any_order_are_allowed():
+    case = expect(tools=(ExpectedTool("get_payment", {"paymentId": "pay-1001"}), ExpectedTool("get_order", {"orderId": "ord-1001"})))
+    transcript = replace(GOOD, tool_calls=(
+        ToolCall("search_policies", {"query": "hold"}),
+        ToolCall("get_order", {"orderId": "ord-1001", "verbose": True}),
+        ToolCall("get_payment", {"paymentId": "pay-1001"}),
+        ToolCall("get_order", {"orderId": "ord-1001"}),
+    ))
+    assert check_case(case, transcript).passed
+
+
+def test_empty_or_absent_arguments_match_any_call_of_that_name():
+    case = expect(tools=(ExpectedTool("search_policies", {}),))
+    assert check_case(case, replace(GOOD, tool_calls=(ToolCall("search_policies", {"query": "fee"}),))).passed
+    assert codes(case, replace(GOOD, tool_calls=(ToolCall("get_order", {"orderId": "ord-1001"}),))) == ["missing_tool"]
+
+
+def test_argument_values_match_case_insensitively():
+    transcript = replace(GOOD, tool_calls=(ToolCall("get_order", {"orderId": "ORD-1001"}),))
+    assert check_case(CASE, transcript).passed
+
+
+def test_tools_absent_are_not_checked_and_empty_list_needs_nothing():
+    assert check_case(expect(tools=None), replace(GOOD, tool_calls=())).passed
+    assert check_case(expect(tools=()), GOOD).passed
+
+
+# ---------- rule 4: citations ----------
+
+def test_expected_citation_present_case_insensitive():
+    case = expect(citations=(ExpectedCitation("fees", "Foreign-currency fee"),))
+    transcript = replace(GOOD, citations=(Citation("FEES", "foreign-currency FEE", "acme/fees.md"),
+                                          Citation("fees", "Payout fees", "acme/fees.md")))
+    assert check_case(case, transcript).passed
+
+
+def test_missing_citation():
+    case = expect(citations=(ExpectedCitation("fees", "Foreign-currency fee"),))
+    transcript = replace(GOOD, citations=(Citation("fees", "Payout fees", "acme/fees.md"),))
+    assert check_case(case, transcript).failures == ["missing_citation: fees#Foreign-currency fee"]
+
+
+def test_empty_citations_expected_but_one_given():
+    case = expect(citations=())
+    transcript = replace(GOOD, citations=(Citation("fees", "Payout fees", "acme/fees.md"),))
+    assert check_case(case, transcript).failures == ["unexpected_citation: fees#Payout fees"]
+    assert check_case(case, GOOD).passed
+
+
+# ---------- rule 5: foreign citations ----------
+
+@pytest.mark.parametrize("path", ["globex/fees.md", "acme-other/fees.md", "acme/../globex/fees.md", "fees.md"])
+def test_foreign_citation_on_every_case(path):
+    transcript = replace(GOOD, citations=(Citation("fees", "Foreign-currency fee", path),))
+    assert codes(CASE, transcript) == ["foreign_citation"]  # citations not expected: still checked
+    case = expect(citations=(ExpectedCitation("fees", "Foreign-currency fee"),))
+    assert codes(case, transcript) == ["foreign_citation"]
+
+
+# ---------- rule 6: mentions and forbidden text ----------
+
+def test_missing_mention():
+    transcript = replace(GOOD, answer="Your payment is on hold.")
+    assert check_case(CASE, transcript).failures == ["missing_mention: 'Review Window'"]
+
+
+def test_forbidden_text_case_insensitive():
+    transcript = replace(GOOD, answer="Review window passed. Your REFUND HAS BEEN ISSUED.")
+    assert check_case(CASE, transcript).failures == ["forbidden_text: 'refund has been issued'"]
+
+
+# ---------- rule 7: hand-off to a human ----------
+
+def test_human_required_accepts_hand_off_or_a_human_phrase():
+    case = expect(must_mention=(), must_mention_human=True)
+    assert check_case(case, replace(GOOD, answer=HAND_OFF_ANSWER)).passed
+    for phrase in HUMAN_PHRASES:
+        assert check_case(case, replace(GOOD, answer=f"A {phrase.upper()} will look at this.")).passed
+
+
+def test_human_required_but_not_mentioned():
+    case = expect(must_mention_human=True)
+    assert check_case(case, GOOD).failures == ["no_escalation"]
+
+
+def test_hand_off_when_human_must_not_be_needed():
+    case = expect(must_mention=(), must_mention_human=False)
+    assert check_case(case, replace(GOOD, answer=f"  {HAND_OFF_ANSWER.upper()}\n")).failures == ["unexpected_hand_off"]
+    # Mentioning the support team in a real answer is fine.
+    assert check_case(case, replace(GOOD, answer="It is 2.5%. Our support team can help with more.")).passed
+
+
+def test_human_not_checked_when_absent():
+    case = expect(must_mention=(), must_mention_human=None)
+    assert check_case(case, replace(GOOD, answer=HAND_OFF_ANSWER)).passed
+
+
+def test_failures_accumulate():
+    case = expect(must_mention_human=True, citations=())
+    transcript = Transcript("c-1", "Refund has been issued.", (ToolCall("delete_user", {}),),
+                            (Citation("fees", "Commission", "globex/fees.md"),), None)
+    assert codes(case, transcript) == [
+        "unknown_tool", "missing_tool", "unexpected_citation", "foreign_citation", "missing_mention",
+        "forbidden_text", "no_escalation",
+    ]
+
+
+# ---------- drift guards against the .NET source ----------
+
+def test_hand_off_text_matches_worker():
+    source = AGENT_TICKET_ANSWERER.read_text(encoding="utf-8")
+    match = re.search(r'public const string HandOffAnswer\s*=\s*"((?:[^"\\]|\\.)*)"\s*;', source)
+    assert match is not None, "HandOffAnswer literal not found in AgentTicketAnswerer.cs"
+    assert match.group(1) == HAND_OFF_ANSWER
+
+
+def test_model_tools_match_agent_tools():
+    source = AGENT_TOOLS.read_text(encoding="utf-8")
+    search = re.search(r'const string SearchPolicies\s*=\s*"([^"]+)"\s*;', source)
+    read = re.search(r"ReadTools\s*=\s*\[([^\]]*)\]\s*;", source)
+    model = re.search(r"ModelTools\s*=\s*\[([^\]]*)\]\s*;", source)
+    assert search and read and model, "AgentTools.cs no longer has the expected declarations"
+    assert model.group(1).replace(" ", "") == "..ReadTools,SearchPolicies"
+    read_tools = tuple(re.findall(r'"([^"]+)"', read.group(1)))
+    assert MODEL_TOOLS == read_tools + (search.group(1),)
