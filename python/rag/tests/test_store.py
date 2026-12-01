@@ -7,14 +7,19 @@ from pathlib import Path
 import pytest
 
 from rag.chunking import Chunk
+from rag.search import CandidateChunk
 from rag.store import (
     DELETE_TENANT_SQL,
     INSERT_CHUNK_SQL,
+    LEXICAL_CANDIDATES_SQL,
+    VECTOR_CANDIDATES_SQL,
     PostgresChunkStore,
+    PostgresSearchStore,
     StoredChunk,
     connect_postgres,
     vector_literal,
 )
+from support import RecordingConnection
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -151,17 +156,88 @@ def test_vector_literal():
 
 
 def test_importing_the_package_does_not_import_psycopg():
-    code = "import sys, rag.ingest, rag.store; print('psycopg' in sys.modules)"
+    code = "import sys, rag.ingest, rag.store, rag.search; print('psycopg' in sys.modules)"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=PACKAGE_ROOT, check=True)
 
     assert result.stdout.strip() == "False"
 
 
-def test_connect_postgres_uses_psycopg(monkeypatch):
+def fake_psycopg(monkeypatch) -> list:
     calls = []
     fake = types.ModuleType("psycopg")
-    fake.connect = lambda dsn: calls.append(dsn) or "connection"
+    fake.connect = lambda dsn, **kwargs: calls.append((dsn, kwargs)) or "connection"
     monkeypatch.setitem(sys.modules, "psycopg", fake)
+    return calls
+
+
+def test_connect_postgres_uses_psycopg(monkeypatch):
+    calls = fake_psycopg(monkeypatch)
 
     assert connect_postgres("postgresql://u:p@h/db") == "connection"
-    assert calls == ["postgresql://u:p@h/db"]
+    assert calls == [("postgresql://u:p@h/db", {"connect_timeout": 5})]
+
+
+def test_connect_postgres_passes_timeouts(monkeypatch):
+    calls = fake_psycopg(monkeypatch)
+
+    connect_postgres("postgresql://u:p@h/db", connect_timeout_s=3, statement_timeout_ms=5000)
+
+    assert calls == [("postgresql://u:p@h/db", {"connect_timeout": 3, "options": "-c statement_timeout=5000"})]
+
+
+ROW = ("acme", "fees", 2, "Acme Fees", "Foreign-currency fee", "acme/fees.md", "A fee of 2.5%; DROP TABLE x;")
+
+
+def search_store_with(connection: RecordingConnection) -> tuple[PostgresSearchStore, list[int]]:
+    opened = []
+
+    def connect():
+        opened.append(1)
+        return connection
+
+    return PostgresSearchStore(connect), opened
+
+
+def test_search_store_queries_are_tenant_parameterised():
+    connection = RecordingConnection(rows=[ROW])
+    store, opened = search_store_with(connection)
+
+    lexical = store.lexical_candidates("acme")
+    vector = store.vector_candidates("acme", [0.5, -1.0], "voyage-3.5", 20)
+
+    assert opened == [1, 1]
+    assert connection.executed == [
+        (LEXICAL_CANDIDATES_SQL, ("acme",)),
+        (VECTOR_CANDIDATES_SQL, ("acme", "voyage-3.5", "[0.5,-1.0]", 20)),
+    ]
+    assert LEXICAL_CANDIDATES_SQL == (
+        "SELECT tenant_id, document_id, chunk_index, title, section, source_path, content "
+        "FROM policy_chunks WHERE tenant_id = %s"
+    )
+    assert "WHERE tenant_id = %s AND embedding_model = %s" in VECTOR_CANDIDATES_SQL
+    assert "ORDER BY embedding OPERATOR(public.<=>) %s::public.vector LIMIT %s" in VECTOR_CANDIDATES_SQL
+    for sql, _ in connection.executed:
+        assert "acme" not in sql and "voyage" not in sql
+        assert sql.lstrip().upper().startswith("SELECT")
+    expected = CandidateChunk(*ROW)
+    assert lexical == [expected] and vector == [expected]
+    assert connection.commits == 0 and connection.closed
+    assert all(cursor.closed for cursor in connection.cursors)
+
+
+def test_search_store_closes_connection_on_failure():
+    connection = RecordingConnection(fail=RuntimeError("canceling statement due to statement timeout"))
+    store, _ = search_store_with(connection)
+
+    with pytest.raises(RuntimeError, match="statement timeout"):
+        store.lexical_candidates("acme")
+
+    assert connection.closed
+    assert all(cursor.closed for cursor in connection.cursors)
+
+
+def test_search_store_with_no_rows_returns_empty_list():
+    store, _ = search_store_with(RecordingConnection(rows=[]))
+
+    assert store.lexical_candidates("acme") == []
+    assert store.vector_candidates("acme", [1.0], "m", 5) == []
