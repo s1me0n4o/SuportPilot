@@ -14,7 +14,7 @@ enough for one builder, with a clear outcome. The milestones are in
 - [x] Gateway: POST /tickets accepts a ticket for a tenant, validates it, stores it as Pending in PostgreSQL and publishes it to RabbitMQ → 004-gateway-post-tickets
 - [x] AgentWorker: consume tickets from RabbitMQ with retries and a dead-letter queue → 005-worker-consume-tickets
 - [x] Database migrations: replace the runtime CREATE TABLE IF NOT EXISTS for tickets with versioned migrations that run on startup or from a command → 006-database-migrations
-- [ ] AgentWorker: answer a ticket with one model call through Microsoft.Extensions.AI (provider from config) and store the answer; GET /tickets/{id} returns status and answer
+- [x] AgentWorker: answer a ticket with one model call through Microsoft.Extensions.AI (provider from config) and store the answer; GET /tickets/{id} returns status and answer → 007-worker-answer-ticket
 - [ ] Authentication: per-tenant API keys on the Gateway; the tenant comes from the authenticated key instead of the trusted X-Tenant-Id header, and a key can only read and create its own tenant's tickets
 
 ## M2 — Agent with tools
