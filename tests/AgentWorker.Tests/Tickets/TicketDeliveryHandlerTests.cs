@@ -3,6 +3,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
+using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Tests.Answering;
 using SupportPilot.AgentWorker.Tickets;
 using SupportPilot.Shared.Tickets;
 
@@ -262,6 +264,30 @@ public class TicketDeliveryHandlerTests
         Assert.DoesNotContain(Ticket.Body, logs);
         Assert.DoesNotContain(Ticket.RequesterId, logs);
         Assert.DoesNotContain(ExceptionMessage, logs);
+    }
+
+    [Fact]
+    public async Task AnsweringHandler_ModelFails_RetriesThenAcksAndSavesNothing()
+    {
+        var chatClient = new FakeChatClient { Throw = new HttpRequestException(ExceptionMessage) };
+        var store = new FakeTicketAnswerStore { Status = TicketStatus.Pending };
+        var answeringHandler = new AnsweringTicketHandler(
+            store,
+            new ChatTicketAnswerer(chatClient, Options.Create(new ModelOptions { ModelId = "m", MaxOutputTokens = 64 })),
+            TimeProvider.System,
+            NullLogger<AnsweringTicketHandler>.Instance);
+        var channel = new FakeDeliveryChannel();
+
+        await CreateHandler(answeringHandler).HandleAsync(Delivery(), channel, Ct);
+
+        Assert.Single(chatClient.Calls);
+        Assert.Empty(store.Saves);
+        Assert.Equal(["publish", "ack"], channel.Calls.Select(call => call.Kind));
+        var publish = channel.Calls[0];
+        Assert.Equal("supportpilot.tickets.submitted.retry.5000ms", publish.Queue);
+        Assert.Equal(2, publish.Properties!.Headers![TicketHeaders.Attempt]);
+        Assert.Equal(typeof(HttpRequestException).FullName, publish.Properties.Headers[TicketHeaders.ErrorType]);
+        Assert.Equal(Tag, channel.Calls[1].DeliveryTag);
     }
 
     private static TicketDeliveryHandler CreateHandler(
