@@ -25,7 +25,7 @@ enough for one builder, with a clear outcome. The milestones are in
 
 ## M3 — Knowledge and quality
 
-- [ ] RAG: sample policy documents and ingestion into pgvector with chunking and embeddings
+- [x] RAG: sample policy documents and ingestion into pgvector with chunking and embeddings → 012-rag-policy-ingestion
 - [ ] RAG: hybrid search (BM25 + vector) endpoint that returns chunks with citations
 - [ ] AgentWorker: retrieve policies through the RAG service and answer with citations
 - [ ] Evals: harness with 50+ golden cases by category and deterministic checks, runnable with pytest
