@@ -68,4 +68,29 @@ public class TicketContractTests
     {
         Assert.Equal("Pending", TicketStatus.Pending.ToString());
     }
+
+    [Fact]
+    public void TicketStatus_Members_ArePendingThenAnswered()
+    {
+        Assert.Equal(["Pending", "Answered"], Enum.GetNames<TicketStatus>());
+    }
+
+    [Theory]
+    [InlineData("Pending", TicketStatus.Pending)]
+    [InlineData("Answered", TicketStatus.Answered)]
+    public void TicketStatusText_Parse_ReadsStoredNames(string value, TicketStatus expected)
+    {
+        Assert.Equal(expected, TicketStatusText.Parse(value));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Bogus")]
+    [InlineData("pending")]
+    [InlineData("1")]
+    [InlineData(" Pending")]
+    public void TicketStatusText_Parse_UnknownValue_Throws(string value)
+    {
+        Assert.Throws<FormatException>(() => TicketStatusText.Parse(value));
+    }
 }
