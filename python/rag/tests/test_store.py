@@ -1,0 +1,167 @@
+import subprocess
+import sys
+import types
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from rag.chunking import Chunk
+from rag.store import (
+    DELETE_TENANT_SQL,
+    INSERT_CHUNK_SQL,
+    PostgresChunkStore,
+    StoredChunk,
+    connect_postgres,
+    vector_literal,
+)
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+
+class FakeCursor:
+    def __init__(self, connection: "FakeConnection"):
+        self.connection = connection
+        self.closed = False
+
+    def execute(self, sql, params=None):
+        self.connection.executed.append((sql, params))
+        if sql.startswith("INSERT"):
+            self.connection.inserts += 1
+            if self.connection.fail_on_insert == self.connection.inserts:
+                raise RuntimeError("insert failed")
+
+    def close(self):
+        self.closed = True
+
+
+class FakeConnection:
+    """A DB-API connection that records statements and can fail on the N-th insert."""
+
+    def __init__(self, fail_on_insert: int | None = None):
+        self.fail_on_insert = fail_on_insert
+        self.inserts = 0
+        self.executed: list[tuple[str, tuple]] = []
+        self.cursors: list[FakeCursor] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self):
+        cursor = FakeCursor(self)
+        self.cursors.append(cursor)
+        return cursor
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+
+
+def stored(tenant: str, index: int, content: str = "Policy text; DROP TABLE x; 'quoted'") -> StoredChunk:
+    chunk = Chunk(tenant, "fees", index, "Fees", "Service fee", f"{tenant}/fees.md", content)
+    return StoredChunk(chunk=chunk, embedding=[0.5, -1.0, 2.0e-5], embedding_model="voyage-3.5", ingested_at=NOW)
+
+
+def store_with(connection: FakeConnection) -> tuple[PostgresChunkStore, list[int]]:
+    opened = []
+
+    def connect():
+        opened.append(1)
+        return connection
+
+    return PostgresChunkStore(connect), opened
+
+
+def test_replace_deletes_tenant_then_inserts_in_one_transaction():
+    connection = FakeConnection()
+    store, opened = store_with(connection)
+    chunks = [stored("acme", 0), stored("acme", 1, "Second chunk")]
+
+    store.replace_tenant("acme", chunks)
+
+    assert opened == [1]
+    assert connection.executed[0] == (DELETE_TENANT_SQL, ("acme",))
+    assert DELETE_TENANT_SQL == "DELETE FROM policy_chunks WHERE tenant_id = %s"
+    assert [sql for sql, _ in connection.executed[1:]] == [INSERT_CHUNK_SQL, INSERT_CHUNK_SQL]
+    assert connection.executed[1][1] == (
+        "acme", "fees", 0, "Fees", "Service fee", "acme/fees.md", "Policy text; DROP TABLE x; 'quoted'",
+        "[0.5,-1.0,2e-05]", "voyage-3.5", NOW,
+    )
+    assert connection.executed[2][1][2] == 1
+    assert connection.executed[2][1][6] == "Second chunk"
+    assert (connection.commits, connection.rollbacks, connection.closed) == (1, 0, True)
+    assert all(cursor.closed for cursor in connection.cursors)
+
+
+def test_sql_is_parameterized_and_casts_the_vector():
+    connection = FakeConnection()
+    store, _ = store_with(connection)
+
+    store.replace_tenant("acme", [stored("acme", 0)])
+
+    for sql, params in connection.executed:
+        assert "Policy text" not in sql
+        assert "acme" not in sql
+        assert "%s" in sql
+    assert "%s::public.vector" in INSERT_CHUNK_SQL
+
+
+def test_replace_with_no_chunks_only_deletes():
+    connection = FakeConnection()
+    store, _ = store_with(connection)
+
+    store.replace_tenant("acme", [])
+
+    assert connection.executed == [(DELETE_TENANT_SQL, ("acme",))]
+    assert connection.commits == 1
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_insert_failure_rolls_back_and_reraises(fail_on: int):
+    connection = FakeConnection(fail_on_insert=fail_on)
+    store, _ = store_with(connection)
+
+    with pytest.raises(RuntimeError, match="insert failed"):
+        store.replace_tenant("acme", [stored("acme", 0), stored("acme", 1)])
+
+    assert (connection.commits, connection.rollbacks, connection.closed) == (0, 1, True)
+    assert connection.inserts == fail_on
+
+
+def test_mismatched_tenant_raises_before_touching_the_database():
+    connection = FakeConnection()
+    store, opened = store_with(connection)
+
+    with pytest.raises(ValueError, match="globex"):
+        store.replace_tenant("acme", [stored("acme", 0), stored("globex", 0)])
+
+    assert opened == []
+    assert connection.executed == []
+
+
+def test_vector_literal():
+    assert vector_literal([1, 0.25, -3.5]) == "[1.0,0.25,-3.5]"
+    assert vector_literal([]) == "[]"
+
+
+def test_importing_the_package_does_not_import_psycopg():
+    code = "import sys, rag.ingest, rag.store; print('psycopg' in sys.modules)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=PACKAGE_ROOT, check=True)
+
+    assert result.stdout.strip() == "False"
+
+
+def test_connect_postgres_uses_psycopg(monkeypatch):
+    calls = []
+    fake = types.ModuleType("psycopg")
+    fake.connect = lambda dsn: calls.append(dsn) or "connection"
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+
+    assert connect_postgres("postgresql://u:p@h/db") == "connection"
+    assert calls == ["postgresql://u:p@h/db"]

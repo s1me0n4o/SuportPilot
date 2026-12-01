@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -49,6 +49,37 @@ public class MigrationCatalogTests
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS answered_at timestamptz NULL;
                 """),
             Normalize(second.Sql));
+    }
+
+    [Fact]
+    public void Embedded_ThirdMigrationCreatesPolicyChunks()
+    {
+        var third = MigrationCatalog.Embedded[2];
+
+        Assert.Equal(3, third.Version);
+        Assert.Equal("create_policy_chunks", third.Name);
+        Assert.Contains("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;", third.Sql);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS policy_chunks", third.Sql);
+        Assert.Contains("embedding       public.vector(1024) NOT NULL", third.Sql);
+        Assert.Contains("PRIMARY KEY (tenant_id, document_id, chunk_index)", third.Sql);
+        Assert.Equal(
+            Normalize("""
+                CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+                CREATE TABLE IF NOT EXISTS policy_chunks (
+                    tenant_id       text         NOT NULL,
+                    document_id     text         NOT NULL,
+                    chunk_index     integer      NOT NULL,
+                    title           text         NOT NULL,
+                    section         text         NOT NULL,
+                    source_path     text         NOT NULL,
+                    content         text         NOT NULL,
+                    embedding       public.vector(1024) NOT NULL,
+                    embedding_model text         NOT NULL,
+                    ingested_at     timestamptz  NOT NULL,
+                    PRIMARY KEY (tenant_id, document_id, chunk_index)
+                );
+                """),
+            Normalize(third.Sql));
     }
 
     [Fact]
