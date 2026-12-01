@@ -290,6 +290,44 @@ public class TicketDeliveryHandlerTests
         Assert.Equal(Tag, channel.Calls[1].DeliveryTag);
     }
 
+    [Fact]
+    public async Task AnsweringHandler_ModelRequestTimesOut_RetriesThenAcksAndSavesNothing()
+    {
+        // The real Anthropic chat client over a fake HTTP handler that never answers: the SDK's
+        // request timeout (below the handler timeout) fires, with no SDK retry, and the failure
+        // takes the queue's normal retry path.
+        var http = new FakeModelHttpHandler { WaitUntilCancelled = true };
+        var modelOptions = new ModelOptions
+        {
+            Provider = "Anthropic",
+            ModelId = "claude-test-model",
+            ApiKey = "sk-ant-fake",
+            MaxOutputTokens = 64,
+            RequestTimeout = TimeSpan.FromMilliseconds(200),
+        };
+        using var chatClient = ChatClientFactory.Create(modelOptions, http.CreateClient());
+        var store = new FakeTicketAnswerStore { Status = TicketStatus.Pending };
+        var answeringHandler = new AnsweringTicketHandler(
+            store,
+            new ChatTicketAnswerer(chatClient, Options.Create(modelOptions)),
+            TimeProvider.System,
+            NullLogger<AnsweringTicketHandler>.Instance);
+        var channel = new FakeDeliveryChannel();
+
+        await CreateHandler(answeringHandler, new TicketConsumerOptions { HandlerTimeout = TimeSpan.FromSeconds(30) })
+            .HandleAsync(Delivery(), channel, Ct)
+            .WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(1, http.Requests);
+        Assert.Empty(store.Saves);
+        Assert.Equal(["publish", "ack"], channel.Calls.Select(call => call.Kind));
+        var publish = channel.Calls[0];
+        Assert.Equal("supportpilot.tickets.submitted.retry.5000ms", publish.Queue);
+        Assert.Equal(2, publish.Properties!.Headers![TicketHeaders.Attempt]);
+        Assert.Equal(typeof(TaskCanceledException).FullName, publish.Properties.Headers[TicketHeaders.ErrorType]);
+        Assert.Equal(Tag, channel.Calls[1].DeliveryTag);
+    }
+
     private static TicketDeliveryHandler CreateHandler(
         ITicketHandler handler,
         TicketConsumerOptions? options = null,

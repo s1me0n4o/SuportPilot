@@ -14,15 +14,31 @@ public static class ChatClientFactory
     public static bool IsSupported(string? provider) =>
         string.Equals(provider, AnthropicProvider, StringComparison.OrdinalIgnoreCase);
 
-    public static IChatClient Create(ModelOptions options)
+    /// <param name="httpClient">Tests pass a client with a fake handler; null uses the SDK's own.</param>
+    public static IChatClient Create(ModelOptions options, HttpClient? httpClient = null)
     {
         if (string.Equals(options.Provider, AnthropicProvider, StringComparison.OrdinalIgnoreCase))
         {
-            var client = new AnthropicClient { ApiKey = options.ApiKey! };
-            return client.AsIChatClient(options.ModelId!, options.MaxOutputTokens);
+            return CreateAnthropicClient(options, httpClient).AsIChatClient(options.ModelId!, options.MaxOutputTokens);
         }
 
         // Never echo the configured value.
         throw new InvalidOperationException($"{ModelOptions.SectionName}:{nameof(ModelOptions.Provider)} is not a supported provider.");
+    }
+
+    /// <summary>
+    /// The Anthropic client with the configured retries (default none, so the ticket queue's retry and
+    /// dead-letter path is the only retry) and a per-request timeout below the handler timeout.
+    /// </summary>
+    public static AnthropicClient CreateAnthropicClient(ModelOptions options, HttpClient? httpClient = null)
+    {
+        var client = new AnthropicClient
+        {
+            ApiKey = options.ApiKey!,
+            MaxRetries = options.MaxRetries,
+            Timeout = options.RequestTimeout,
+        };
+
+        return httpClient is null ? client : (AnthropicClient)client.WithOptions(clientOptions => clientOptions with { HttpClient = httpClient });
     }
 }
