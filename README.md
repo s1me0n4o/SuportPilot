@@ -69,7 +69,8 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ### `.NET` — Gateway (`src/Gateway`)
 - ASP.NET Core API that accepts tickets.
-- Multi-tenant isolation and rate limiting per tenant.
+- Per-tenant API keys (`X-Api-Key`): the tenant of every request comes from its key, and a key only creates and reads its own tenant's tickets.
+- Rate limiting per tenant.
 - Publishes tickets to RabbitMQ and returns immediately (async processing).
 
 ### `.NET` — Agent Worker (`src/AgentWorker`)
@@ -208,18 +209,38 @@ dotnet run --project src/AgentWorker
 
 The worker refuses to start when `Model:ApiKey` is missing. It also needs `ConnectionStrings:Postgres` (set for Development) and, like the Gateway, applies migrations on startup in Development.
 
+Every ticket request needs an API key in the `X-Api-Key` header; without a valid one the Gateway answers `401`. `/health` needs no key. Each key belongs to one tenant, and the tenant of a request comes only from its key (an `X-Tenant-Id` header is ignored). Generate a key for a tenant:
+
+```bash
+dotnet run --project src/Gateway -- new-api-key acme
+# sp_...                      <- the key: shown once, give it to the client
+# { "Name": "acme-20261201120000", "TenantId": "acme", "Sha256": "<64 hex>" }
+```
+
+The Gateway stores only the SHA-256 of each key, in the `ApiKeys:Keys` list. Like `Model:ApiKey`, the entries never go in an appsettings file. Set them with user secrets or environment variables:
+
+```bash
+dotnet user-secrets set "ApiKeys:Keys:0:Name" "acme-20261201120000" --project src/Gateway
+dotnet user-secrets set "ApiKeys:Keys:0:TenantId" "acme" --project src/Gateway
+dotnet user-secrets set "ApiKeys:Keys:0:Sha256" "<64 hex>" --project src/Gateway
+# or
+export ApiKeys__Keys__0__Name="acme-20261201120000" ApiKeys__Keys__0__TenantId="acme" ApiKeys__Keys__0__Sha256="<64 hex>"
+```
+
+A tenant may have several keys (for rotation). The Gateway refuses to start when an entry has an empty or duplicate name, an invalid tenant, or a hash that is not 64 lowercase hex characters or is used twice. With no keys configured it starts, and every ticket request gets `401`. To revoke a key, remove its entry and restart.
+
 Submit a ticket, then poll it until it is answered:
 
 ```bash
-curl -s -X POST http://localhost:5270/tickets -H "X-Tenant-Id: acme" -H "Content-Type: application/json" \
+curl -s -X POST http://localhost:5270/tickets -H "X-Api-Key: $SUPPORTPILOT_API_KEY" -H "Content-Type: application/json" \
   -d '{"subject":"Payout method","body":"How do I change my payout method?","requesterId":"user-42"}'
 # 202 { "id": "<id>", "status": "Pending" }
 
-curl -s http://localhost:5270/tickets/<id> -H "X-Tenant-Id: acme"
+curl -s http://localhost:5270/tickets/<id> -H "X-Api-Key: $SUPPORTPILOT_API_KEY"
 # 200 { "id": "<id>", "status": "Answered", "answer": "..." }   ("answer" is null while the ticket is Pending)
 ```
 
-`GET /tickets/{id}` only returns the tenant's own tickets: an unknown id and another tenant's ticket both get the same empty 404.
+`GET /tickets/{id}` only returns the key's own tenant's tickets: an unknown id and another tenant's ticket both get the same empty 404.
 
 Run the evals locally:
 
