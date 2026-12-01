@@ -11,11 +11,11 @@ public static class ToolResultFormatter
     public const string UnknownToolName = "unknown";
 
     /// <summary>
-    /// The tool name if it is allowlisted, otherwise <c>unknown</c>, so the model's own string never reaches the
-    /// attribute or a log.
+    /// The tool name if it is one of <see cref="AgentTools.ModelTools"/>, otherwise <c>unknown</c>, so the model's own
+    /// string never reaches the attribute or a log.
     /// </summary>
     public static string SafeName(string? toolName) =>
-        AgentTools.IsAllowed(toolName) ? toolName! : UnknownToolName;
+        AgentTools.IsModelTool(toolName) ? toolName! : UnknownToolName;
 
     public static string Wrap(string toolName, ToolCallOutcome outcome)
     {

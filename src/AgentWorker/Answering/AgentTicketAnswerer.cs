@@ -1,17 +1,24 @@
+using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
+using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Answers a ticket with an agent loop: the model may call the allowlisted McpServer read tools, then answers from
-/// their results. One tool session (one McpServer process) is started per call, with the ticket's stored tenant and
-/// requester, before the first model call. Step, tool-call and token limits end the loop with
-/// <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is not retried at the same cost.
-/// Model and session-start exceptions are not caught: they reach the delivery handler, which retries or
-/// dead-letters the message. Logs never contain the ticket text, the answer, tool arguments or tool results.
+/// Answers a ticket with an agent loop: the model may call the allowlisted McpServer read tools and the worker-side
+/// <c>search_policies</c> tool, then answers from their results. One tool session (one McpServer process) is started
+/// per call, with the ticket's stored tenant and requester, before the first model call. Policy searches always use
+/// the stored ticket's tenant; only chunks that pass the similarity gate reach the model, and a failed or
+/// unconfident search ends the loop. Every <c>[Pn]</c> citation in the answer must be a chunk returned for this
+/// ticket, and a <c>Sources:</c> list is appended. Step, tool-call and token limits, a failed or unconfident search
+/// and an invalid citation end with <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is
+/// not retried at the same cost. Model and session-start exceptions are not caught: they reach the delivery handler,
+/// which retries or dead-letters the message. Logs never contain the ticket text, the answer, tool arguments, search
+/// queries or tool results.
 /// </summary>
 public sealed partial class AgentTicketAnswerer : ITicketAnswerer
 {
@@ -24,24 +31,34 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
     private const string OutcomeSteps = "limit_steps";
     private const string OutcomeToolCalls = "limit_tool_calls";
     private const string OutcomeTokens = "limit_tokens";
+    private const string OutcomeSearchFailed = "policy_search_failed";
+    private const string OutcomeNoConfidentPolicy = "no_confident_policy";
+    private const string OutcomeInvalidCitation = "invalid_citation";
+    private const string SearchOutcomeOk = "ok";
 
     private readonly IChatClient _chatClient;
     private readonly IToolSessionFactory _sessionFactory;
+    private readonly IPolicySearchClient _policySearch;
     private readonly ModelOptions _model;
     private readonly AgentOptions _agent;
+    private readonly RetrievalOptions _retrieval;
     private readonly ILogger<AgentTicketAnswerer> _logger;
 
     public AgentTicketAnswerer(
         IChatClient chatClient,
         IToolSessionFactory sessionFactory,
+        IPolicySearchClient policySearch,
         IOptions<ModelOptions> modelOptions,
         IOptions<AgentOptions> agentOptions,
+        IOptions<RetrievalOptions> retrievalOptions,
         ILogger<AgentTicketAnswerer> logger)
     {
         _chatClient = chatClient;
         _sessionFactory = sessionFactory;
+        _policySearch = policySearch;
         _model = modelOptions.Value;
         _agent = agentOptions.Value;
+        _retrieval = retrievalOptions.Value;
         _logger = logger;
     }
 
@@ -56,6 +73,8 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
             new(ChatRole.User, TicketPrompt.BuildUserMessage(ticket)),
         ];
         var usage = new LoopUsage();
+        var policies = new PolicySearchTool();
+        List<AITool> tools = [.. session.Tools, PolicySearchTool.Declaration];
 
         for (var step = 1; step <= _agent.MaxSteps; step++)
         {
@@ -64,12 +83,12 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
                 return HandOff(ticket, usage, OutcomeTokens);
             }
 
-            var offerTools = step < _agent.MaxSteps && usage.ToolCalls < _agent.MaxToolCalls && session.Tools.Count > 0;
+            var offerTools = step < _agent.MaxSteps && usage.ToolCalls < _agent.MaxToolCalls;
             var options = new ChatOptions
             {
                 ModelId = _model.ModelId,
                 MaxOutputTokens = _model.MaxOutputTokens,
-                Tools = offerTools ? [.. session.Tools] : null,
+                Tools = offerTools ? [.. tools] : null,
                 // No tool choice without tools: the model must answer in text.
                 ToolMode = offerTools ? ChatToolMode.Auto : null,
             };
@@ -87,8 +106,13 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
                     throw new EmptyModelAnswerException();
                 }
 
+                if (!TryAppendSources(answer, policies, out var cited))
+                {
+                    return HandOff(ticket, usage, OutcomeInvalidCitation);
+                }
+
                 LogFinished(_logger, ticket.TicketId, ticket.TenantId, usage.Steps, usage.ToolCalls, usage.InputTokens, usage.OutputTokens, OutcomeAnswered);
-                return answer;
+                return cited;
             }
 
             if (!offerTools)
@@ -105,17 +129,29 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
             var results = new List<AIContent>(calls.Count);
             foreach (var call in calls)
             {
-                ToolCallOutcome outcome;
-                if (usage.ToolCalls < _agent.MaxToolCalls)
+                if (usage.ToolCalls >= _agent.MaxToolCalls)
                 {
-                    usage.ToolCalls++;
-                    outcome = await session.CallAsync(call.Name, call.Arguments, cancellationToken);
-                }
-                else
-                {
-                    outcome = new ToolCallOutcome(true, ToolCallLimitText);
+                    var limited = new ToolCallOutcome(true, ToolCallLimitText);
+                    LogToolCall(_logger, ticket.TicketId, ToolResultFormatter.SafeName(call.Name), "error");
+                    results.Add(new FunctionResultContent(call.CallId, ToolResultFormatter.Wrap(call.Name, limited)));
+                    continue;
                 }
 
+                usage.ToolCalls++;
+                if (string.Equals(call.Name, AgentTools.SearchPolicies, StringComparison.Ordinal))
+                {
+                    var search = await SearchPoliciesAsync(ticket, call, policies, cancellationToken);
+                    if (search.HandOffOutcome is { } handOffOutcome)
+                    {
+                        return HandOff(ticket, usage, handOffOutcome);
+                    }
+
+                    LogToolCall(_logger, ticket.TicketId, AgentTools.SearchPolicies, search.IsError ? "error" : "ok");
+                    results.Add(new FunctionResultContent(call.CallId, search.Result));
+                    continue;
+                }
+
+                var outcome = await session.CallAsync(call.Name, call.Arguments, cancellationToken);
                 LogToolCall(_logger, ticket.TicketId, ToolResultFormatter.SafeName(call.Name), outcome.IsError ? "error" : "ok");
                 results.Add(new FunctionResultContent(call.CallId, ToolResultFormatter.Wrap(call.Name, outcome)));
             }
@@ -125,6 +161,79 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
 
         return HandOff(ticket, usage, OutcomeSteps);
     }
+
+    /// <summary>
+    /// Runs one <c>search_policies</c> call for the stored ticket's tenant. An invalid query is an error result
+    /// without a search; a failed search or one without a confident chunk ends the loop.
+    /// </summary>
+    private async Task<SearchCallResult> SearchPoliciesAsync(
+        TicketSubmitted ticket, FunctionCallContent call, PolicySearchTool policies, CancellationToken cancellationToken)
+    {
+        if (!PolicySearchTool.TryReadQuery(call.Arguments, out var query))
+        {
+            var invalid = ToolResultFormatter.Wrap(AgentTools.SearchPolicies, new ToolCallOutcome(true, PolicySearchTool.InvalidQueryText));
+            return new SearchCallResult(invalid, IsError: true, HandOffOutcome: null);
+        }
+
+        var result = await _policySearch.SearchAsync(ticket.TenantId, query, cancellationToken);
+        if (!result.Succeeded)
+        {
+            LogSearch(_logger, ticket.TicketId, 0, 0, OutcomeSearchFailed);
+            return new SearchCallResult(string.Empty, IsError: true, OutcomeSearchFailed);
+        }
+
+        // The gate reads only the cosine similarity, never the RRF score.
+        var kept = result.Chunks
+            .Where(chunk => chunk.Similarity is { } similarity && similarity >= _retrieval.MinSimilarity)
+            .ToList();
+        if (kept.Count == 0)
+        {
+            LogSearch(_logger, ticket.TicketId, result.Chunks.Count, 0, OutcomeNoConfidentPolicy);
+            return new SearchCallResult(string.Empty, IsError: true, OutcomeNoConfidentPolicy);
+        }
+
+        LogSearch(_logger, ticket.TicketId, result.Chunks.Count, kept.Count, SearchOutcomeOk);
+        return new SearchCallResult(PolicySearchTool.Format(policies.Register(kept)), IsError: false, HandOffOutcome: null);
+    }
+
+    /// <summary>
+    /// Checks every <c>[Pn]</c> marker against the chunks returned for this ticket and appends a <c>Sources:</c> list
+    /// of the cited ids, in id order. False when a marker names an id that was never returned. An answer without
+    /// markers is returned unchanged.
+    /// </summary>
+    private static bool TryAppendSources(string answer, PolicySearchTool policies, out string cited)
+    {
+        cited = answer;
+        var ids = new SortedDictionary<int, RegisteredPolicy>();
+        foreach (Match match in CitationPattern().Matches(answer))
+        {
+            if (!policies.TryGet(match.Groups["id"].Value, out var policy))
+            {
+                return false;
+            }
+
+            ids[int.Parse(policy.Id.AsSpan(1), System.Globalization.CultureInfo.InvariantCulture)] = policy;
+        }
+
+        if (ids.Count == 0)
+        {
+            return true;
+        }
+
+        var text = new StringBuilder(answer).Append("\n\nSources:");
+        foreach (var policy in ids.Values)
+        {
+            text.Append("\n[").Append(policy.Id).Append("] ")
+                .Append(PolicySearchTool.OneLine(policy.Chunk.Title)).Append(", ")
+                .Append(PolicySearchTool.OneLine(policy.Chunk.Section)).Append(" (")
+                .Append(PolicySearchTool.OneLine(policy.Chunk.SourcePath)).Append(')');
+        }
+
+        cited = text.ToString();
+        return true;
+    }
+
+    private sealed record SearchCallResult(string Result, bool IsError, string? HandOffOutcome);
 
     private string HandOff(TicketSubmitted ticket, LoopUsage usage, string outcome)
     {
@@ -168,4 +277,10 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId}: tool {ToolName} returned {ToolOutcome}")]
     private static partial void LogToolCall(ILogger logger, Guid ticketId, string toolName, string toolOutcome);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId}: policy search returned {ResultCount} results, kept {KeptCount}, outcome {SearchOutcome}")]
+    private static partial void LogSearch(ILogger logger, Guid ticketId, int resultCount, int keptCount, string searchOutcome);
+
+    [GeneratedRegex(@"\[(?<id>P[0-9]+)\]", RegexOptions.CultureInvariant)]
+    private static partial Regex CitationPattern();
 }

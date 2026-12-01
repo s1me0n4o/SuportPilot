@@ -6,6 +6,8 @@ using Microsoft.Extensions.Hosting;
 using Npgsql;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Retrieval;
+using SupportPilot.AgentWorker.Tests.Retrieval;
 using SupportPilot.AgentWorker.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -31,6 +33,7 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         Assert.IsType<McpToolSessionFactory>(provider.GetRequiredService<IToolSessionFactory>());
         Assert.IsType<McpServerProcessLauncher>(provider.GetRequiredService<IMcpServerProcessLauncher>());
         Assert.IsType<PostgresTicketAnswerStore>(provider.GetRequiredService<ITicketAnswerStore>());
+        Assert.IsType<RagPolicySearchClient>(provider.GetRequiredService<IPolicySearchClient>());
         Assert.NotNull(provider.GetRequiredService<NpgsqlDataSource>());
         Assert.Same(TimeProvider.System, provider.GetRequiredService<TimeProvider>());
         Assert.NotNull(provider.GetRequiredService<TicketDeliveryHandler>());
@@ -115,6 +118,42 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         await host.StopAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(0, launcher.Starts);
+    }
+
+    [Fact]
+    public void Host_WithoutRetrievalSettings_FailsAtStartupNamingKeys()
+    {
+        var settings = ModelOptionsTests.ValidSettings();
+        settings.Remove("Retrieval:BaseUrl");
+        settings.Remove("Retrieval:ServiceToken");
+        using var provider = BuildProvider(settings);
+
+        var exception = Assert.Throws<Microsoft.Extensions.Options.OptionsValidationException>(
+            () => provider.GetRequiredService<Microsoft.Extensions.Options.IStartupValidator>().Validate());
+
+        Assert.Contains("Retrieval:BaseUrl is required.", exception.Failures);
+        Assert.Contains("Retrieval:ServiceToken is required.", exception.Failures);
+    }
+
+    [Fact]
+    public async Task Host_WithValidRetrievalSettings_StartsWithoutCallingTheRagService()
+    {
+        var settings = ModelOptionsTests.ValidSettings();
+        settings["ConnectionStrings:Postgres"] = UnreachablePostgres;
+        // Port 1 on loopback: any request would fail, and none may be sent while the host starts.
+        settings["Retrieval:BaseUrl"] = "http://127.0.0.1:1";
+        settings["Retrieval:ServiceToken"] = RetrievalOptionsTests.SentinelToken;
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+        builder.Configuration.AddInMemoryCollection(settings);
+        builder.Services.AddTicketConsumer(builder.Configuration);
+        builder.Services.AddTicketAnswering(builder.Configuration);
+        builder.Services.RemoveAll<IHostedService>();
+        using var host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        Assert.IsType<AgentTicketAnswerer>(host.Services.GetRequiredService<ITicketAnswerer>());
+        Assert.IsType<RagPolicySearchClient>(host.Services.GetRequiredService<IPolicySearchClient>());
+        await host.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Theory]

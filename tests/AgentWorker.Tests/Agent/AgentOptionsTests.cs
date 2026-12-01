@@ -109,6 +109,8 @@ public class AgentOptionsTests
             {
                 ["Model:ApiKey"] = "sk-ant-fake",
                 ["McpServer:Command"] = "dotnet",
+                ["Retrieval:BaseUrl"] = "https://rag.internal.example",
+                ["Retrieval:ServiceToken"] = new string('t', 32),
             })
             .Build();
         using var provider = BuildProvider(configuration);
@@ -130,7 +132,13 @@ public class AgentOptionsTests
         var directory = Path.Combine(RepoRoot.Find(), "src", "AgentWorker");
         var configuration = new ConfigurationBuilder()
             .AddJsonFile(Path.Combine(directory, "appsettings.json"))
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Model:ApiKey"] = "sk-ant-fake" })
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Model:ApiKey"] = "sk-ant-fake",
+                // Retrieval has no production BaseUrl or token either; set them so the only failure is the missing command.
+                ["Retrieval:BaseUrl"] = "https://rag.internal.example",
+                ["Retrieval:ServiceToken"] = new string('t', 32),
+            })
             .Build();
         using var provider = BuildProvider(configuration);
 

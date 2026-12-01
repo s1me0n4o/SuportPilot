@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using SupportPilot.AgentWorker.Agent;
+using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
@@ -24,12 +25,18 @@ public static class TicketAnsweringServiceCollectionExtensions
     private const string McpStartupTimeoutKey = AgentOptions.SectionName + ":" + nameof(AgentOptions.McpStartupTimeout);
     private const string CommandKey = McpServerLaunchOptions.SectionName + ":" + nameof(McpServerLaunchOptions.Command);
     private const string ArgumentsKey = McpServerLaunchOptions.SectionName + ":" + nameof(McpServerLaunchOptions.Arguments);
+    private const string BaseUrlKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.BaseUrl);
+    private const string ServiceTokenKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.ServiceToken);
+    private const string TopKKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.TopK);
+    private const string MinSimilarityKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.MinSimilarity);
+    private const string RetrievalRequestTimeoutKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.RequestTimeout);
     private const string HandlerTimeoutKey = TicketConsumerOptions.SectionName + ":" + nameof(TicketConsumerOptions.HandlerTimeout);
 
     /// <summary>
     /// Registers ticket answering (the agent loop) and makes <see cref="AnsweringTicketHandler"/> the <see cref="ITicketHandler"/>.
     /// Nothing connects or launches here: the connection string is read when the data source is first resolved, the
-    /// model client connects on its first request, and an McpServer process starts only when a ticket is handled.
+    /// model client connects on its first request, an McpServer process starts only when a ticket is handled, and the
+    /// RAG service is called only when the model searches the policies.
     /// Validation messages name keys, never values.
     /// </summary>
     public static IServiceCollection AddTicketAnswering(this IServiceCollection services, IConfiguration configuration)
@@ -85,6 +92,37 @@ public static class TicketAnsweringServiceCollectionExtensions
                 options => options.Arguments is null || !options.Arguments.Any(SetsTicketContext),
                 $"{ArgumentsKey} must not set the ticket context.")
             .ValidateOnStart();
+
+        services.AddOptions<RetrievalOptions>()
+            .Bind(configuration.GetSection(RetrievalOptions.SectionName))
+            .Validate(options => !string.IsNullOrWhiteSpace(options.BaseUrl), $"{BaseUrlKey} is required.")
+            .Validate(
+                options => string.IsNullOrWhiteSpace(options.BaseUrl) || RetrievalOptions.IsHttpUrl(options.BaseUrl),
+                $"{BaseUrlKey} must be an absolute http or https URI.")
+            .Validate(
+                options => !RetrievalOptions.IsHttpUrl(options.BaseUrl) || RetrievalOptions.IsAllowedBaseUrl(options.BaseUrl),
+                $"{BaseUrlKey} must use https unless the host is loopback.")
+            .Validate(options => !string.IsNullOrWhiteSpace(options.ServiceToken), $"{ServiceTokenKey} is required.")
+            .Validate(
+                options => string.IsNullOrWhiteSpace(options.ServiceToken) || options.ServiceToken.Length >= RetrievalOptions.MinServiceTokenLength,
+                $"{ServiceTokenKey} must be at least {RetrievalOptions.MinServiceTokenLength} characters.")
+            .Validate(
+                options => options.TopK is >= RetrievalOptions.MinTopK and <= RetrievalOptions.MaxAllowedTopK,
+                $"{TopKKey} must be between {RetrievalOptions.MinTopK} and {RetrievalOptions.MaxAllowedTopK}.")
+            .Validate(
+                options => options.MinSimilarity is > 0 and <= 1,
+                $"{MinSimilarityKey} must be greater than 0 and at most 1.")
+            .Validate(options => options.RequestTimeout > TimeSpan.Zero, $"{RetrievalRequestTimeoutKey} must be positive.")
+            .Validate<IOptions<TicketConsumerOptions>>(
+                (options, consumer) => options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout < consumer.Value.HandlerTimeout,
+                $"{RetrievalRequestTimeoutKey} must be less than {HandlerTimeoutKey}.")
+            .ValidateOnStart();
+
+        // The answerer is a singleton and keeps its typed client, so connections are recycled by the primary handler
+        // rather than by the factory's handler rotation. RetrievalOptions.RequestTimeout bounds each request.
+        services.AddHttpClient<IPolicySearchClient, RagPolicySearchClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
+            .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
 
         services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<ModelOptions>>().Value));
         services.AddSingleton<IMcpServerProcessLauncher, McpServerProcessLauncher>();
