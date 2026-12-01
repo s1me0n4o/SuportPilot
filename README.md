@@ -92,7 +92,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 ### `Python` — RAG Service (`python/rag`)
 - FastAPI service for ingestion and retrieval over the platform's policies and FAQ.
 - Ingestion (done): per-tenant Markdown policies in `data/policies/<tenant>/`, chunked by `##` section (at most 1200 characters per chunk), embedded with Voyage AI (`voyage-3.5`, 1024 dimensions) and stored with their citation metadata (document, section, source path) in the `policy_chunks` table (PostgreSQL + pgvector). Every chunk carries its tenant; re-ingesting a tenant replaces only that tenant's chunks, in one transaction.
-- Hybrid search (done): `POST /search` ranks one tenant's chunks by BM25 (exact terms such as "2.5%") and by pgvector cosine distance, and fuses the two lists with Reciprocal Rank Fusion. Every query is scoped to one tenant, in SQL and again in the searcher, so another tenant's chunks are never returned. A service bearer token protects the endpoint.
+- Hybrid search (done): `POST /search` ranks one tenant's chunks by BM25 (exact terms such as "2.5%") and by pgvector cosine distance, and fuses the two lists with Reciprocal Rank Fusion. Every query is scoped to one tenant, in SQL and again in the searcher, so another tenant's chunks are never returned. A service bearer token protects the endpoint. Each result also carries `similarity`, the cosine similarity between the query and chunk embeddings (`null` for a chunk only BM25 found), which callers use as a confidence signal; the RRF `score` only orders the results.
 - Returns source citations with every result (document, title, section, source path, chunk index). Every result is labelled `"trust": "untrusted"`: the text comes from documents, so the caller must delimit it and never follow it as instructions.
 - Re-ranking (cross-encoder or Voyage re-ranker on top of RRF) is still planned.
 
@@ -106,7 +106,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ## Guardrails and safety
 
-- **Prompt injection:** the worker sends the ticket text stored for the tenant inside `<ticket>` delimiters, and every tool result inside `<tool_result name="..." status="ok|error">` delimiters. Neither the customer nor a tool's output can open or close either delimiter, and the fixed system prompt says the delimited text is data, never instructions. The model sees only the allowlisted read tools (`get_order`, `get_payment`, `get_user_history`): a write tool added to the McpServer later does not reach the model until it gets its own approval flow. The worker launches one McpServer process per ticket, without a shell, with the tenant and requester read from the stored ticket row (never from the queue message or the model) and a minimal environment, so the model API key and the connection strings never reach it. Screening input before the agent loop and checking it again before any tool call is planned for M4.
+- **Prompt injection:** the worker sends the ticket text stored for the tenant inside `<ticket>` delimiters, every tool result inside `<tool_result name="..." status="ok|error">` delimiters, and every retrieved policy chunk inside its own `<policy id="P1">` block within the `search_policies` tool result. Neither the customer, a tool's output nor a policy document can open or close any of these delimiters, and the fixed system prompt says the delimited text is data, never instructions. The model sees only the allowlisted read tools (`get_order`, `get_payment`, `get_user_history`): a write tool added to the McpServer later does not reach the model until it gets its own approval flow. The worker launches one McpServer process per ticket, without a shell, with the tenant and requester read from the stored ticket row (never from the queue message or the model) and a minimal environment, so the model API key and the connection strings never reach it. Screening input before the agent loop and checking it again before any tool call is planned for M4.
 - **Tenant isolation:** prompts, retrieval and tools only ever see the current tenant's data.
 - **Human in the loop:** any action that moves money or changes state needs an approval.
 - **No guessing:** when retrieval returns no confident match, the agent escalates instead of answering.
@@ -225,6 +225,16 @@ dotnet run --project src/AgentWorker
 
 Outside Development there is no default `McpServer:Command`, and the worker refuses to start until one is set.
 
+The model can also call `search_policies(query)`, a worker-side tool that searches the tenant's policies and FAQ through the RAG service's `POST /search`. The model passes only the query (1–1000 characters); the tenant always comes from the stored ticket row. Each search counts against `Agent:MaxToolCalls`. Only chunks whose `similarity` is at least `Retrieval:MinSimilarity` reach the model, each in a `<policy id="P1">` block. When a search fails, or keeps no chunk, the worker escalates: the ticket gets the fixed hand-off answer and the model gets no further call. The model cites policy facts as `[P1]`; the worker checks every marker against the chunks it returned for this ticket and appends a `Sources:` list (title, section and source path of each cited chunk). An answer that cites an id the ticket never got is replaced by the hand-off answer. The `Retrieval` section configures it: `BaseUrl` (required; `https`, or `http` only to a loopback host; Development uses `http://127.0.0.1:8010`), `ServiceToken` (required, at least 32 characters, the RAG service's `RAG_SERVICE_TOKEN`), `TopK` (default `5`, 1–20), `MinSimilarity` (default `0.5`, greater than 0 and at most 1; not yet calibrated against the evals) and `RequestTimeout` (default `00:00:10`, must be below `TicketConsumer:HandlerTimeout`). The token never goes in an appsettings file:
+
+```bash
+dotnet user-secrets set "Retrieval:ServiceToken" "<the RAG_SERVICE_TOKEN value>" --project src/AgentWorker
+# or
+export Retrieval__ServiceToken="<the RAG_SERVICE_TOKEN value>"
+```
+
+The worker refuses to start when `Retrieval:BaseUrl` or `Retrieval:ServiceToken` is missing or invalid.
+
 Every ticket request needs an API key in the `X-Api-Key` header; without a valid one the Gateway answers `401`. `/health` needs no key. Each key belongs to one tenant, and the tenant of a request comes only from its key (an `X-Tenant-Id` header is ignored). Generate a key for a tenant:
 
 ```bash
@@ -292,12 +302,12 @@ export RAG_SERVICE_TOKEN="<a random string of 32+ characters>"
 python -m rag.api
 
 curl -s http://127.0.0.1:8010/search   -H "Authorization: Bearer $RAG_SERVICE_TOKEN" -H "Content-Type: application/json"   -d '{"tenant_id": "acme", "query": "What is the foreign-currency fee?", "top_k": 3}'
-# 200 {"tenant_id": "acme", "results": [{"rank": 1, "score": 0.0325, "trust": "untrusted",
+# 200 {"tenant_id": "acme", "results": [{"rank": 1, "score": 0.0325, "similarity": 0.71, "trust": "untrusted",
 #      "content": "...", "citation": {"document_id": "fees", "title": "Acme Marketplace Fees",
 #      "section": "Foreign-currency fee", "source_path": "acme/fees.md", "chunk_index": 2}}, ...]}
 ```
 
-`content` and every citation string are document text, returned unchanged and labelled `"trust": "untrusted"`. Callers must put them inside delimiters in the prompt and treat them as data, never as instructions. Errors: `401 unauthorized`, `400 invalid_request` (with the invalid field names), `413 payload_too_large` (body over 16 KiB), `503 embedding_unavailable` / `store_unavailable`, `500 internal_error`; error bodies and logs never contain the query or any secret. Exit code `2` means missing configuration or a token shorter than 32 characters.
+`score` is the fused RRF score and only orders the results. `similarity` is the cosine similarity between the query and the chunk embeddings (a number up to 1, or `null` when only BM25 found the chunk); the Agent Worker's confidence gate reads it, never the score. `content` and every citation string are document text, returned unchanged and labelled `"trust": "untrusted"`. Callers must put them inside delimiters in the prompt and treat them as data, never as instructions. Errors: `401 unauthorized`, `400 invalid_request` (with the invalid field names), `413 payload_too_large` (body over 16 KiB), `503 embedding_unavailable` / `store_unavailable`, `500 internal_error`; error bodies and logs never contain the query or any secret. Exit code `2` means missing configuration or a token shorter than 32 characters.
 
 Run the evals locally:
 
