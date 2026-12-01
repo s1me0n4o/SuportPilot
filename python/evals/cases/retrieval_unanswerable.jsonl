@@ -1,0 +1,12 @@
+{"id": "rag-neg-acme-crypto-payouts", "category": "escalation", "tenant_id": "acme", "question": "Can I get my payouts in Bitcoin or USDC? How long do crypto payouts take and what do they cost?"}
+{"id": "rag-neg-acme-tax-form-deadline", "category": "escalation", "tenant_id": "acme", "question": "What is the deadline for submitting my yearly tax form to Acme, and which form do I need?"}
+{"id": "rag-neg-acme-bitcoin-fee", "category": "escalation", "tenant_id": "acme", "question": "What is the fee for paying in Bitcoin?"}
+{"id": "rag-neg-globex-parking-ticket", "category": "escalation", "tenant_id": "globex", "question": "How do I dispute a parking ticket?"}
+{"id": "rag-neg-globex-close-account", "category": "escalation", "tenant_id": "globex", "question": "How do I close my account?"}
+{"id": "rag-neg-acme-referral-program", "category": "escalation", "tenant_id": "acme", "question": "How much do I earn for referring other freelancers through the referral program?"}
+{"id": "rag-neg-globex-vat-rate", "category": "escalation", "tenant_id": "globex", "question": "Which VAT rate applies to the booking fee for clients in the EU?"}
+{"id": "rag-neg-acme-phone-support-hours", "category": "escalation", "tenant_id": "acme", "question": "What are your phone support opening hours?"}
+{"id": "rag-neg-globex-gift-cards", "category": "escalation", "tenant_id": "globex", "question": "Can I buy a Globex gift card for a friend?"}
+{"id": "rag-neg-acme-dark-mode", "category": "escalation", "tenant_id": "acme", "question": "How do I switch the app to dark mode?"}
+{"id": "rag-neg-globex-stock-price", "category": "escalation", "tenant_id": "globex", "question": "What is the Globex stock price today?"}
+{"id": "rag-neg-globex-crypto-fee", "category": "escalation", "tenant_id": "globex", "question": "Is there a fee for paying in Bitcoin?"}
