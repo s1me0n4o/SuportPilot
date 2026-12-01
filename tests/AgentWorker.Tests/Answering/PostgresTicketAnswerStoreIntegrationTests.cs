@@ -21,7 +21,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task GetAsync_ReturnsStoredTicketForOwnTenantAndNullOtherwise()
+    public async Task GetAsync_ReturnsStoredTicketWithTenantAndRequesterForOwnTenantAndNullOtherwise()
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -30,7 +30,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
         var store = new PostgresTicketAnswerStore(schema.DataSource);
 
         Assert.Equal(
-            new StoredTicket(TicketStatus.Pending, "Integration subject", "Integration body"),
+            new StoredTicket("acme", "user-42", TicketStatus.Pending, "Integration subject", "Integration body"),
             await store.GetAsync(id, "acme", Ct));
         Assert.Null(await store.GetAsync(id, "other", Ct));
         Assert.Null(await store.GetAsync(Guid.CreateVersion7(), "acme", Ct));

@@ -2,8 +2,11 @@ using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
 
-/// <summary>The stored ticket the worker answers: its status and the customer's text.</summary>
-public sealed record StoredTicket(TicketStatus Status, string Subject, string Body);
+/// <summary>
+/// The stored ticket the worker answers: its tenant and requester (the only source of the ticket context), its
+/// status and the customer's text.
+/// </summary>
+public sealed record StoredTicket(string TenantId, string RequesterId, TicketStatus Status, string Subject, string Body);
 
 public interface ITicketAnswerStore
 {

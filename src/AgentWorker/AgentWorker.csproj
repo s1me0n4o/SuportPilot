@@ -2,13 +2,16 @@
 
   <PropertyGroup>
     <RootNamespace>SupportPilot.AgentWorker</RootNamespace>
+    <!-- dotnet run starts in the project folder, so the relative McpServer path in appsettings.Development.json resolves. -->
+    <RunWorkingDirectory>$(MSBuildProjectDirectory)</RunWorkingDirectory>
     <UserSecretsId>dotnet-AgentWorker-25052004-4f5d-40a9-aa87-6e53eeffbe23</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="Anthropic" Version="13.15.0" />
-    <PackageReference Include="Microsoft.Extensions.AI" Version="10.5.1" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.6" />
+    <PackageReference Include="Microsoft.Extensions.AI" Version="10.11.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.14" />
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.0" />
     <PackageReference Include="Npgsql" Version="9.0.5" />
     <PackageReference Include="RabbitMQ.Client" Version="7.3.0" />
   </ItemGroup>
