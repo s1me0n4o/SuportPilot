@@ -4,7 +4,7 @@ import pytest
 
 from rag.embedding import EmbeddingError
 from rag.search import Citation, HybridSearcher, SearchHit, SearchUnavailable
-from support import FakeQueryEmbedder, FakeSearchStore, candidate
+from support import FakeQueryEmbedder, FakeSearchStore, candidate, cosine
 
 QUERY = "foreign currency fee"
 
@@ -111,6 +111,42 @@ def test_hit_carries_citation_and_unchanged_content():
     assert hit.tenant_id == "acme"
     assert hit.content == content
     assert hit.citation == Citation("fees", "Acme Fees", "Foreign-currency fee", "acme/fees.md", 2)
+
+
+def test_hits_carry_vector_similarity():
+    store = FakeSearchStore()
+    query_vector = [1.0, 0.0, 0.0]
+    store.add(candidate("acme", "a", 0, "unrelated words"), [1.0, 0.0, 0.0])
+    store.add(candidate("acme", "both", 0, "foreign currency fee of 2.5%"), [0.6, 0.8, 0.0])
+    store.add(candidate("acme", "c", 0, "more unrelated words"), [0.0, 1.0, 0.0])
+
+    hits = searcher(store, FakeQueryEmbedder(query_vector)).search("acme", QUERY, 3)
+
+    by_key = {(hit.citation.document_id, hit.citation.chunk_index): hit for hit in hits}
+    assert by_key[("a", 0)].similarity == pytest.approx(1.0)
+    assert by_key[("both", 0)].similarity == pytest.approx(cosine([0.6, 0.8, 0.0], query_vector))
+    assert by_key[("c", 0)].similarity == pytest.approx(0.0)
+    # Ranking still follows the fused RRF score, not the similarity.
+    assert keys(hits)[0] == ("both", 0)
+    assert [hit.score for hit in hits] == sorted((hit.score for hit in hits), reverse=True)
+
+
+def test_bm25_only_hit_has_no_similarity():
+    class VectorLimitedStore(FakeSearchStore):
+        def vector_candidates(self, tenant_id, embedding, embedding_model, limit):
+            return super().vector_candidates(tenant_id, embedding, embedding_model, 1)
+
+    store = VectorLimitedStore()
+    store.add(candidate("acme", "near", 0, "unrelated words"), [1.0, 0.0, 0.0])
+    store.add(candidate("acme", "lex", 0, "foreign currency fee"), [0.0, 0.0, 1.0])
+
+    hits = searcher(store, FakeQueryEmbedder([1.0, 0.0, 0.0])).search("acme", QUERY, 5)
+
+    by_key = {(hit.citation.document_id, hit.citation.chunk_index): hit for hit in hits}
+    assert by_key[("lex", 0)].similarity is None
+    assert by_key[("near", 0)].similarity == pytest.approx(1.0)
+    # Score is the RRF score: a single first rank in one list.
+    assert by_key[("lex", 0)].score == pytest.approx(1 / 61)
 
 
 def test_searcher_passes_tenant_model_and_limit_to_the_store():

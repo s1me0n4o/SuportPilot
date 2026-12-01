@@ -116,6 +116,7 @@ def _result(rank: int, hit: SearchHit) -> dict[str, Any]:
     return {
         "rank": rank,
         "score": hit.score,
+        "similarity": hit.similarity,
         "trust": TRUST_LABEL,
         "content": hit.content,
         "citation": {

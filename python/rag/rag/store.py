@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Protocol
@@ -18,7 +19,8 @@ INSERT_CHUNK_SQL = (
 _CANDIDATE_COLUMNS = "tenant_id, document_id, chunk_index, title, section, source_path, content"
 LEXICAL_CANDIDATES_SQL = f"SELECT {_CANDIDATE_COLUMNS} FROM policy_chunks WHERE tenant_id = %s"
 VECTOR_CANDIDATES_SQL = (
-    f"SELECT {_CANDIDATE_COLUMNS} FROM policy_chunks "
+    f"SELECT {_CANDIDATE_COLUMNS}, 1 - (embedding OPERATOR(public.<=>) %s::public.vector) AS similarity "
+    "FROM policy_chunks "
     "WHERE tenant_id = %s AND embedding_model = %s "
     "ORDER BY embedding OPERATOR(public.<=>) %s::public.vector LIMIT %s"
 )
@@ -94,14 +96,17 @@ class PostgresSearchStore:
         self._connect = connect
 
     def lexical_candidates(self, tenant_id: str) -> list[CandidateChunk]:
-        return self._query(LEXICAL_CANDIDATES_SQL, (tenant_id,))
+        return self._query(LEXICAL_CANDIDATES_SQL, (tenant_id,), with_similarity=False)
 
     def vector_candidates(
         self, tenant_id: str, embedding: list[float], embedding_model: str, limit: int
     ) -> list[CandidateChunk]:
-        return self._query(VECTOR_CANDIDATES_SQL, (tenant_id, embedding_model, vector_literal(embedding), limit))
+        literal = vector_literal(embedding)
+        return self._query(
+            VECTOR_CANDIDATES_SQL, (literal, tenant_id, embedding_model, literal, limit), with_similarity=True
+        )
 
-    def _query(self, sql: str, params: tuple) -> list[CandidateChunk]:
+    def _query(self, sql: str, params: tuple, *, with_similarity: bool) -> list[CandidateChunk]:
         connection = self._connect()
         try:
             cursor = connection.cursor()
@@ -122,9 +127,18 @@ class PostgresSearchStore:
                 section=row[4],
                 source_path=row[5],
                 content=row[6],
+                similarity=_similarity(row[7]) if with_similarity else None,
             )
             for row in rows
         ]
+
+
+def _similarity(value: Any) -> float | None:
+    """The cosine similarity as a float; None when missing or not finite (a zero vector has no direction)."""
+    if value is None:
+        return None
+    similarity = float(value)
+    return similarity if math.isfinite(similarity) else None
 
 
 def connect_postgres(dsn: str, *, connect_timeout_s: int = 5, statement_timeout_ms: int | None = None) -> Any:

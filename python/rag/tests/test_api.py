@@ -30,9 +30,10 @@ class FakeSearcher:
         return self.hits[:top_k]
 
 
-def hit(content="A foreign-currency fee of 2.5% applies.", document="fees", index=2, score=0.0325) -> SearchHit:
+def hit(content="A foreign-currency fee of 2.5% applies.", document="fees", index=2, score=0.0325,
+        similarity=0.71) -> SearchHit:
     citation = Citation(document, "Acme Marketplace Fees", "Foreign-currency fee", f"acme/{document}.md", index)
-    return SearchHit(tenant_id="acme", citation=citation, content=content, score=score)
+    return SearchHit(tenant_id="acme", citation=citation, content=content, score=score, similarity=similarity)
 
 
 def client(searcher) -> TestClient:
@@ -54,18 +55,31 @@ def test_search_returns_cited_untrusted_results():
         "tenant_id": "acme",
         "results": [
             {
-                "rank": 1, "score": 0.0325, "trust": "untrusted", "content": "A foreign-currency fee of 2.5% applies.",
+                "rank": 1, "score": 0.0325, "similarity": 0.71, "trust": "untrusted",
+                "content": "A foreign-currency fee of 2.5% applies.",
                 "citation": {"document_id": "fees", "title": "Acme Marketplace Fees", "section": "Foreign-currency fee",
                              "source_path": "acme/fees.md", "chunk_index": 2},
             },
             {
-                "rank": 2, "score": 0.01, "trust": "untrusted", "content": "Second.",
+                "rank": 2, "score": 0.01, "similarity": 0.71, "trust": "untrusted", "content": "Second.",
                 "citation": {"document_id": "payments", "title": "Acme Marketplace Fees", "section": "Foreign-currency fee",
                              "source_path": "acme/payments.md", "chunk_index": 0},
             },
         ],
     }
     assert searcher.calls == [("acme", QUERY, 2)]
+
+
+def test_result_includes_similarity():
+    searcher = FakeSearcher([hit(similarity=0.64), hit("BM25 only.", "payments", 0, 0.01, similarity=None)])
+
+    response = post(searcher, {"tenant_id": "acme", "query": QUERY, "top_k": 2})
+
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert [result["similarity"] for result in results] == [0.64, None]
+    assert '"similarity":null' in response.text
+    assert [result["score"] for result in results] == [0.0325, 0.01]
 
 
 def test_top_k_defaults_to_5():
