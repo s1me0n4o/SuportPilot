@@ -55,6 +55,55 @@ public class TicketInfrastructureIntegrationTests
     }
 
     [Fact]
+    public async Task PostgresStore_GetAsync_ReturnsPendingTicketWithoutAnswer()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var ticket = NewTicket();
+        await MigrateAsync(schema.DataSource);
+        var store = new PostgresTicketStore(schema.DataSource);
+        await store.AddAsync(ticket, Ct);
+
+        Assert.Equal(new TicketView(ticket.Id, TicketStatus.Pending, null), await store.GetAsync(ticket.Id, ticket.TenantId, Ct));
+    }
+
+    [Fact]
+    public async Task PostgresStore_GetAsync_ReturnsAnswerAndStatus()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var ticket = NewTicket();
+        await MigrateAsync(schema.DataSource);
+        var store = new PostgresTicketStore(schema.DataSource);
+        await store.AddAsync(ticket, Ct);
+        await using (var answer = schema.DataSource.CreateCommand(
+            "UPDATE tickets SET status = 'Answered', answer = $2, answered_at = now() WHERE id = $1"))
+        {
+            answer.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ticket.Id });
+            answer.Parameters.Add(new NpgsqlParameter<string> { TypedValue = "Your order ships tomorrow. ✓" });
+            await answer.ExecuteNonQueryAsync(Ct);
+        }
+
+        Assert.Equal(
+            new TicketView(ticket.Id, TicketStatus.Answered, "Your order ships tomorrow. ✓"),
+            await store.GetAsync(ticket.Id, ticket.TenantId, Ct));
+    }
+
+    [Fact]
+    public async Task PostgresStore_GetAsync_OtherTenantOrUnknownId_ReturnsNull()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var ticket = NewTicket();
+        await MigrateAsync(schema.DataSource);
+        var store = new PostgresTicketStore(schema.DataSource);
+        await store.AddAsync(ticket, Ct);
+
+        Assert.Null(await store.GetAsync(ticket.Id, "other", Ct));
+        Assert.Null(await store.GetAsync(Guid.CreateVersion7(), ticket.TenantId, Ct));
+    }
+
+    [Fact]
     public async Task RabbitMqPublisher_PublishesPersistentMessage()
     {
         SkipUnlessOptedIn();
@@ -108,6 +157,10 @@ public class TicketInfrastructureIntegrationTests
         Assert.Equal("ticket.submitted", found.BasicProperties.Type);
         Assert.Equal(message, TicketSubmitted.FromUtf8Json(found.Body.Span));
     }
+
+    private static Task<IReadOnlyList<Migration>> MigrateAsync(NpgsqlDataSource dataSource) =>
+        new PostgresMigrationRunner(dataSource, MigrationCatalog.Embedded, NullLogger<PostgresMigrationRunner>.Instance)
+            .MigrateAsync(Ct);
 
     private static void SkipUnlessOptedIn() =>
         Assert.SkipUnless(Environment.GetEnvironmentVariable(OptInVariable) == "1", SkipReason);

@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SupportPilot.Gateway.Tickets;
 using SupportPilot.Shared.Tickets;
@@ -352,6 +353,140 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
+    public async Task Get_PendingTicket_Returns200WithNullAnswer()
+    {
+        var id = Guid.CreateVersion7();
+        var store = new FakeTicketStore { GetResult = new TicketView(id, TicketStatus.Pending, null) };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, id.ToString());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        var root = document.RootElement;
+        Assert.Equal(["id", "status", "answer"], root.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(id, root.GetProperty("id").GetGuid());
+        Assert.Equal("Pending", root.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("answer").ValueKind);
+        Assert.Equal((id, Tenant), Assert.Single(store.GetCalls));
+    }
+
+    [Fact]
+    public async Task Get_AnsweredTicket_Returns200WithAnswer()
+    {
+        var id = Guid.CreateVersion7();
+        const string answer = "Your order ships tomorrow. ✓";
+        var store = new FakeTicketStore { GetResult = new TicketView(id, TicketStatus.Answered, answer) };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, id.ToString(), ["acme-corp"]);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        var root = document.RootElement;
+        Assert.Equal(id, root.GetProperty("id").GetGuid());
+        Assert.Equal("Answered", root.GetProperty("status").GetString());
+        Assert.Equal(answer, root.GetProperty("answer").GetString());
+        Assert.Equal((id, "acme-corp"), Assert.Single(store.GetCalls));
+    }
+
+    [Fact]
+    public async Task Get_PendingTicketWithStoredAnswer_ReturnsNullAnswer()
+    {
+        var id = Guid.CreateVersion7();
+        var store = new FakeTicketStore { GetResult = new TicketView(id, TicketStatus.Pending, "stray answer") };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, id.ToString());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync(Ct);
+        Assert.DoesNotContain("stray answer", body);
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(JsonValueKind.Null, document.RootElement.GetProperty("answer").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("acme")]
+    [InlineData("other-tenant")]
+    public async Task Get_UnknownOrOtherTenant_Returns404(string tenant)
+    {
+        var id = Guid.CreateVersion7();
+        var store = new FakeTicketStore { GetResult = null };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, id.ToString(), [tenant]);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal((id, tenant), Assert.Single(store.GetCalls));
+    }
+
+    [Theory]
+    [InlineData("not-a-guid")]
+    [InlineData("123")]
+    [InlineData("0193a1b2-c3d4-7e5f-8a9b")]
+    public async Task Get_NonGuidId_Returns404(string id)
+    {
+        var store = new FakeTicketStore { GetResult = new TicketView(Guid.CreateVersion7(), TicketStatus.Pending, null) };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, id);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Empty(store.GetCalls);
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidTenantHeaders))]
+    public async Task Get_InvalidTenantHeader_Returns400AndCallsNothing(string[] headerValues)
+    {
+        var store = new FakeTicketStore { GetResult = new TicketView(Guid.CreateVersion7(), TicketStatus.Pending, null) };
+        using var client = CreateClient(store, new FakeTicketPublisher());
+
+        using var response = await GetTicketAsync(client, Guid.CreateVersion7().ToString(), headerValues);
+
+        await AssertValidationProblemAsync(response, TicketEndpoints.TenantHeader);
+        Assert.Empty(store.GetCalls);
+    }
+
+    [Fact]
+    public async Task Get_StoreFails_Returns503()
+    {
+        var logs = new CapturingLoggerProvider();
+        var id = Guid.CreateVersion7();
+        var store = new FakeTicketStore { ExceptionToThrow = new InvalidOperationException(SecretDetail) };
+        using var client = CreateClient(store, new FakeTicketPublisher(), loggerProvider: logs);
+
+        using var response = await GetTicketAsync(client, id.ToString());
+
+        await AssertReadUnavailableAsync(response);
+        Assert.Single(store.GetCalls);
+        var error = Assert.Single(logs.Lines, line => line.Contains("could not be read", StringComparison.Ordinal));
+        Assert.Contains(id.ToString(), error);
+        Assert.Contains(Tenant, error);
+        Assert.Contains(typeof(InvalidOperationException).FullName!, error);
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+    }
+
+    [Fact]
+    public async Task Get_StoreTimesOut_Returns503()
+    {
+        var store = new FakeTicketStore { WaitUntilCancelled = true };
+        using var client = CreateClient(store, new FakeTicketPublisher(), TimeSpan.FromMilliseconds(200));
+
+        var stopwatch = Stopwatch.StartNew();
+        using var response = await GetTicketAsync(client, Guid.CreateVersion7().ToString());
+        stopwatch.Stop();
+
+        await AssertReadUnavailableAsync(response);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4), $"Took {stopwatch.Elapsed}.");
+        Assert.True(store.ObservedCancellation);
+    }
+
+    [Fact]
     public void Services_RegisterRealAdaptersWithoutConnecting()
     {
         var services = _factory.Services;
@@ -387,11 +522,17 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         FakeTicketStore store,
         FakeTicketPublisher publisher,
         TimeSpan? dependencyTimeout = null,
-        long? maxRequestBodySize = null)
+        long? maxRequestBodySize = null,
+        ILoggerProvider? loggerProvider = null)
     {
         return _factory
             .WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
             {
+                if (loggerProvider is not null)
+                {
+                    services.AddSingleton(loggerProvider);
+                }
+
                 services.AddSingleton<ITicketStore>(store);
                 services.AddSingleton<ITicketPublisher>(publisher);
                 if (dependencyTimeout is { } timeout)
@@ -437,6 +578,28 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         }
 
         return await client.SendAsync(request, Ct);
+    }
+
+    private static async Task<HttpResponseMessage> GetTicketAsync(HttpClient client, string id, string[]? tenantHeader = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{TicketEndpoints.Path}/{id}");
+        var headerValues = tenantHeader ?? [Tenant];
+        if (headerValues.Length > 0)
+        {
+            request.Headers.TryAddWithoutValidation(TicketEndpoints.TenantHeader, headerValues);
+        }
+
+        return await client.SendAsync(request, Ct);
+    }
+
+    private static async Task AssertReadUnavailableAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        var body = await response.Content.ReadAsStringAsync(Ct);
+        Assert.Contains(TicketEndpoints.ReadUnavailableTitle, body);
+        Assert.DoesNotContain(SecretDetail, body);
+        Assert.DoesNotContain("Exception", body);
     }
 
     private async Task AssertRejectedAsync(HttpContent content, HttpStatusCode expected)

@@ -4,7 +4,8 @@ using SupportPilot.Gateway.Tickets;
 namespace SupportPilot.Gateway.Tests.Tickets;
 
 /// <summary>
-/// In-memory <see cref="ITicketStore"/> that records calls, and can throw or wait until cancelled.
+/// In-memory <see cref="ITicketStore"/> that records calls, and can throw or wait until cancelled
+/// (both <see cref="AddAsync"/> and <see cref="GetAsync"/>). <see cref="GetAsync"/> returns <see cref="GetResult"/>.
 /// </summary>
 internal sealed class FakeTicketStore : ITicketStore
 {
@@ -19,6 +20,10 @@ internal sealed class FakeTicketStore : ITicketStore
     public IReadOnlyList<Ticket> Tickets => _calls.Select(call => call.Ticket).ToList();
 
     public IReadOnlyList<long> Sequences => _calls.Select(call => call.Sequence).ToList();
+
+    public TicketView? GetResult { get; init; }
+
+    public ConcurrentQueue<(Guid Id, string TenantId)> GetCalls { get; } = new();
 
     public async Task AddAsync(Ticket ticket, CancellationToken cancellationToken)
     {
@@ -41,5 +46,30 @@ internal sealed class FakeTicketStore : ITicketStore
         {
             throw ExceptionToThrow;
         }
+    }
+
+    public async Task<TicketView?> GetAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+    {
+        GetCalls.Enqueue((id, tenantId));
+
+        if (WaitUntilCancelled)
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                ObservedCancellation = cancellationToken.IsCancellationRequested;
+                throw;
+            }
+        }
+
+        if (ExceptionToThrow is not null)
+        {
+            throw ExceptionToThrow;
+        }
+
+        return GetResult;
     }
 }

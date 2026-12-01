@@ -211,6 +211,25 @@ public class TicketValidatorTests
             errors.Keys.Order(StringComparer.Ordinal));
     }
 
+    [Theory]
+    [InlineData("a")]
+    [InlineData("acme-corp")]
+    public void ValidateTenantId_Valid_ReturnsNull(string tenantId)
+    {
+        Assert.Null(TicketValidator.ValidateTenantId(tenantId));
+    }
+
+    [Theory]
+    [InlineData(null, "The X-Tenant-Id header is required.")]
+    [InlineData("", "The X-Tenant-Id header is required.")]
+    [InlineData("ACME", "The X-Tenant-Id header must be a lowercase slug of 1-63 characters (a-z, 0-9, '-'), sent once.")]
+    [InlineData("acme,acme", "The X-Tenant-Id header must be a lowercase slug of 1-63 characters (a-z, 0-9, '-'), sent once.")]
+    public void ValidateTenantId_Invalid_ReturnsSameMessageAsValidate(string? tenantId, string expected)
+    {
+        Assert.Equal(expected, TicketValidator.ValidateTenantId(tenantId));
+        Assert.Equal([expected], TicketValidator.Validate(tenantId, Valid)[TenantKey]);
+    }
+
     private static void AssertValidity(IDictionary<string, string[]> errors, string key, bool valid)
     {
         if (valid)
