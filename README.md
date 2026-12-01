@@ -91,7 +91,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ### `Python` — RAG Service (`python/rag`)
 - FastAPI service for ingestion and retrieval over the platform's policies and FAQ.
-- Chunking, embeddings, PostgreSQL + pgvector.
+- Ingestion (done): per-tenant Markdown policies in `data/policies/<tenant>/`, chunked by `##` section (at most 1200 characters per chunk), embedded with Voyage AI (`voyage-3.5`, 1024 dimensions) and stored with their citation metadata (document, section, source path) in the `policy_chunks` table (PostgreSQL + pgvector). Every chunk carries its tenant; re-ingesting a tenant replaces only that tenant's chunks, in one transaction.
 - Hybrid search (BM25 + vector) with re-ranking.
 - Returns source citations with every result.
 
@@ -265,6 +265,20 @@ dotnet run --project src/McpServer -- --Ticket:TenantId acme --Ticket:RequesterI
 export Ticket__TenantId=acme Ticket__RequesterId=usr-1001
 dotnet run --project src/McpServer
 ```
+
+Ingest the sample policies into pgvector (the `policy_chunks` table comes from migration `0003`, so run the migrations first). The ingestion reads its secrets from the environment only: `RAG_DATABASE_URL` (a PostgreSQL connection string) and `VOYAGE_API_KEY` (a Voyage AI key):
+
+```bash
+cd python/rag
+pip install "psycopg[binary]>=3.2"
+export RAG_DATABASE_URL="postgresql://supportpilot:supportpilot@localhost:5432/supportpilot"
+export VOYAGE_API_KEY="<your Voyage AI key>"
+python -m rag.ingest --policies ../../data/policies                # every tenant
+python -m rag.ingest --policies ../../data/policies --tenant acme  # one tenant
+# acme: 4 documents, N chunks
+```
+
+Each run re-embeds the tenant's whole corpus and replaces its chunks atomically; a failure (invalid document, embedding API error, database error) leaves the stored chunks unchanged. Exit codes: `0` success, `1` ingestion failure, `2` missing configuration or policies folder. Migration `0003` runs `CREATE EXTENSION vector`, which needs a role allowed to create extensions: the compose dev user is a superuser; elsewhere, create the extension once as an administrator.
 
 Run the evals locally:
 
