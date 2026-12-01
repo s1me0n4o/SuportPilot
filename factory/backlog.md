@@ -13,7 +13,7 @@ enough for one builder, with a clear outcome. The milestones are in
 - [x] docker-compose with RabbitMQ and PostgreSQL, plus a health check endpoint on the Gateway → 003-compose-health-check
 - [x] Gateway: POST /tickets accepts a ticket for a tenant, validates it, stores it as Pending in PostgreSQL and publishes it to RabbitMQ → 004-gateway-post-tickets
 - [x] AgentWorker: consume tickets from RabbitMQ with retries and a dead-letter queue → 005-worker-consume-tickets
-- [ ] Database migrations: replace the runtime CREATE TABLE IF NOT EXISTS for tickets with versioned migrations that run on startup or from a command
+- [x] Database migrations: replace the runtime CREATE TABLE IF NOT EXISTS for tickets with versioned migrations that run on startup or from a command → 006-database-migrations
 - [ ] AgentWorker: answer a ticket with one model call through Microsoft.Extensions.AI (provider from config) and store the answer; GET /tickets/{id} returns status and answer
 - [ ] Authentication: per-tenant API keys on the Gateway; the tenant comes from the authenticated key instead of the trusted X-Tenant-Id header, and a key can only read and create its own tenant's tickets
 
@@ -38,3 +38,4 @@ enough for one builder, with a clear outcome. The milestones are in
 - [ ] Observability: OpenTelemetry traces and cost per ticket in Langfuse
 - [ ] AgentWorker: fall back to the secondary provider (Azure OpenAI) when the primary (Claude) fails
 - [ ] Gateway: transactional outbox so a ticket stored as Pending is always published, even when RabbitMQ was down at submit time
+- [ ] Database: migration checksums (fail on startup when an applied migration file was changed) and a separate database role for migrations, so the services run with a role that can't change the schema
