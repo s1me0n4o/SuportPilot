@@ -100,6 +100,12 @@ def test_embedding_model_filter_excludes_other_models(connect):
     assert all(r.document_id != "payments" for r in store.vector_candidates("acme", QUERY_VECTOR, "fake", 10))
 
 
+def test_vector_candidates_carry_cosine_similarity(connect):
+    rows = PostgresSearchStore(connect).vector_candidates("acme", QUERY_VECTOR, "fake", 10)
+
+    assert [r.similarity for r in rows] == pytest.approx([0.9 / 0.82 ** 0.5, 0.5 / 0.5 ** 0.5, 0.1 / 0.82 ** 0.5])
+
+
 def test_lexical_candidates_are_tenant_scoped(connect):
     rows = PostgresSearchStore(connect).lexical_candidates("acme")
 

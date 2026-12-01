@@ -203,12 +203,13 @@ def test_search_store_queries_are_tenant_parameterised():
     store, opened = search_store_with(connection)
 
     lexical = store.lexical_candidates("acme")
+    connection.rows = [ROW + (0.83,)]
     vector = store.vector_candidates("acme", [0.5, -1.0], "voyage-3.5", 20)
 
     assert opened == [1, 1]
     assert connection.executed == [
         (LEXICAL_CANDIDATES_SQL, ("acme",)),
-        (VECTOR_CANDIDATES_SQL, ("acme", "voyage-3.5", "[0.5,-1.0]", 20)),
+        (VECTOR_CANDIDATES_SQL, ("[0.5,-1.0]", "acme", "voyage-3.5", "[0.5,-1.0]", 20)),
     ]
     assert LEXICAL_CANDIDATES_SQL == (
         "SELECT tenant_id, document_id, chunk_index, title, section, source_path, content "
@@ -219,10 +220,45 @@ def test_search_store_queries_are_tenant_parameterised():
     for sql, _ in connection.executed:
         assert "acme" not in sql and "voyage" not in sql
         assert sql.lstrip().upper().startswith("SELECT")
-    expected = CandidateChunk(*ROW)
-    assert lexical == [expected] and vector == [expected]
+    assert lexical == [CandidateChunk(*ROW)]
+    assert vector == [CandidateChunk(*ROW, similarity=0.83)]
     assert connection.commits == 0 and connection.closed
     assert all(cursor.closed for cursor in connection.cursors)
+
+
+def test_vector_candidates_reads_similarity():
+    connection = RecordingConnection(rows=[ROW + (0.91,), ROW[:2] + (3,) + ROW[3:] + (None,)])
+    store, _ = search_store_with(connection)
+
+    vector = store.vector_candidates("acme", [0.5, -1.0], "voyage-3.5", 20)
+
+    assert [candidate.similarity for candidate in vector] == [0.91, None]
+    assert VECTOR_CANDIDATES_SQL.startswith(
+        "SELECT tenant_id, document_id, chunk_index, title, section, source_path, content, "
+        "1 - (embedding OPERATOR(public.<=>) %s::public.vector) AS similarity FROM policy_chunks "
+    )
+    # The query vector is bound twice (similarity and ordering), never inlined.
+    sql, params = connection.executed[0]
+    assert sql.count("%s") == len(params) == 5
+    assert "0.5" not in sql
+    assert params[0] == params[3] == "[0.5,-1.0]"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_vector_candidates_non_finite_similarity_is_none(value):
+    store, _ = search_store_with(RecordingConnection(rows=[ROW + (value,)]))
+
+    [candidate] = store.vector_candidates("acme", [0.0, 0.0], "m", 5)
+
+    assert candidate.similarity is None
+
+
+def test_lexical_candidates_have_no_similarity():
+    store, _ = search_store_with(RecordingConnection(rows=[ROW]))
+
+    [candidate] = store.lexical_candidates("acme")
+
+    assert candidate.similarity is None
 
 
 def test_search_store_closes_connection_on_failure():

@@ -28,6 +28,7 @@ class CandidateChunk:
     section: str
     source_path: str
     content: str
+    similarity: float | None = None  # cosine similarity to the query; None for a lexical candidate
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class SearchHit:
     citation: Citation
     content: str
     score: float  # the fused RRF score
+    similarity: float | None = None  # cosine similarity of the vector candidate; None for a BM25-only hit
 
 
 class SearchStore(Protocol):
@@ -125,6 +127,11 @@ class HybridSearcher:
             key=lambda pair: (-pair[0], _key(pair[1])),
         )[: self.candidates]
 
+        vector_similarity: dict[tuple[str, int], float] = {}
+        for candidate in vector:
+            if candidate.similarity is not None:
+                vector_similarity.setdefault(_key(candidate), candidate.similarity)
+
         fused: dict[tuple[str, int], float] = {}
         chunks: dict[tuple[str, int], CandidateChunk] = {}
         for ranking in (vector, [candidate for _, candidate in bm25_ranked]):
@@ -150,6 +157,7 @@ class HybridSearcher:
                 ),
                 content=chunks[key].content,
                 score=fused[key],
+                similarity=vector_similarity.get(key),
             )
             for key in ordered
         ]

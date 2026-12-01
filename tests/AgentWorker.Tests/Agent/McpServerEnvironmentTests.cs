@@ -13,6 +13,7 @@ public class McpServerEnvironmentTests
     private static readonly string[] SecretVariables =
     [
         "Model__ApiKey",
+        "Retrieval__ServiceToken",
         "ConnectionStrings__Postgres",
         "ConnectionStrings__RabbitMq",
         "ApiKeys__0__Hash",

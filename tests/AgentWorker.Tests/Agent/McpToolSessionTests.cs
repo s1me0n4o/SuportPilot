@@ -40,6 +40,29 @@ public class McpToolSessionTests
     }
 
     [Fact]
+    public async Task SearchPoliciesFromMcpServer_IsNotExposed()
+    {
+        using var timeout = TimeoutSource();
+        await using var server = await InMemoryMcpServer.StartAsync(timeout.Token, withPolicyNamedTool: true);
+        var provider = new CapturingLoggerProvider();
+        using var loggerFactory = provider.CreateFactory();
+        var factory = new McpToolSessionFactory(
+            new FakeMcpServerProcessLauncher(server.Process),
+            Options.Create(new AgentOptions { ToolCallTimeout = TimeSpan.FromSeconds(5) }),
+            loggerFactory,
+            TimeSpan.FromMilliseconds(200));
+
+        await using var session = await factory.StartAsync(Context, timeout.Token);
+        var outcome = await session.CallAsync(
+            AgentTools.SearchPolicies, new Dictionary<string, object?> { ["query"] = "fees", ["tenantId"] = "globex" }, timeout.Token);
+
+        Assert.Equal(["get_order", "get_payment", "get_user_history"], session.Tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(new ToolCallOutcome(true, McpToolSession.UnknownToolText), outcome);
+        Assert.Empty(server.State.Calls);
+        Assert.Contains(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal) && line.Contains("search_policies"));
+    }
+
+    [Fact]
     public async Task CallAsync_ReturnsTextAndIsErrorOfTheServerTool()
     {
         using var timeout = TimeoutSource();

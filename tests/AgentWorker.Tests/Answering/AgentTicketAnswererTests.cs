@@ -1,7 +1,9 @@
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Tickets;
 using SupportPilot.Shared.Tickets;
@@ -42,7 +44,7 @@ public class AgentTicketAnswererTests
         Assert.Equal("claude-test-model", call.Options.ModelId);
         Assert.Equal(321, call.Options.MaxOutputTokens);
         Assert.Equal(ChatToolMode.Auto, call.Options.ToolMode);
-        Assert.Equal(AgentTools.ReadTools, call.Options.Tools!.Select(tool => tool.Name));
+        Assert.Equal(AgentTools.ModelTools, call.Options.Tools!.Select(tool => tool.Name));
         Assert.Equal(Ct, call.Token);
         Assert.Empty(sessions.Session.Calls);
         Assert.Equal(1, sessions.Session.DisposeCount);
@@ -185,14 +187,20 @@ public class AgentTicketAnswererTests
     }
 
     [Fact]
-    public async Task SessionWithoutTools_OffersNoTools()
+    public async Task Tools_IncludeSearchPolicies_EvenWithoutMcpTools()
     {
+        // search_policies is a worker-side tool, so it is offered even when the McpServer lists no tools.
         var client = new FakeChatClient();
         var sessions = new FakeToolSessionFactory { Session = new FakeToolSession { Tools = [] } };
 
         await AgentTestFactory.CreateAnswerer(client, sessions).AnswerAsync(Ticket, Ct);
 
-        Assert.Null(Assert.Single(client.Calls).Options!.Tools);
+        var options = Assert.Single(client.Calls).Options!;
+        var tool = Assert.Single(options.Tools!);
+        Assert.Same(PolicySearchTool.Declaration, tool);
+        Assert.Equal(AgentTools.SearchPolicies, tool.Name);
+        Assert.IsNotType<AIFunction>(tool, exactMatch: false);
+        Assert.Equal(ChatToolMode.Auto, options.ToolMode);
     }
 
     [Fact]
@@ -380,5 +388,339 @@ public class AgentTicketAnswererTests
 
         var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
         Assert.Contains("outcome limit_steps", warning);
+    }
+
+    private const string InvalidQueryResult = "<tool_result name=\"search_policies\" status=\"error\">\nInvalid query.\n</tool_result>";
+
+    private static FunctionCallContent SearchCall(string callId, object? query, Dictionary<string, object?>? extra = null)
+    {
+        var arguments = extra ?? [];
+        arguments["query"] = query;
+        return FakeChatClient.FunctionCall(callId, AgentTools.SearchPolicies, arguments);
+    }
+
+    private static string ToolResult(FakeChatClient client, int callIndex, int resultIndex = 0) =>
+        (string)client.Calls[callIndex].Messages[^1].Contents.Cast<FunctionResultContent>().ElementAt(resultIndex).Result!;
+
+    [Fact]
+    public async Task SearchPolicies_UsesStoredTenant_IgnoresModelTenantArgument()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            SearchCall("call-1", "  foreign currency fee  ", new()
+            {
+                ["tenant_id"] = "globex",
+                ["tenant"] = "globex",
+                ["requester_id"] = "usr-2002",
+            })));
+        client.Responses.Enqueue(FakeChatClient.Text("The fee is 2.5% [P1].", FakeChatClient.Usage(10, 10)));
+        var sessions = new FakeToolSessionFactory();
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 2, 0.8)) };
+
+        await AgentTestFactory.CreateAnswerer(client, sessions, policySearch: search).AnswerAsync(Ticket, Ct);
+
+        var searched = Assert.Single(search.Searches);
+        Assert.Equal("acme", searched.TenantId);
+        Assert.Equal("foreign currency fee", searched.Query);
+        Assert.Equal(Ct, searched.Token);
+        // The worker runs search_policies itself; it never reaches the McpServer.
+        Assert.Empty(sessions.Session.Calls);
+    }
+
+    public static TheoryData<string> InvalidQueries => new() { "missing", "number", "json-number", "json-null", "blank", "json-blank", "too-long" };
+
+    private static Dictionary<string, object?> InvalidQueryArguments(string kind) => kind switch
+    {
+        "missing" => new() { ["q"] = "fees" },
+        "number" => new() { ["query"] = 42 },
+        "json-number" => new() { ["query"] = JsonDocument.Parse("42").RootElement.Clone() },
+        "json-null" => new() { ["query"] = JsonDocument.Parse("null").RootElement.Clone() },
+        "blank" => new() { ["query"] = " \n\t " },
+        "json-blank" => new() { ["query"] = JsonDocument.Parse("\"   \"").RootElement.Clone() },
+        "too-long" => new() { ["query"] = new string('a', 1001) },
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidQueries))]
+    public async Task SearchPolicies_InvalidQuery_ReturnsErrorWithoutSearching(string kind)
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10), FakeChatClient.FunctionCall("call-1", AgentTools.SearchPolicies, InvalidQueryArguments(kind))));
+        client.Responses.Enqueue(FakeChatClient.Text("A human support agent will follow up.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient();
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, agentOptions: new AgentOptions { MaxToolCalls = 1 }, policySearch: search)
+            .AnswerAsync(Ticket, Ct);
+
+        Assert.Equal("A human support agent will follow up.", answer);
+        Assert.Empty(search.Searches);
+        Assert.Equal(InvalidQueryResult, ToolResult(client, 1));
+        // The invalid call used the only allowed tool call: no tools are offered any more.
+        Assert.Null(client.Calls[1].Options!.Tools);
+    }
+
+    [Theory]
+    [InlineData(false, 1000)]
+    [InlineData(true, 1)]
+    [InlineData(true, 1000)]
+    public async Task SearchPolicies_ValidQueryBoundaries_Search(bool asJsonElement, int length)
+    {
+        var query = new string('q', length);
+        object value = asJsonElement ? JsonDocument.Parse(JsonSerializer.Serialize($" {query} ")).RootElement.Clone() : query;
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", value)));
+        client.Responses.Enqueue(FakeChatClient.Text("Answer.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.9)) };
+
+        await AgentTestFactory.CreateAnswerer(client, policySearch: search).AnswerAsync(Ticket, Ct);
+
+        Assert.Equal(query, Assert.Single(search.Searches).Query);
+    }
+
+    [Fact]
+    public async Task SearchPolicies_FiltersBySimilarity_NotByScore()
+    {
+        // Results arrive in RAG rank order, so the first one has the highest RRF score. The gate ignores the rank.
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        client.Responses.Enqueue(FakeChatClient.Text("Answer.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient
+        {
+            Result = FakePolicySearchClient.Found(
+                FakePolicySearchClient.Chunk("top-score-below", 0, 0.6499999, "Dropped: just below."),
+                FakePolicySearchClient.Chunk("bm25-only", 0, null, "Dropped: no similarity."),
+                FakePolicySearchClient.Chunk("at-threshold", 1, 0.65, "Kept: at the threshold."),
+                FakePolicySearchClient.Chunk("low", 0, 0.1, "Dropped: low."),
+                FakePolicySearchClient.Chunk("high", 3, 0.93, "Kept: high.")),
+        };
+
+        await AgentTestFactory.CreateAnswerer(client, policySearch: search, retrievalOptions: new RetrievalOptions { MinSimilarity = 0.65 })
+            .AnswerAsync(Ticket, Ct);
+
+        var result = ToolResult(client, 1);
+        Assert.Equal(
+            "<tool_result name=\"search_policies\" status=\"ok\">\n"
+            + "<policy id=\"P1\">\nSource: Acme Marketplace Fees / Foreign-currency fee\nKept: at the threshold.\n</policy>\n"
+            + "<policy id=\"P2\">\nSource: Acme Marketplace Fees / Foreign-currency fee\nKept: high.\n</policy>\n"
+            + "</tool_result>",
+            result);
+        Assert.DoesNotContain("Dropped", result);
+    }
+
+    public static TheoryData<int> NoConfidentResults => new() { 0, 1 };
+
+    [Theory]
+    [MemberData(nameof(NoConfidentResults))]
+    public async Task SearchPolicies_NoConfidentChunk_HandsOffWithoutAnotherModelCall(int kind)
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "crypto payouts")));
+        client.Responses.Enqueue(FakeChatClient.Text("Crypto payouts take 2 days.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient
+        {
+            Result = kind == 0
+                ? FakePolicySearchClient.Found()
+                : FakePolicySearchClient.Found(
+                    FakePolicySearchClient.Chunk("fees", 0, 0.49),
+                    FakePolicySearchClient.Chunk("payouts", 1, null)),
+        };
+        var sessions = new FakeToolSessionFactory();
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, sessions, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
+            .AnswerAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Single(client.Calls);
+        Assert.Single(search.Searches);
+        Assert.Equal(1, sessions.Session.DisposeCount);
+        var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
+        Assert.Contains("outcome no_confident_policy", warning);
+        Assert.Contains($"policy search returned {kind * 2} results, kept 0, outcome no_confident_policy", provider.AllText);
+    }
+
+    [Fact]
+    public async Task SearchPolicies_SearchFails_HandsOff()
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "dispute window")));
+        client.Responses.Enqueue(FakeChatClient.Text("Should never be requested."));
+        var search = new FakePolicySearchClient { Result = PolicySearchResult.Failed };
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
+            .AnswerAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Single(client.Calls);
+        var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
+        Assert.Contains("outcome policy_search_failed", warning);
+    }
+
+    [Fact]
+    public async Task SearchPolicies_Cancelled_Propagates()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        var search = new FakePolicySearchClient { WaitUntilCancelled = true };
+        var sessions = new FakeToolSessionFactory();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            AgentTestFactory.CreateAnswerer(client, sessions, policySearch: search).AnswerAsync(Ticket, cts.Token).WaitAsync(TimeSpan.FromSeconds(5), Ct));
+
+        Assert.Equal(cts.Token, Assert.Single(search.Searches).Token);
+        Assert.Equal(1, sessions.Session.DisposeCount);
+    }
+
+    [Fact]
+    public async Task Answer_WithCitations_AppendsSources()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        client.Responses.Enqueue(FakeChatClient.Text("Card payments in another currency cost 2.5% [P2]. See also [P1], and again [P2].", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient
+        {
+            Result = FakePolicySearchClient.Found(
+                FakePolicySearchClient.Chunk("fees", 0, 0.7, title: "Acme Marketplace Fees", section: "Service fee"),
+                FakePolicySearchClient.Chunk("fees", 2, 0.9, title: "Acme Marketplace\nFees", section: "Foreign-currency\r\n fee")),
+        };
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, policySearch: search).AnswerAsync(Ticket, Ct);
+
+        Assert.Equal(
+            "Card payments in another currency cost 2.5% [P2]. See also [P1], and again [P2].\n\nSources:\n"
+            + "[P1] Acme Marketplace Fees, Service fee (acme/fees.md)\n"
+            + "[P2] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)",
+            answer);
+    }
+
+    [Fact]
+    public async Task Answer_CitesChunksFromTwoSearches_KeepsIds()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-2", "dispute window")));
+        client.Responses.Enqueue(FakeChatClient.Text("Fee [P1], disputes [P2].", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient();
+        search.Results.Enqueue(FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 2, 0.9)));
+        search.Results.Enqueue(FakePolicySearchClient.Found(
+            FakePolicySearchClient.Chunk("disputes", 0, 0.8, section: "Dispute window"),
+            FakePolicySearchClient.Chunk("fees", 2, 0.6)));
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, policySearch: search).AnswerAsync(Ticket, Ct);
+
+        Assert.Contains("<policy id=\"P2\">\nSource: Acme Marketplace Fees / Dispute window", ToolResult(client, 2));
+        Assert.Contains("<policy id=\"P1\">", ToolResult(client, 2));
+        Assert.EndsWith(
+            "Sources:\n[P1] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)\n[P2] Acme Marketplace Fees, Dispute window (acme/disputes.md)",
+            answer);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Answer_WithoutCitations_IsUnchanged(bool searched)
+    {
+        var client = new FakeChatClient();
+        if (searched)
+        {
+            client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        }
+
+        client.Responses.Enqueue(FakeChatClient.Text("Your order ships tomorrow (see P1 or [p1] or [P] or [Px]).", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.9)) };
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, policySearch: search).AnswerAsync(Ticket, Ct);
+
+        Assert.Equal("Your order ships tomorrow (see P1 or [p1] or [P] or [Px]).", answer);
+    }
+
+    [Theory]
+    [InlineData(false, "The fee is 2.5% [P1].")]
+    [InlineData(true, "The fee is 2.5% [P1] and 3.5% [P3].")]
+    [InlineData(true, "The fee is 2.5% [P2].")]
+    [InlineData(true, "The fee is 2.5% [P01].")]
+    public async Task Answer_CitingUnknownId_HandsOff(bool searched, string text)
+    {
+        // P1 is the only chunk returned; the second one is dropped by the gate and never gets an id.
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var client = new FakeChatClient();
+        if (searched)
+        {
+            client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        }
+
+        client.Responses.Enqueue(FakeChatClient.Text(text, FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient
+        {
+            Result = FakePolicySearchClient.Found(
+                FakePolicySearchClient.Chunk("fees", 0, 0.9),
+                FakePolicySearchClient.Chunk("fees", 1, 0.2)),
+        };
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
+            .AnswerAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
+        Assert.Contains("outcome invalid_citation", warning);
+    }
+
+    [Fact]
+    public async Task SearchPolicies_CountsAgainstToolCallLimit()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", "get_order", new() { ["orderId"] = "ord-1001" }),
+            SearchCall("call-2", "fees"),
+            SearchCall("call-3", "refunds")));
+        client.Responses.Enqueue(FakeChatClient.Text("Here is what I found.", FakeChatClient.Usage(10, 10)));
+        var sessions = new FakeToolSessionFactory();
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.9)) };
+
+        var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxToolCalls = 2 }, policySearch: search)
+            .AnswerAsync(Ticket, Ct);
+
+        Assert.Equal("Here is what I found.", answer);
+        Assert.Equal(["get_order"], sessions.Session.Calls.Select(call => call.Name));
+        Assert.Equal(["fees"], search.Searches.Select(searched => searched.Query));
+        Assert.StartsWith("<tool_result name=\"search_policies\" status=\"ok\">", ToolResult(client, 1, 1));
+        Assert.Equal(
+            $"<tool_result name=\"search_policies\" status=\"error\">\n{AgentTicketAnswerer.ToolCallLimitText}\n</tool_result>",
+            ToolResult(client, 1, 2));
+        Assert.Null(client.Calls[1].Options!.Tools);
+    }
+
+    [Fact]
+    public async Task Logs_SearchCountsWithoutQueryChunkTextOrAnswer()
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "query-secret")));
+        client.Responses.Enqueue(FakeChatClient.Text("Answer secret [P1].", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient
+        {
+            Result = FakePolicySearchClient.Found(
+                FakePolicySearchClient.Chunk("fees", 0, 0.9, "Chunk secret text", "Title secret", "Section secret"),
+                FakePolicySearchClient.Chunk("fees", 1, 0.1, "Other secret text")),
+        };
+
+        await AgentTestFactory.CreateAnswerer(client, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search).AnswerAsync(Ticket, Ct);
+
+        var logs = provider.AllText;
+        Assert.Contains($"Ticket {Ticket.TicketId}: policy search returned 2 results, kept 1, outcome ok", logs);
+        Assert.Contains("tool search_policies returned ok", logs);
+        Assert.Contains("outcome answered", logs);
+        Assert.DoesNotContain("secret", logs);
     }
 }

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Tests.Retrieval;
 using SupportPilot.AgentWorker.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -180,6 +181,8 @@ public class ModelOptionsTests
         ["Model:ApiKey"] = SentinelApiKey,
         ["Model:MaxOutputTokens"] = "512",
         ["McpServer:Command"] = "dotnet",
+        ["Retrieval:BaseUrl"] = "http://127.0.0.1:8010",
+        ["Retrieval:ServiceToken"] = RetrievalOptionsTests.SentinelToken,
     };
 
     private static ServiceProvider BuildProvider(Dictionary<string, string?> settings)

@@ -1,6 +1,7 @@
 """Shared test helpers: repo paths, corpus writers and fakes for the embedder, the stores and DB-API connections."""
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 from rag.search import CandidateChunk
@@ -115,7 +116,9 @@ class FakeSearchStore:
             if chunk.tenant_id == tenant_id and model == embedding_model
         ]
         rows.sort(key=lambda row: (-cosine(row[1], embedding), row[0].document_id, row[0].chunk_index))
-        return list(self.leak) + [chunk for chunk, _ in rows[:limit]]
+        return list(self.leak) + [
+            replace(chunk, similarity=cosine(vector, embedding)) for chunk, vector in rows[:limit]
+        ]
 
 
 class RecordingCursor:

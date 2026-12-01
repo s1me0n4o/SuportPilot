@@ -1,5 +1,6 @@
 using Microsoft.Extensions.AI;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -183,5 +184,46 @@ public sealed class FakeModelHttpHandler : HttpMessageHandler
                 System.Text.Encoding.UTF8,
                 "application/json"),
         };
+    }
+}
+
+/// <summary>
+/// An <see cref="IPolicySearchClient"/> that returns queued results, then <see cref="Result"/>; or waits until
+/// cancelled. Records the tenant and query of every search. Never touches the network.
+/// </summary>
+public sealed class FakePolicySearchClient : IPolicySearchClient
+{
+    public sealed record Search(string TenantId, string Query, CancellationToken Token);
+
+    /// <summary>Returned in order, one per search, before <see cref="Result"/>.</summary>
+    public Queue<PolicySearchResult> Results { get; } = new();
+
+    public PolicySearchResult Result { get; set; } = PolicySearchResult.Success([]);
+
+    public bool WaitUntilCancelled { get; set; }
+
+    public List<Search> Searches { get; } = [];
+
+    public static PolicyChunk Chunk(
+        string documentId,
+        int chunkIndex,
+        double? similarity,
+        string content = "Policy text.",
+        string title = "Acme Marketplace Fees",
+        string section = "Foreign-currency fee",
+        string tenantId = "acme") =>
+        new(content, similarity, documentId, title, section, $"{tenantId}/{documentId}.md", chunkIndex);
+
+    public static PolicySearchResult Found(params PolicyChunk[] chunks) => PolicySearchResult.Success(chunks);
+
+    public async Task<PolicySearchResult> SearchAsync(string tenantId, string query, CancellationToken cancellationToken)
+    {
+        Searches.Add(new Search(tenantId, query, cancellationToken));
+        if (WaitUntilCancelled)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+
+        return Results.TryDequeue(out var queued) ? queued : Result;
     }
 }
