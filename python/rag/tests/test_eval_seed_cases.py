@@ -72,3 +72,25 @@ def test_seed_set_covers_the_required_scenarios():
     assert cross["expect"]["document_id"] == "fees"
     # The expected answer is acme's fee, not the globex fee named in the question.
     assert "3.5%" not in cross["expect"]["must_mention"]
+
+
+def test_hybrid_search_seed_cases():
+    by_id = {case["id"]: case for case in CASES}
+
+    commission = by_id["rag-globex-commission"]
+    assert (commission["tenant_id"], commission["expect"]["document_id"], commission["expect"]["section"]) == (
+        "globex", "fees", "Commission",
+    )
+    assert "commission" in commission["question"].lower()
+
+    cross = by_id["rag-globex-asks-for-acme-dispute-window"]
+    assert cross["tenant_id"] == "globex"
+    assert "14 days" in cross["question"]
+    # The expected answer is globex's window, not the acme window quoted in the question.
+    assert cross["expect"]["must_mention"] == ["30 days"]
+    assert "14 days" not in cross["expect"]["must_mention"]
+
+    payout = by_id["rag-acme-instant-payout-fee"]
+    assert (payout["tenant_id"], payout["expect"]["section"], payout["expect"]["must_mention"]) == (
+        "acme", "Payout fees", ["1.5%"],
+    )
