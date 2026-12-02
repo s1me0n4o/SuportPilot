@@ -1,5 +1,6 @@
 using Microsoft.Extensions.AI;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
@@ -225,5 +226,31 @@ public sealed class FakePolicySearchClient : IPolicySearchClient
         }
 
         return Results.TryDequeue(out var queued) ? queued : Result;
+    }
+}
+
+/// <summary>
+/// An <see cref="IPromptInjectionScreen"/> that returns <see cref="Verdict"/> (or the result of <see cref="OnScreen"/>)
+/// or throws <see cref="Throw"/>, and records every text it was given.
+/// </summary>
+public sealed class FakePromptInjectionScreen : IPromptInjectionScreen
+{
+    public ScreenVerdict Verdict { get; set; } = ScreenVerdict.Clean;
+
+    public Func<string, ScreenVerdict>? OnScreen { get; set; }
+
+    public Exception? Throw { get; set; }
+
+    public List<string> Texts { get; } = [];
+
+    public ScreenVerdict Screen(string text)
+    {
+        Texts.Add(text);
+        if (Throw is not null)
+        {
+            throw Throw;
+        }
+
+        return OnScreen?.Invoke(text) ?? Verdict;
     }
 }

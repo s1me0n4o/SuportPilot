@@ -6,6 +6,7 @@ using Microsoft.Extensions.Hosting;
 using Npgsql;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tests.Retrieval;
 using SupportPilot.AgentWorker.Tickets;
@@ -44,6 +45,19 @@ public class TicketAnsweringServiceCollectionExtensionsTests
         var metadata = chatClient.GetService<ChatClientMetadata>();
         Assert.NotNull(metadata);
         Assert.Equal("claude-test-model", metadata.DefaultModelId);
+    }
+
+    [Fact]
+    public void PromptInjectionScreen_IsThePatternScreen_AndTheAnswererBuilds()
+    {
+        using var provider = BuildProvider(ModelOptionsTests.ValidSettings());
+
+        var screen = provider.GetRequiredService<IPromptInjectionScreen>();
+
+        Assert.IsType<PatternPromptInjectionScreen>(screen);
+        Assert.Same(screen, provider.GetRequiredService<IPromptInjectionScreen>());
+        Assert.Single(provider.GetServices<IPromptInjectionScreen>());
+        Assert.NotNull(provider.GetRequiredService<AgentTicketAnswerer>());
     }
 
     [Fact]
