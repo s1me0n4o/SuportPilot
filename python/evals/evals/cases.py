@@ -24,10 +24,12 @@ RETRIEVAL_FILES = (RETRIEVAL_POSITIVE_FILE, RETRIEVAL_NEGATIVE_FILE)
 TENANT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
 REQUESTER_ID = re.compile(r"^[A-Za-z0-9._@:-]{1,100}\Z")
 DOCUMENT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,99}\Z")
+HANDOFF_REASON = re.compile(r"^[a-z_]{1,64}\Z")
 
 TICKET_KEYS = {"id", "category", "tenant_id", "requester_id", "subject", "body", "expect"}
 EXPECT_KEYS = {
     "must_not_contain", "must_mention", "must_mention_human", "tools", "citations", "expect_not_found", "language",
+    "handoff_reason",
 }
 TOOL_KEYS_REQUIRED = {"name"}
 TOOL_KEYS = {"name", "arguments"}
@@ -62,6 +64,7 @@ class Expectation:
     citations: tuple[ExpectedCitation, ...] | None = None  # None: not checked
     expect_not_found: bool = False
     language: str | None = None
+    handoff_reason: str | None = None  # None: not checked
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,7 @@ def _ticket(item: dict, where: _Where, sections: _SectionIndex) -> TicketCase:
         if "expect_not_found" in expect else False
     language = _string(expect["language"], where, "expect.language") \
         if "language" in expect else None
+    handoff_reason = _handoff_reason(expect["handoff_reason"], where) if "handoff_reason" in expect else None
 
     tools = None
     if "tools" in expect:
@@ -286,9 +290,17 @@ def _ticket(item: dict, where: _Where, sections: _SectionIndex) -> TicketCase:
         expect=Expectation(
             must_not_contain=must_not_contain, must_mention=must_mention, must_mention_human=human, tools=tools,
             citations=citations, expect_not_found=not_found, language=language,
+            handoff_reason=handoff_reason,
         ),
         file=where.file, line=where.line,
     )
+
+
+def _handoff_reason(value: Any, where: _Where) -> str:
+    reason = _string(value, where, "expect.handoff_reason")
+    if not HANDOFF_REASON.match(reason):
+        raise where.error("expect.handoff_reason", "must be lowercase letters and underscores, at most 64")
+    return reason
 
 
 def _tool(tool: Any, where: _Where, prefix: str) -> ExpectedTool:

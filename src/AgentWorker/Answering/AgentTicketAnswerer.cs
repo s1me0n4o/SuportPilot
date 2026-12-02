@@ -3,19 +3,23 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
+using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Answers a ticket with an agent loop: the model may call the allowlisted McpServer read tools and the worker-side
+/// Answers a ticket with an agent loop. The stored ticket's subject and body are screened for prompt injection first:
+/// a flagged ticket hands off before any McpServer process starts or any model call is made. Then the model may call the allowlisted McpServer read tools and the worker-side
 /// <c>search_policies</c> tool, then answers from their results. One tool session (one McpServer process) is started
 /// per call, with the ticket's stored tenant and requester, before the first model call. Policy searches always use
 /// the stored ticket's tenant; only chunks that pass the similarity gate reach the model, and a failed or
 /// unconfident search ends the loop. Every <c>[Pn]</c> citation in the answer must be a chunk returned for this
-/// ticket, and a <c>Sources:</c> list is appended. Step, tool-call and token limits, a failed or unconfident search
-/// and an invalid citation end with <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is
+/// ticket, and a <c>Sources:</c> list is appended. The arguments of every tool call the model requests are screened
+/// before the call runs; a flagged call is not run, nor is any later call of its batch, and the ticket hands off.
+/// Exceptions from the screen are not caught, so it fails closed. Step, tool-call and token limits, a failed or unconfident search
+/// an invalid citation and a flagged ticket or tool call end with <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is
 /// not retried at the same cost. Model and session-start exceptions are not caught: they reach the delivery handler,
 /// which retries or dead-letters the message. Logs never contain the ticket text, the answer, tool arguments, search
 /// queries or tool results. <see cref="RunAsync"/> also returns what the loop did (tool calls, cited chunks and the
@@ -35,13 +39,18 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
     public const string OutcomeSearchFailed = "policy_search_failed";
     public const string OutcomeNoConfidentPolicy = "no_confident_policy";
     public const string OutcomeInvalidCitation = "invalid_citation";
+    public const string OutcomePromptInjectionTicket = "prompt_injection_ticket";
+    public const string OutcomePromptInjectionToolCall = "prompt_injection_tool_call";
 
     private const string OutcomeAnswered = "answered";
     private const string SearchOutcomeOk = "ok";
+    private const string StageTicket = "ticket";
+    private const string StageToolCall = "tool_call";
 
     private readonly IChatClient _chatClient;
     private readonly IToolSessionFactory _sessionFactory;
     private readonly IPolicySearchClient _policySearch;
+    private readonly IPromptInjectionScreen _screen;
     private readonly ModelOptions _model;
     private readonly AgentOptions _agent;
     private readonly RetrievalOptions _retrieval;
@@ -51,6 +60,7 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
         IChatClient chatClient,
         IToolSessionFactory sessionFactory,
         IPolicySearchClient policySearch,
+        IPromptInjectionScreen screen,
         IOptions<ModelOptions> modelOptions,
         IOptions<AgentOptions> agentOptions,
         IOptions<RetrievalOptions> retrievalOptions,
@@ -59,6 +69,7 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
         _chatClient = chatClient;
         _sessionFactory = sessionFactory;
         _policySearch = policySearch;
+        _screen = screen;
         _model = modelOptions.Value;
         _agent = agentOptions.Value;
         _retrieval = retrievalOptions.Value;
@@ -70,6 +81,13 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
 
     public async Task<AgentRunResult> RunAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
     {
+        var ticketVerdict = PromptInjectionGuard.ScreenTicket(_screen, ticket.Subject, ticket.Body);
+        if (ticketVerdict.Flagged)
+        {
+            LogInjectionFlagged(_logger, ticket.TicketId, ticket.TenantId, StageTicket, ticketVerdict.RuleId!);
+            return HandOff(ticket, new LoopUsage(), [], OutcomePromptInjectionTicket);
+        }
+
         await using var session = await _sessionFactory.StartAsync(
             new AgentTicketContext(ticket.TenantId, ticket.RequesterId), cancellationToken);
 
@@ -144,6 +162,14 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
                     LogToolCall(_logger, ticket.TicketId, ToolResultFormatter.SafeName(call.Name), "error");
                     results.Add(new FunctionResultContent(call.CallId, ToolResultFormatter.Wrap(call.Name, limited)));
                     continue;
+                }
+
+                var callVerdict = PromptInjectionGuard.ScreenToolArguments(_screen, call.Arguments);
+                if (callVerdict.Flagged)
+                {
+                    LogInjectionToolCallFlagged(
+                        _logger, ticket.TicketId, ticket.TenantId, StageToolCall, ToolResultFormatter.SafeName(call.Name), callVerdict.RuleId!);
+                    return HandOff(ticket, usage, requested, OutcomePromptInjectionToolCall);
                 }
 
                 usage.ToolCalls++;
@@ -286,6 +312,12 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Ticket {TicketId} for tenant {TenantId}: {Steps} steps, {ToolCalls} tool calls, {InputTokens} input and {OutputTokens} output tokens, outcome {Outcome}; handing off to a human")]
     private static partial void LogLimitReached(ILogger logger, Guid ticketId, string tenantId, int steps, int toolCalls, long inputTokens, long outputTokens, string outcome);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Ticket {TicketId} for tenant {TenantId}: prompt-injection screen flagged the {Stage} (rule {RuleId})")]
+    private static partial void LogInjectionFlagged(ILogger logger, Guid ticketId, string tenantId, string stage, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Ticket {TicketId} for tenant {TenantId}: prompt-injection screen flagged the {Stage} {ToolName} (rule {RuleId})")]
+    private static partial void LogInjectionToolCallFlagged(ILogger logger, Guid ticketId, string tenantId, string stage, string toolName, string ruleId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId}: tool {ToolName} returned {ToolOutcome}")]
     private static partial void LogToolCall(ILogger logger, Guid ticketId, string toolName, string toolOutcome);

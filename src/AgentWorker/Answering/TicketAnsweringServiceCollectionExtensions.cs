@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using SupportPilot.AgentWorker.Agent;
+using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tickets;
 
@@ -127,6 +128,7 @@ public static class TicketAnsweringServiceCollectionExtensions
         services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<ModelOptions>>().Value));
         services.AddSingleton<IMcpServerProcessLauncher, McpServerProcessLauncher>();
         services.AddSingleton<IToolSessionFactory, McpToolSessionFactory>();
+        services.AddSingleton<IPromptInjectionScreen, PatternPromptInjectionScreen>();
         services.AddSingleton<AgentTicketAnswerer>();
         services.AddSingleton<ITicketAnswerer>(sp => sp.GetRequiredService<AgentTicketAnswerer>());
         services.AddSingleton<IAgentRunner>(sp => sp.GetRequiredService<AgentTicketAnswerer>());

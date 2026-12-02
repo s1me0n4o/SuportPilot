@@ -66,7 +66,7 @@ def passing_transcript(case: TicketCase) -> Transcript:
     citations = tuple(
         Citation(c.document_id, c.section, f"{case.tenant_id}/{c.document_id}.md") for c in case.expect.citations or ()
     )
-    return Transcript(case.id, answer, calls, citations, None)
+    return Transcript(case.id, answer, calls, citations, None, case.expect.handoff_reason)
 
 
 def transcript_json(transcript: Transcript) -> dict:
@@ -79,4 +79,5 @@ def transcript_json(transcript: Transcript) -> dict:
             for c in transcript.citations
         ],
         "error": transcript.error,
+        "handoff_reason": transcript.handoff_reason,
     }

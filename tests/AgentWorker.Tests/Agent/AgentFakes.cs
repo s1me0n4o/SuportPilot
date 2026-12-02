@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tests.Answering;
 
@@ -193,11 +194,13 @@ public static class AgentTestFactory
         ModelOptions? modelOptions = null,
         ILogger<AgentTicketAnswerer>? logger = null,
         IPolicySearchClient? policySearch = null,
-        RetrievalOptions? retrievalOptions = null) =>
+        RetrievalOptions? retrievalOptions = null,
+        IPromptInjectionScreen? screen = null) =>
         new(
             chatClient,
             sessionFactory ?? new FakeToolSessionFactory(),
             policySearch ?? new FakePolicySearchClient(),
+            screen ?? new PatternPromptInjectionScreen(),
             Options.Create(modelOptions ?? Model),
             Options.Create(agentOptions ?? new AgentOptions()),
             Options.Create(retrievalOptions ?? new RetrievalOptions()),
