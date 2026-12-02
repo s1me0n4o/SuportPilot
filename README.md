@@ -358,7 +358,7 @@ Exit codes: `0` success, `1` a search failed (nothing written), `2` missing or s
 
 Two GitHub Actions workflows live in `.github/workflows`. Both have only read access to the repository contents, check out without persisting credentials and pin every action to a full commit SHA. Structural tests in `tests/Infra.Tests/GitHubWorkflowTests.cs` check these rules, so an edit that weakens them fails the build.
 
-- **`CI`** (`ci.yml`) runs on every pull request: it installs .NET 9 and Python 3.12 with the Python test dependencies (`./python/rag[test]`, `./python/evals[test]`) and runs `bash factory/checks.sh .`, the same checks the factory gate runs. It gets no secrets. The integration tests stay skipped, as they are locally.
+- **`CI`** (`ci.yml`) runs on every pull request: it installs .NET 9, Python 3.12 and the Python test dependencies from the lock (see below) and runs `bash factory/checks.sh .`, the same checks the factory gate runs. It gets no secrets. The integration tests stay skipped, as they are locally.
 - **`Evals`** (`evals.yml`) runs only when started by hand: **Actions > Evals > Run workflow** (or `gh workflow run Evals`). **It makes real, billed model and embedding calls.** It starts Postgres with pgvector from `infra/docker-compose.yml`, builds the solution, applies the migrations, ingests `data/policies`, starts the RAG service with a random token generated for the run, runs `eval-run` over `python/evals/cases` and scores the transcripts with `python -m evals.report`. The report is shown in the run summary, and `out.jsonl` and `report.json` are uploaded as the `eval-results` artifact, also when a step fails. The run fails only when a step fails, never on accuracy. Only one `Evals` run goes at a time.
 
 `Evals` needs two repository secrets (**Settings > Secrets and variables > Actions**), and its first step fails with a clear error when either is missing:
@@ -369,6 +369,8 @@ Two GitHub Actions workflows live in `.github/workflows`. Both have only read ac
 | `VOYAGE_API_KEY` | embedding the policies at ingestion and the queries in the RAG service |
 
 Each secret reaches only the steps that need it, through their environment, never a command line.
+
+Both workflows install Python packages only from `python/requirements-ci.txt`, a lock of the runtime and test dependencies of `python/rag` and `python/evals` with exact versions and sha256 hashes, using `pip install --require-hashes`. pip refuses any package whose hash does not match, so nothing unreviewed runs next to the `Evals` secrets. The local packages themselves are not installed: the tests and the `python -m` commands run from each package folder. A structural test fails if a workflow installs Python packages any other way, if the lock has a requirement without an exact version and a hash, or if it misses a dependency declared in a `pyproject.toml`. After changing those dependencies, regenerate the lock with the `uv pip compile` command at the top of the file and review the diff.
 
 ---
 
