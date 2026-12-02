@@ -10,6 +10,9 @@ public class GitHubWorkflowTests
 
     private const string EvalRunStep = "Run agent on golden cases";
 
+    private const string LockFile = "python/requirements-ci.txt";
+    private const string LockInstall = "python -m pip install --require-hashes -r " + LockFile;
+
     public static TheoryData<string> WorkflowFiles => new() { Ci, Evals };
 
     // ---------- Both workflows ----------
@@ -84,6 +87,118 @@ public class GitHubWorkflowTests
         Assert.Equal(expected, Workflow.IsPinnedToCommitSha(uses));
     }
 
+    [Theory]
+    [MemberData(nameof(WorkflowFiles))]
+    public void Workflows_InstallPythonPackagesOnlyFromTheHashedLock(string file)
+    {
+        var workflow = Workflow.Load(PathOf(file));
+
+        Assert.Empty(Workflow.PipInstallsOutsideLock(workflow, LockFile));
+        Assert.Contains(AllSteps(file), s => Workflow.Run(s).Trim() == LockInstall);
+    }
+
+    [Fact]
+    public void PipInstallCheck_FlagsInstallsThatBypassTheHashedLock()
+    {
+        var workflow = Workflow.Parse("""
+            name: Bad
+            on: workflow_dispatch
+            jobs:
+              j:
+                runs-on: ubuntu-latest
+                steps:
+                  - run: python -m pip install "./python/rag[test]"
+                  - run: pip install -r python/requirements-ci.txt
+                  - run: pip3 install --require-hashes -r other.txt
+                  - run: python -m pip install --require-hashes -r python/requirements-ci.txt requests
+                  - run: |
+                      echo start
+                      python -m pip install \
+                        pytest
+                  - run: uv pip install pytest
+                  - run: python -m pip install --require-hashes -r python/requirements-ci.txt
+            """);
+
+        var flagged = Workflow.PipInstallsOutsideLock(workflow, LockFile);
+
+        Assert.Equal(
+            new[] { "jobs.j.steps[0].run", "jobs.j.steps[1].run", "jobs.j.steps[2].run", "jobs.j.steps[3].run", "jobs.j.steps[4].run", "jobs.j.steps[5].run" },
+            flagged.Select(f => f.Path).ToArray());
+    }
+
+    [Fact]
+    public void PipInstallCheck_AcceptsTheHashedLockInstall()
+    {
+        var workflow = Workflow.Parse("""
+            name: Good
+            on: workflow_dispatch
+            jobs:
+              j:
+                runs-on: ubuntu-latest
+                steps:
+                  - run: |
+                      python -m pip install --require-hashes \
+                        -r python/requirements-ci.txt
+                  - run: echo "pip install is mentioned in a message, not run"
+            """);
+
+        Assert.Empty(Workflow.PipInstallsOutsideLock(workflow, LockFile));
+    }
+
+    [Fact]
+    public void Lock_PinsEveryPackageToAnExactVersionWithHashes()
+    {
+        var path = Path.Combine(RepoRoot.Find(), LockFile);
+        Assert.True(File.Exists(path), $"Lock file not found: {path}");
+
+        var lockText = File.ReadAllText(path);
+
+        Assert.Empty(PythonLock.Problems(lockText));
+        Assert.NotEmpty(PythonLock.Packages(lockText));
+    }
+
+    [Fact]
+    public void Lock_CoversEveryDeclaredPythonDependency()
+    {
+        var root = RepoRoot.Find();
+        var locked = PythonLock.Packages(File.ReadAllText(Path.Combine(root, LockFile)));
+
+        var declared = new[] { "rag", "evals" }
+            .SelectMany(pkg => PythonLock.DeclaredDependencies(File.ReadAllText(Path.Combine(root, "python", pkg, "pyproject.toml"))))
+            .Distinct()
+            .ToArray();
+
+        Assert.Contains("pytest", declared);
+        Assert.Contains("psycopg", declared);
+        foreach (var name in declared)
+        {
+            Assert.True(locked.Contains(name), $"{LockFile} does not pin '{name}', declared in a python/*/pyproject.toml.");
+        }
+    }
+
+    [Fact]
+    public void LockCheck_FlagsUnpinnedOrUnhashedRequirements()
+    {
+        var lockText = """
+            good==1.0 \
+                --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            ranged>=1.0 \
+                --hash=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            nohash==2.0
+                # via good
+            bare
+            -e ./python/rag
+            ./python/evals
+            --extra-index-url https://example.invalid/simple
+            """;
+
+        var problems = PythonLock.Problems(lockText);
+
+        Assert.Equal(
+            new[] { "ranged>=1.0", "nohash==2.0", "bare", "-e ./python/rag", "./python/evals", "--extra-index-url https://example.invalid/simple" },
+            problems);
+    }
+
     [Fact]
     public void Load_MissingWorkflow_FailsWithMessageNamingThePath()
     {
@@ -110,12 +225,12 @@ public class GitHubWorkflowTests
 
         var dotnet = steps.FindIndex(s => Workflow.Uses(s).StartsWith("actions/setup-dotnet@", StringComparison.Ordinal));
         var python = steps.FindIndex(s => Workflow.Uses(s).StartsWith("actions/setup-python@", StringComparison.Ordinal));
-        var install = steps.FindIndex(s => Workflow.Run(s).Contains("\"./python/rag[test]\"") && Workflow.Run(s).Contains("\"./python/evals[test]\""));
+        var install = steps.FindIndex(s => Workflow.Run(s).Trim() == LockInstall);
         var checks = steps.FindIndex(s => Workflow.Run(s).Trim() == "bash factory/checks.sh .");
 
         Assert.True(dotnet >= 0, "ci.yml has no actions/setup-dotnet step.");
         Assert.True(python >= 0, "ci.yml has no actions/setup-python step.");
-        Assert.True(install >= 0, "ci.yml does not install ./python/rag[test] and ./python/evals[test].");
+        Assert.True(install >= 0, $"ci.yml has no step that runs '{LockInstall}'.");
         Assert.True(checks >= 0, "ci.yml has no step that runs 'bash factory/checks.sh .'.");
         Assert.Equal("9.0.x", Workflow.Scalar(Workflow.With(steps[dotnet]), "dotnet-version"));
         Assert.Equal("3.12", Workflow.Scalar(Workflow.With(steps[python]), "python-version"));
@@ -314,6 +429,10 @@ internal static class Workflow
     private static readonly Regex PinnedToSha = new("^[^@\\s]+@[0-9a-f]{40}$", RegexOptions.CultureInvariant);
     private static readonly Regex SecretReference = new(@"secrets\.", RegexOptions.CultureInvariant);
 
+    // A command that starts with pip/pip3, python -m pip or uv pip, followed by install (not text inside quotes).
+    private static readonly Regex PipInstall = new(
+        @"^\s*(?:(?:python3?|py)\s+-m\s+pip|pip3?|uv\s+pip)\s+install(?<args>(?:\s.*)?)$", RegexOptions.CultureInvariant);
+
     public static YamlMappingNode Load(string path)
     {
         if (!File.Exists(path))
@@ -371,6 +490,41 @@ internal static class Workflow
         return flagged;
     }
 
+    /// <summary>
+    /// Every <c>pip install</c> command in a step's <c>run</c> that is not exactly
+    /// <c>pip install --require-hashes -r &lt;lockFile&gt;</c> (line continuations joined), with the step path.
+    /// </summary>
+    public static List<(string Path, string Command)> PipInstallsOutsideLock(YamlMappingNode workflow, string lockFile)
+    {
+        var flagged = new List<(string, string)>();
+        foreach (var (jobName, job) in Jobs(workflow).Children.Select(e => (((YamlScalarNode)e.Key).Value ?? "", (YamlMappingNode)e.Value)))
+        {
+            var steps = Steps(job).ToArray();
+            for (var i = 0; i < steps.Length; i++)
+            {
+                var commands = Run(steps[i]).Replace("\\\n", " ", StringComparison.Ordinal).Split('\n');
+                foreach (var command in commands)
+                {
+                    var match = PipInstall.Match(command);
+                    if (!match.Success)
+                    {
+                        continue;
+                    }
+
+                    var args = match.Groups["args"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Where(a => a != "--require-hashes").ToArray();
+                    var usesLock = match.Groups["args"].Value.Contains("--require-hashes", StringComparison.Ordinal) && args is ["-r", var file] && file == lockFile;
+                    if (!usesLock)
+                    {
+                        flagged.Add(($"jobs.{jobName}.steps[{i}].run", command.Trim()));
+                    }
+                }
+            }
+        }
+
+        return flagged;
+    }
+
     private static void Walk(YamlNode node, List<string> path, List<string> flagged)
     {
         switch (node)
@@ -407,4 +561,62 @@ internal static class Workflow
 
     private static YamlMappingNode Mapping(YamlMappingNode node, string key) =>
         node.Children.TryGetValue(new YamlScalarNode(key), out var value) && value is YamlMappingNode mapping ? mapping : new YamlMappingNode();
+}
+
+/// <summary>Reads a pip requirements lock made with <c>--generate-hashes</c> and the pyproject.toml dependency lists.</summary>
+internal static class PythonLock
+{
+    private static readonly Regex Pinned = new(@"^(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)==[^\s;\\]+", RegexOptions.CultureInvariant);
+    private static readonly Regex Hash = new(@"^--hash=sha256:[0-9a-f]{64}$", RegexOptions.CultureInvariant);
+    private static readonly Regex DependencyList = new(@"^\s*(?:dependencies|test)\s*=\s*\[(?<items>[^\]]*)\]", RegexOptions.CultureInvariant | RegexOptions.Multiline);
+    private static readonly Regex Quoted = new("\"(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Every requirement in the lock that is not <c>name==version</c> followed by at least one sha256 hash,
+    /// and every option or path line (an index URL, an editable or a local path would bypass the pins).
+    /// </summary>
+    public static List<string> Problems(string lockText)
+    {
+        var problems = new List<string>();
+        foreach (var (requirement, hashes) in Requirements(lockText))
+        {
+            if (!Pinned.IsMatch(requirement) || hashes.Count == 0 || !hashes.All(h => Hash.IsMatch(h)))
+            {
+                problems.Add(requirement);
+            }
+        }
+
+        return problems;
+    }
+
+    /// <summary>The normalised names of the packages pinned with <c>==</c>.</summary>
+    public static HashSet<string> Packages(string lockText) =>
+        Requirements(lockText).Select(r => Pinned.Match(r.Requirement)).Where(m => m.Success)
+            .Select(m => Normalise(m.Groups["name"].Value)).ToHashSet();
+
+    /// <summary>The normalised names in a pyproject.toml's <c>dependencies</c> and <c>test</c> extra lists.</summary>
+    public static IEnumerable<string> DeclaredDependencies(string pyproject) =>
+        DependencyList.Matches(pyproject).SelectMany(m => Quoted.Matches(m.Groups["items"].Value))
+            .Select(m => Normalise(m.Groups["name"].Value));
+
+    private static string Normalise(string name) => Regex.Replace(name, "[-_.]+", "-").ToLowerInvariant();
+
+    /// <summary>Each requirement line (comments dropped, continuations joined) with its <c>--hash</c> options.</summary>
+    private static IEnumerable<(string Requirement, List<string> Hashes)> Requirements(string lockText)
+    {
+        var joined = lockText.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\\\n", " ", StringComparison.Ordinal);
+        foreach (var raw in joined.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var hashes = parts.Where(p => p.StartsWith("--hash=", StringComparison.Ordinal)).ToList();
+            var requirement = string.Join(' ', parts.Where(p => !p.StartsWith("--hash=", StringComparison.Ordinal)));
+            yield return (requirement, hashes);
+        }
+    }
 }

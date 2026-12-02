@@ -4,7 +4,8 @@
 #
 # Repository secrets (Settings > Secrets and variables > Actions): ANTHROPIC_API_KEY and VOYAGE_API_KEY.
 # Each one is mapped into the env of only the steps that need it, never into a command line.
-# Every action is pinned to a full commit SHA (the comment names the release it came from).
+# Every action is pinned to a full commit SHA (the comment names the release it came from), and the
+# Python dependencies come from the hashed lock python/requirements-ci.txt.
 name: Evals
 
 on:
@@ -73,7 +74,9 @@ jobs:
         run: dotnet run --project src/Gateway --no-build -- migrate
 
       - name: Install Python dependencies
-        run: python -m pip install "./python/rag" "./python/evals"
+        # Exact versions with hashes from the checked-in lock, so no unreviewed package runs next to the
+        # secrets. The local packages are not installed: the rag and evals steps run from their folders.
+        run: python -m pip install --require-hashes -r python/requirements-ci.txt
 
       - name: Generate RAG service token
         # A random token for this run only, masked in the log before it is written anywhere.

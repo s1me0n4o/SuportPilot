@@ -1,6 +1,7 @@
 # Runs the repo's deterministic checks on every pull request: the same script the factory gate runs.
 # It gets no repository secrets and only read access to the contents. Every action is pinned to a
-# full commit SHA (the comment names the release it came from).
+# full commit SHA (the comment names the release it came from), and the Python dependencies come
+# from the hashed lock python/requirements-ci.txt.
 name: CI
 
 on:
@@ -34,7 +35,9 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python test dependencies
-        run: python -m pip install "./python/rag[test]" "./python/evals[test]"
+        # Exact versions with hashes from the checked-in lock. The local packages are not installed:
+        # checks.sh runs pytest from each package folder, which puts the package on the path.
+        run: python -m pip install --require-hashes -r python/requirements-ci.txt
 
       - name: Run checks
         run: bash factory/checks.sh .
