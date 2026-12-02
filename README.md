@@ -102,7 +102,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - Calibration (done) of the retrieval confidence threshold from answerable and unanswerable questions run through `POST /search`.
 - A transcript runner (done): the Agent Worker's `eval-run` command runs every ticket case through the real agent loop and writes the transcripts the report scores.
 - LLM-as-judge for open-ended answers, with its limits documented (see below), is planned.
-- Runs in GitHub Actions on every PR and **fails the build on quality regressions** (planned).
+- Runs in GitHub Actions (done): the `Evals` workflow runs the agent on the ticket cases and scores them when started by hand (see "Continuous integration"). It reports accuracy but does not fail on it yet: failing the build on quality regressions is planned.
 
 ---
 
@@ -353,6 +353,22 @@ python -m evals.calibrate                # write calibration/min_similarity.json
 ```
 
 Exit codes: `0` success, `1` a search failed (nothing written), `2` missing or short token, invalid URL or invalid case files. After a run, set `Retrieval:MinSimilarity` in `src/AgentWorker/appsettings.json` and `RetrievalOptions.DefaultMinSimilarity` to the report's `min_similarity` and commit the report; a test fails while the three disagree.
+
+### Continuous integration
+
+Two GitHub Actions workflows live in `.github/workflows`. Both have only read access to the repository contents, check out without persisting credentials and pin every action to a full commit SHA. Structural tests in `tests/Infra.Tests/GitHubWorkflowTests.cs` check these rules, so an edit that weakens them fails the build.
+
+- **`CI`** (`ci.yml`) runs on every pull request: it installs .NET 9 and Python 3.12 with the Python test dependencies (`./python/rag[test]`, `./python/evals[test]`) and runs `bash factory/checks.sh .`, the same checks the factory gate runs. It gets no secrets. The integration tests stay skipped, as they are locally.
+- **`Evals`** (`evals.yml`) runs only when started by hand: **Actions > Evals > Run workflow** (or `gh workflow run Evals`). **It makes real, billed model and embedding calls.** It starts Postgres with pgvector from `infra/docker-compose.yml`, builds the solution, applies the migrations, ingests `data/policies`, starts the RAG service with a random token generated for the run, runs `eval-run` over `python/evals/cases` and scores the transcripts with `python -m evals.report`. The report is shown in the run summary, and `out.jsonl` and `report.json` are uploaded as the `eval-results` artifact, also when a step fails. The run fails only when a step fails, never on accuracy. Only one `Evals` run goes at a time.
+
+`Evals` needs two repository secrets (**Settings > Secrets and variables > Actions**), and its first step fails with a clear error when either is missing:
+
+| Secret | Used by |
+|---|---|
+| `ANTHROPIC_API_KEY` | the agent's model calls (`Model:ApiKey` of the `eval-run` step) |
+| `VOYAGE_API_KEY` | embedding the policies at ingestion and the queries in the RAG service |
+
+Each secret reaches only the steps that need it, through their environment, never a command line.
 
 ---
 
