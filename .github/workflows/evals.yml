@@ -1,0 +1,135 @@
+# Runs the agent on the golden ticket cases and scores the transcripts. Started by hand only
+# (Actions > Evals > Run workflow), because every run makes real, billed model and embedding calls.
+# The report never fails the run on accuracy: the run fails only when a step fails.
+#
+# Repository secrets (Settings > Secrets and variables > Actions): ANTHROPIC_API_KEY and VOYAGE_API_KEY.
+# Each one is mapped into the env of only the steps that need it, never into a command line.
+# Every action is pinned to a full commit SHA (the comment names the release it came from), and the
+# Python dependencies come from the hashed lock python/requirements-ci.txt.
+name: Evals
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals
+  cancel-in-progress: false
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # An explicit bash shell runs with -eo pipefail, so a failing command in a pipe fails the step.
+        shell: bash
+    env:
+      # Non-secret values only. Development selects the McpServer dll path and Retrieval:BaseUrl
+      # (http://127.0.0.1:8010) from src/AgentWorker/appsettings.Development.json. The database
+      # credentials are the compose dev defaults for the throwaway Postgres container of this run.
+      DOTNET_ENVIRONMENT: Development
+      RAG_DATABASE_URL: postgresql://supportpilot:supportpilot@127.0.0.1:5432/supportpilot
+      ConnectionStrings__Postgres: Host=127.0.0.1;Port=5432;Database=supportpilot;Username=supportpilot;Password=supportpilot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check secrets
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
+        run: |
+          missing=0
+          for name in ANTHROPIC_API_KEY VOYAGE_API_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret ${name}"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Start Postgres
+        run: docker compose -f infra/docker-compose.yml up -d --wait postgres
+
+      - name: Build
+        run: dotnet build SupportPilot.sln --nologo
+
+      - name: Apply migrations
+        # Needs only ConnectionStrings:Postgres (job env) and the Database defaults: no extra settings.
+        run: dotnet run --project src/Gateway --no-build -- migrate
+
+      - name: Install Python dependencies
+        # Exact versions with hashes from the checked-in lock, so no unreviewed package runs next to the
+        # secrets. The local packages are not installed: the rag and evals steps run from their folders.
+        run: python -m pip install --require-hashes -r python/requirements-ci.txt
+
+      - name: Generate RAG service token
+        # A random token for this run only, masked in the log before it is written anywhere.
+        run: |
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::${token}"
+          echo "RAG_SERVICE_TOKEN=${token}" >> "$GITHUB_ENV"
+
+      - name: Ingest policies
+        working-directory: python/rag
+        env:
+          VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
+        run: python -m rag.ingest --policies ../../data/policies
+
+      - name: Start RAG service
+        working-directory: python/rag
+        # The background service inherits this step's env (the Voyage key, to embed queries), which is the intent.
+        # Its log stays in the runner's temp folder and is printed only when the service does not come up.
+        env:
+          VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
+        run: |
+          log="${RUNNER_TEMP}/rag-api.log"
+          nohup python -m rag.api > "${log}" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:8010/; then
+              echo "RAG service is up."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::RAG service did not start within 60 s"
+          cat "${log}"
+          exit 1
+
+      - name: Run agent on golden cases
+        env:
+          Model__ApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
+          Retrieval__ServiceToken: ${{ env.RAG_SERVICE_TOKEN }}
+        run: dotnet run --project src/AgentWorker --no-build -- eval-run --cases ../../python/evals/cases --out ../../python/evals/out.jsonl
+
+      - name: Score transcripts
+        working-directory: python/evals
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python -m evals.report --transcripts out.jsonl --out report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-results
+          path: |
+            python/evals/out.jsonl
+            python/evals/report.json
+          if-no-files-found: warn
