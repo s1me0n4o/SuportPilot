@@ -723,4 +723,237 @@ public class AgentTicketAnswererTests
         Assert.Contains("outcome answered", logs);
         Assert.DoesNotContain("secret", logs);
     }
+
+    public static TheoryData<string> RunScenarios => new()
+    {
+        "answered",
+        AgentTicketAnswerer.OutcomeSteps,
+        AgentTicketAnswerer.OutcomeToolCalls,
+        AgentTicketAnswerer.OutcomeTokens,
+        AgentTicketAnswerer.OutcomeSearchFailed,
+        AgentTicketAnswerer.OutcomeNoConfidentPolicy,
+        AgentTicketAnswerer.OutcomeInvalidCitation,
+    };
+
+    /// <summary>A fresh answerer (with fresh fakes) that ends with the given outcome.</summary>
+    private static AgentTicketAnswerer ScenarioAnswerer(string scenario)
+    {
+        var client = new FakeChatClient();
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 2, 0.9)) };
+        var agent = new AgentOptions();
+        switch (scenario)
+        {
+            case "answered":
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+                client.Responses.Enqueue(FakeChatClient.Text("The fee is 2.5% [P1].", FakeChatClient.Usage(10, 10)));
+                break;
+            case AgentTicketAnswerer.OutcomeSteps:
+                client.RepeatResponse = step => FakeChatClient.ToolCalls(
+                    FakeChatClient.Usage(10, 10), FakeChatClient.FunctionCall($"call-{step}", "get_order", new() { ["orderId"] = "ord-1001" }));
+                agent = new AgentOptions { MaxSteps = 2 };
+                break;
+            case AgentTicketAnswerer.OutcomeToolCalls:
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), FakeChatClient.FunctionCall("call-1", "get_order")));
+                agent = new AgentOptions { MaxToolCalls = 0 };
+                break;
+            case AgentTicketAnswerer.OutcomeTokens:
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(
+                    FakeChatClient.Usage(900, 200), FakeChatClient.FunctionCall("call-1", "get_payment", new() { ["paymentId"] = "pay-1001" })));
+                agent = new AgentOptions { MaxTokensPerTicket = 1000 };
+                break;
+            case AgentTicketAnswerer.OutcomeSearchFailed:
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+                search.Result = PolicySearchResult.Failed;
+                break;
+            case AgentTicketAnswerer.OutcomeNoConfidentPolicy:
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+                search.Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.1));
+                break;
+            case AgentTicketAnswerer.OutcomeInvalidCitation:
+                client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+                client.Responses.Enqueue(FakeChatClient.Text("The fee is 2.5% [P1] and [P2].", FakeChatClient.Usage(10, 10)));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+
+        return AgentTestFactory.CreateAnswerer(client, agentOptions: agent, policySearch: search);
+    }
+
+    [Theory]
+    [MemberData(nameof(RunScenarios))]
+    public async Task AnswerAsync_MatchesRunAsyncAnswer(string scenario)
+    {
+        var answer = await ScenarioAnswerer(scenario).AnswerAsync(Ticket, Ct);
+        var run = await ScenarioAnswerer(scenario).RunAsync(Ticket, Ct);
+
+        Assert.Equal(run.Answer, answer);
+        if (scenario == "answered")
+        {
+            Assert.Equal("The fee is 2.5% [P1].\n\nSources:\n[P1] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)", answer);
+        }
+        else
+        {
+            Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(RunScenarios))]
+    public async Task RunAsync_HandOffReason(string scenario)
+    {
+        var run = await ScenarioAnswerer(scenario).RunAsync(Ticket, Ct);
+
+        Assert.Equal(scenario == "answered" ? null : scenario, run.HandOffReason);
+    }
+
+    [Fact]
+    public async Task RunAsync_RecordsToolCallsInOrderWithArguments()
+    {
+        var paymentId = JsonDocument.Parse("\"pay-1001\"").RootElement.Clone();
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", "get_order", new() { ["orderId"] = "ord-1001" }),
+            SearchCall("call-2", "  fees  ")));
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-3", "get_payment", new() { ["paymentId"] = paymentId }),
+            new FunctionCallContent("call-4", "get_user_history", arguments: null)));
+        client.Responses.Enqueue(FakeChatClient.Text("Here is what I found.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.9)) };
+
+        var run = await AgentTestFactory.CreateAnswerer(client, policySearch: search).RunAsync(Ticket, Ct);
+
+        Assert.Equal(["get_order", AgentTools.SearchPolicies, "get_payment", "get_user_history"], run.ToolCalls.Select(call => call.Name));
+        Assert.Equal("ord-1001", Assert.Single(run.ToolCalls[0].Arguments, pair => pair.Key == "orderId").Value);
+        // search_policies is recorded with the arguments the model sent, untrimmed.
+        Assert.Equal("  fees  ", Assert.Single(run.ToolCalls[1].Arguments).Value);
+        Assert.Equal("pay-1001", ((JsonElement)run.ToolCalls[2].Arguments["paymentId"]!).GetString());
+        Assert.Empty(run.ToolCalls[3].Arguments);
+        Assert.Null(run.HandOffReason);
+        Assert.Equal("Here is what I found.", run.Answer);
+    }
+
+    [Fact]
+    public async Task RunAsync_RecordsRejectedAndUnknownCalls()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", "issue_refund", new() { ["orderId"] = "ord-1001" }),
+            FakeChatClient.FunctionCall("call-2", "get_order", new() { ["orderId"] = "ord-1002" }),
+            FakeChatClient.FunctionCall("call-3", "get_payment", new() { ["paymentId"] = "pay-1003" })));
+        client.Responses.Enqueue(FakeChatClient.Text("Done.", FakeChatClient.Usage(10, 10)));
+        var sessions = new FakeToolSessionFactory();
+        sessions.Session.Outcome = (_, _) => new ToolCallOutcome(true, McpToolSession.UnknownToolText);
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxToolCalls = 2 }).RunAsync(Ticket, Ct);
+
+        // Two calls ran; the third was rejected by the limit but is still recorded.
+        Assert.Equal(2, sessions.Session.Calls.Count);
+        Assert.Equal(["issue_refund", "get_order", "get_payment"], run.ToolCalls.Select(call => call.Name));
+        Assert.Equal("pay-1003", run.ToolCalls[2].Arguments["paymentId"]);
+    }
+
+    [Fact]
+    public async Task RunAsync_RecordsCallsOfAStepThatHandsOff()
+    {
+        var run = await ScenarioAnswerer(AgentTicketAnswerer.OutcomeSteps).RunAsync(Ticket, Ct);
+
+        // Step 1's call ran; step 2 offered no tools, and its call is recorded although it never ran.
+        Assert.Equal(2, run.ToolCalls.Count);
+        Assert.All(run.ToolCalls, call => Assert.Equal("get_order", call.Name));
+
+        var tokens = await ScenarioAnswerer(AgentTicketAnswerer.OutcomeTokens).RunAsync(Ticket, Ct);
+        Assert.Equal("get_payment", Assert.Single(tokens.ToolCalls).Name);
+    }
+
+    [Fact]
+    public async Task RunAsync_CitationsAreOnlyCitedChunks()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        client.Responses.Enqueue(FakeChatClient.Text("Fee [P3], see also [P1] and [P3].", FakeChatClient.Usage(10, 10)));
+        var first = FakePolicySearchClient.Chunk("fees", 0, 0.9, section: "Service fee");
+        var second = FakePolicySearchClient.Chunk("payouts", 1, 0.8, section: "Payout schedule");
+        var third = FakePolicySearchClient.Chunk("disputes", 2, 0.7, section: "Dispute window");
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(first, second, third) };
+
+        var run = await AgentTestFactory.CreateAnswerer(client, policySearch: search).RunAsync(Ticket, Ct);
+
+        Assert.Equal([first, third], run.Citations);
+        Assert.Null(run.HandOffReason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_NoMarkers_HasNoCitations(bool searched)
+    {
+        var client = new FakeChatClient();
+        if (searched)
+        {
+            client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), SearchCall("call-1", "fees")));
+        }
+
+        client.Responses.Enqueue(FakeChatClient.Text("Your order ships tomorrow.", FakeChatClient.Usage(10, 10)));
+        var search = new FakePolicySearchClient { Result = FakePolicySearchClient.Found(FakePolicySearchClient.Chunk("fees", 0, 0.9)) };
+
+        var run = await AgentTestFactory.CreateAnswerer(client, policySearch: search).RunAsync(Ticket, Ct);
+
+        Assert.Empty(run.Citations);
+        Assert.Null(run.HandOffReason);
+    }
+
+    [Theory]
+    [MemberData(nameof(RunScenarios))]
+    public async Task RunAsync_HandOffHasNoCitations(string scenario)
+    {
+        var run = await ScenarioAnswerer(scenario).RunAsync(Ticket, Ct);
+
+        if (scenario == "answered")
+        {
+            Assert.Single(run.Citations);
+        }
+        else
+        {
+            Assert.Empty(run.Citations);
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_ModelFailure_Throws()
+    {
+        var expected = new HttpRequestException("provider down");
+        var sessions = new FakeToolSessionFactory();
+
+        var actual = await Assert.ThrowsAsync<HttpRequestException>(
+            () => AgentTestFactory.CreateAnswerer(new FakeChatClient { Throw = expected }, sessions).RunAsync(Ticket, Ct));
+
+        Assert.Same(expected, actual);
+        Assert.Equal(1, sessions.Session.DisposeCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_SessionStartFails_Throws()
+    {
+        var expected = new TimeoutException("McpServer did not start");
+        var client = new FakeChatClient();
+
+        var actual = await Assert.ThrowsAsync<TimeoutException>(
+            () => AgentTestFactory.CreateAnswerer(client, new FakeToolSessionFactory { Throw = expected }).RunAsync(Ticket, Ct));
+
+        Assert.Same(expected, actual);
+        Assert.Empty(client.Calls);
+    }
+
+    [Fact]
+    public async Task RunAsync_EmptyAnswer_Throws()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.Text("  ", FakeChatClient.Usage(10, 10)));
+
+        await Assert.ThrowsAsync<EmptyModelAnswerException>(() => AgentTestFactory.CreateAnswerer(client).RunAsync(Ticket, Ct));
+    }
 }

@@ -127,7 +127,9 @@ public static class TicketAnsweringServiceCollectionExtensions
         services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<ModelOptions>>().Value));
         services.AddSingleton<IMcpServerProcessLauncher, McpServerProcessLauncher>();
         services.AddSingleton<IToolSessionFactory, McpToolSessionFactory>();
-        services.AddSingleton<ITicketAnswerer, AgentTicketAnswerer>();
+        services.AddSingleton<AgentTicketAnswerer>();
+        services.AddSingleton<ITicketAnswerer>(sp => sp.GetRequiredService<AgentTicketAnswerer>());
+        services.AddSingleton<IAgentRunner>(sp => sp.GetRequiredService<AgentTicketAnswerer>());
         services.AddSingleton(sp => NpgsqlDataSource.Create(GetRequiredConnectionString(
             sp.GetRequiredService<IConfiguration>(), PostgresConnectionName)));
         services.AddSingleton<ITicketAnswerStore, PostgresTicketAnswerStore>();

@@ -100,7 +100,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - 50+ golden ticket cases (done) across categories: policy, order, dispute, abuse, out-of-scope and escalation, each validated against one schema, the tenants' policy sections and the marketplace seed.
 - Deterministic checks (done) score an agent run per case: tools and arguments, citations (including the tenant of every cited source), required and forbidden text, and hand-off to a human. A report prints accuracy per category.
 - Calibration (done) of the retrieval confidence threshold from answerable and unanswerable questions run through `POST /search`.
-- The .NET transcript runner (the real agent loop over every case) is next.
+- A transcript runner (done): the Agent Worker's `eval-run` command runs every ticket case through the real agent loop and writes the transcripts the report scores.
 - LLM-as-judge for open-ended answers, with its limits documented (see below), is planned.
 - Runs in GitHub Actions on every PR and **fails the build on quality regressions** (planned).
 
@@ -320,7 +320,21 @@ python -m pip install pytest
 pytest                                   # schema, checks, report and calibration tests; the golden run is skipped
 ```
 
-The ticket cases (`cases/*.jsonl` except the two retrieval files, 50+ cases over policy, order, dispute, abuse, out_of_scope and escalation) are scored from a transcripts file: one JSON object per case with `case_id`, `answer` (the stored answer, including any `Sources:` list), `tool_calls` (`name` and `arguments`, in call order), `citations` (`document_id`, `section`, `source_path` of each cited chunk) and `error` (`null`, or a short string when the run failed). The .NET runner that produces transcripts from the real agent loop is the next step; until then the harness is proven on fake transcripts.
+The ticket cases (`cases/*.jsonl` except the two retrieval files, 50+ cases over policy, order, dispute, abuse, out_of_scope and escalation) are scored from a transcripts file: one JSON object per case with `case_id`, `answer` (the stored answer, including any `Sources:` list), `tool_calls` (`name` and `arguments`, in call order), `citations` (`document_id`, `section`, `source_path` of each cited chunk), `error` (`null`, or a short string when the run failed) and an optional `handoff_reason` (`null` when the agent answered, otherwise the loop's hand-off code: `limit_steps`, `limit_tool_calls`, `limit_tokens`, `policy_search_failed`, `no_confident_policy` or `invalid_citation`; carried in the record, not scored yet). The harness's own tests use fake transcripts; real ones come from the Agent Worker's `eval-run` command.
+
+Produce real transcripts with `eval-run`. It runs every ticket case, one at a time, through the real agent loop: the configured model, one McpServer process per case and the RAG service. **It makes real, billed model calls**: about 55 tickets, each capped at `Agent:MaxTokensPerTicket` tokens. Prerequisites:
+
+- the McpServer is built (`dotnet build src/McpServer`), because Development starts it from `../McpServer/bin/Debug/net9.0/McpServer.dll`;
+- the RAG service is running with both tenants ingested (see the RAG section above);
+- `Model:ApiKey` and `Retrieval:ServiceToken` are set in user secrets or environment variables (never on the command line).
+
+```bash
+dotnet run --project src/AgentWorker -- eval-run --cases ../../python/evals/cases --out ../../python/evals/out.jsonl
+cd python/evals
+python -m evals.report --transcripts out.jsonl
+```
+
+`dotnet run` starts the worker in `src/AgentWorker`, so relative `--cases` and `--out` paths (and the McpServer path) resolve from there; absolute paths work from anywhere. The command does not start the host: no RabbitMQ consumer, no migrations. Its settings come from appsettings, user secrets and environment variables only; command-line configuration overrides are not read in `eval-run`. Each case gets `TicketConsumer:HandlerTimeout`, the same bound a production ticket has. A case that times out or throws is recorded with `error` (`timeout`, or `exception: <type name>`, never the message) and the run continues. One line is written per case as it finishes; `--out` is overwritten, and its folder is created when missing. The output holds the synthetic tickets' answers, never configuration values or secrets. Exit codes: `0` every case has a record (failed runs included; the report scores them as failures), `1` the run was cancelled (Ctrl+C; the lines already written are kept) or the output could not be written, `2` a usage error, invalid configuration or invalid cases.
 
 ```bash
 python -m evals.report --transcripts out.jsonl [--cases cases] [--out report.json]   # accuracy per category

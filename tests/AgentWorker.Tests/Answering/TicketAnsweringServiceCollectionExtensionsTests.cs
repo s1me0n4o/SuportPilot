@@ -47,6 +47,20 @@ public class TicketAnsweringServiceCollectionExtensionsTests
     }
 
     [Fact]
+    public void AgentRunner_IsTheAnswererInstance()
+    {
+        using var provider = BuildProvider(ModelOptionsTests.ValidSettings());
+
+        var runner = provider.GetRequiredService<IAgentRunner>();
+
+        Assert.IsType<AgentTicketAnswerer>(runner);
+        Assert.Same(runner, provider.GetRequiredService<ITicketAnswerer>());
+        Assert.Same(runner, provider.GetRequiredService<IAgentRunner>());
+        Assert.Single(provider.GetServices<ITicketAnswerer>());
+        Assert.Single(provider.GetServices<IAgentRunner>());
+    }
+
+    [Fact]
     public void Services_AnsweringRegisteredBeforeConsumer_StillResolveAnsweringHandler()
     {
         var settings = ModelOptionsTests.ValidSettings();

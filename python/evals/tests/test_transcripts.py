@@ -4,9 +4,11 @@ from pathlib import Path
 import pytest
 
 from evals.report import score
-from evals.transcripts import Citation, ToolCall, TranscriptError, check_known, load_transcripts
+from evals.transcripts import Citation, ToolCall, Transcript, TranscriptError, check_known, load_transcripts
 from support import TICKET_ROW, write_lines
 from evals.cases import load_ticket_cases
+
+DOTNET_FIXTURE = Path(__file__).parent / "fixtures" / "dotnet_transcript.jsonl"
 
 VALID = {
     "case_id": "t-1",
@@ -95,3 +97,40 @@ def test_unknown_case_id(tmp_path: Path):
         check_known(transcripts, ["t-1"])
     with pytest.raises(TranscriptError, match="ghost"):
         score(load_ticket_cases(tmp_path / "cases"), transcripts)
+
+
+def test_dotnet_fixture_loads():
+    # The exact lines the AgentWorker's TranscriptWriter produces (TranscriptWriterTests checks the same bytes).
+    transcripts = load_transcripts(DOTNET_FIXTURE)
+
+    assert list(transcripts) == ["fixture-answered", "fixture-handed-off", "fixture-error"]
+    answered = transcripts["fixture-answered"]
+    assert answered.tool_calls == (
+        ToolCall("search_policies", {"query": "foreign-currency fee"}),
+        ToolCall("get_payment", {"paymentId": "pay-1001"}),
+        ToolCall("get_user_history", {}),
+    )
+    assert answered.citations == (Citation("fees", "Foreign-currency fee", "acme/fees.md"),)
+    assert "€" in answered.answer and '"card"' in answered.answer
+    assert answered.error is None and answered.handoff_reason is None
+    handed_off = transcripts["fixture-handed-off"]
+    assert handed_off.handoff_reason == "no_confident_policy"
+    assert handed_off.citations == ()
+    assert transcripts["fixture-error"] == Transcript("fixture-error", "", (), (), "timeout", None)
+
+
+def test_handoff_reason_optional(tmp_path: Path):
+    path = write_lines(tmp_path, "run.jsonl", [VALID, changed(case_id="t-2", handoff_reason=None),
+                                               changed(case_id="t-3", handoff_reason="limit_steps")])
+    transcripts = load_transcripts(path)
+
+    assert transcripts["t-1"].handoff_reason is None
+    assert transcripts["t-2"].handoff_reason is None
+    assert transcripts["t-3"].handoff_reason == "limit_steps"
+
+
+@pytest.mark.parametrize("value", ["", "  ", 5, True, [], {}], ids=["empty", "blank", "number", "bool", "list", "object"])
+def test_handoff_reason_invalid(tmp_path: Path, value):
+    path = write_lines(tmp_path, "run.jsonl", [changed(handoff_reason=value)])
+    with pytest.raises(TranscriptError, match=r"run.jsonl:1: handoff_reason: must be null or a non-blank string"):
+        load_transcripts(path)

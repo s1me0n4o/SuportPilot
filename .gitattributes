@@ -1,2 +1,4 @@
 # Shell scripts must keep LF line endings, or bash fails on Windows checkouts.
 *.sh text eol=lf
+# The .NET transcript fixture is compared byte for byte, so it must keep LF line endings.
+python/evals/tests/fixtures/*.jsonl text eol=lf
