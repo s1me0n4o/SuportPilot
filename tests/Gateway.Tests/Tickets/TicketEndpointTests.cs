@@ -469,7 +469,12 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         using var factory = _factory.WithWebHostBuilder(builder =>
             builder.UseSetting("Tickets:DependencyTimeout", "00:00:00"));
 
-        Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+        StartupAssert.Fails(factory);
+
+        var exception = StartupAssert.OptionsValidationFails<TicketOptions>(
+            (services, configuration) => services.AddTickets(configuration),
+            [new("Tickets:DependencyTimeout", "00:00:00")]);
+        Assert.Contains("Tickets:DependencyTimeout must be positive.", exception.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -480,7 +485,23 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         using var factory = _factory.WithWebHostBuilder(builder =>
             builder.UseSetting("Tickets:MaxRequestBodySize", value));
 
-        Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+        StartupAssert.Fails(factory);
+
+        var exception = StartupAssert.OptionsValidationFails<TicketOptions>(
+            (services, configuration) => services.AddTickets(configuration),
+            [new("Tickets:MaxRequestBodySize", value)]);
+        Assert.Contains("Tickets:MaxRequestBodySize must be positive.", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DefaultTicketOptions_PassValidation()
+    {
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var services = new ServiceCollection();
+        services.AddTickets(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        Assert.Equal(TimeSpan.FromSeconds(5), provider.GetRequiredService<IOptions<TicketOptions>>().Value.DependencyTimeout);
     }
 
     private HttpClient CreateClient(

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -197,11 +198,14 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
     [InlineData("Name", "")]
     public void Startup_InvalidKeyConfig_Fails(string field, string value)
     {
-        using var factory = _factory.WithWebHostBuilder(builder =>
-            builder.UseSetting($"{ApiKeyOptions.SectionName}:Keys:0:{field}", value));
+        var setting = $"{ApiKeyOptions.SectionName}:Keys:0:{field}";
+        using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(setting, value));
 
-        var exception = Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+        StartupAssert.Fails(factory);
 
+        var exception = StartupAssert.OptionsValidationFails<ApiKeyOptions>(
+            (services, configuration) => services.AddApiKeyAuthentication(configuration),
+            KeySettings(new KeyValuePair<string, string?>(setting, value)));
         Assert.Contains("ApiKeys:Keys:0", exception.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(TestApiKeys.Entries[0].Sha256, exception.Message, StringComparison.OrdinalIgnoreCase);
         if (field == "Sha256")
@@ -213,12 +217,50 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
     [Fact]
     public void Startup_DuplicateHashAcrossTenants_Fails()
     {
+        var setting = $"{ApiKeyOptions.SectionName}:Keys:1:Sha256";
         using var factory = _factory.WithWebHostBuilder(builder =>
-            builder.UseSetting($"{ApiKeyOptions.SectionName}:Keys:1:Sha256", TestApiKeys.Entries[0].Sha256));
+            builder.UseSetting(setting, TestApiKeys.Entries[0].Sha256));
 
-        var exception = Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+        StartupAssert.Fails(factory);
 
+        var exception = StartupAssert.OptionsValidationFails<ApiKeyOptions>(
+            (services, configuration) => services.AddApiKeyAuthentication(configuration),
+            KeySettings(new KeyValuePair<string, string?>(setting, TestApiKeys.Entries[0].Sha256)));
         Assert.DoesNotContain(TestApiKeys.Entries[0].Sha256, exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ValidKeyConfig_PassesValidation()
+    {
+        var services = new ServiceCollection();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(KeySettings())
+            .Build();
+        services.AddApiKeyAuthentication(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        Assert.Equal(TestApiKeys.Entries.Count, provider.GetRequiredService<IOptions<ApiKeyOptions>>().Value.Keys.Count);
+    }
+
+    /// <summary>The test keys as the factory configures them, with <paramref name="overrides"/> applied last.</summary>
+    private static List<KeyValuePair<string, string?>> KeySettings(params KeyValuePair<string, string?>[] overrides)
+    {
+        var settings = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < TestApiKeys.Entries.Count; i++)
+        {
+            var entry = TestApiKeys.Entries[i];
+            var prefix = $"{ApiKeyOptions.SectionName}:Keys:{i}:";
+            settings[prefix + nameof(ApiKeyEntry.Name)] = entry.Name;
+            settings[prefix + nameof(ApiKeyEntry.TenantId)] = entry.TenantId;
+            settings[prefix + nameof(ApiKeyEntry.Sha256)] = entry.Sha256;
+        }
+
+        foreach (var (key, value) in overrides)
+        {
+            settings[key] = value;
+        }
+
+        return [.. settings];
     }
 
     [Fact]

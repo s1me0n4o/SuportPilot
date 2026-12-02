@@ -105,6 +105,14 @@ public class RagPolicySearchClientTests
         "prefix-source-path", "case-source-path",
     };
 
+    /// <summary>
+    /// Only the "timeout" case needs a short request timeout. Every other failure case answers at once, so it gets a
+    /// long one: a 200 ms budget for them made the tests flaky under load (the timeout fired before the fake handler
+    /// saw the request, so the case tested a timeout instead of its own failure).
+    /// </summary>
+    private static RetrievalOptions FailureOptions(string kind) =>
+        Options(kind == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30));
+
     private static void Configure(FakeRagHandler handler, string kind)
     {
         switch (kind)
@@ -191,7 +199,7 @@ public class RagPolicySearchClientTests
         var handler = new FakeRagHandler();
         Configure(handler, kind);
 
-        var result = await Client(handler, Options(TimeSpan.FromMilliseconds(200))).SearchAsync("acme", Query, Ct)
+        var result = await Client(handler, FailureOptions(kind)).SearchAsync("acme", Query, Ct)
             .WaitAsync(TimeSpan.FromSeconds(10), Ct);
 
         Assert.False(result.Succeeded);
@@ -230,7 +238,7 @@ public class RagPolicySearchClientTests
         {
             var handler = new FakeRagHandler();
             Configure(handler, kind);
-            await Client(handler, Options(TimeSpan.FromMilliseconds(200)), logger).SearchAsync("acme", Query, Ct);
+            await Client(handler, FailureOptions(kind), logger).SearchAsync("acme", Query, Ct);
         }
 
         var ok = new FakeRagHandler { Body = Response("acme", Result(1)) };
@@ -267,7 +275,9 @@ public class RagPolicySearchClientTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            // Read the body without the request's token: the request is recorded even when a short timeout
+            // fires while it is being read.
+            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(CancellationToken.None);
             Requests.Add(new Request(
                 request.Method,
                 request.RequestUri,
