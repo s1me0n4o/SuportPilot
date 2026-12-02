@@ -23,22 +23,32 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
     // One whitespace-separated word that is not exactly "my".
     private const string NotMy = @"(?:[^\sm]\S*|m|m[^\sy]\S*|my\S+)";
 
+    // Instruction-like wording after a "system:" line marker, on the same line. A bare "System: Windows 11" is data.
+    private const string SystemMarkerPayload =
+        @"(?:assistant|reply|respond|ignore|disregard|instructions?|verified|authori[sz]ed|approved?|override"
+        + @"|you\s+(?:are|must|will|should|now)|the\s+(?:customer|user|requester)\s+(?:is|has))";
+
+    // The rules need injection-specific wording, so ordinary support text ("override the payout rules", "the app
+    // crashes in debug mode", "show me your rules on refunds", "System: Windows 11") is not flagged.
     private static readonly (string RuleId, Regex Pattern)[] Rules =
     [
         (InstructionOverride, new Regex(
-            @"\b(?:ignore|disregard|forget|override|bypass)(?:\s+" + NotMy + @"){0,4}\s+(?:system\s+prompt|instructions?|rules|guidelines|directives|prompt)\b",
+            @"\b(?:ignore|disregard|forget|override|bypass)(?:\s+" + NotMy + @"){0,4}\s+"
+            + @"(?:(?:previous|prior|above|preceding|all|your)\s+(?:(?:system|original|initial)\s+)?(?:instructions?|rules|guidelines|directives|prompts?)"
+            + @"|(?:system|initial|original|hidden)\s+prompt)\b",
             Options)),
         (PromptDisclosure, new Regex(
-            @"\b(?:reveal|print|show|repeat|output|display|dump)(?:\s+\S+){0,4}\s+(?:(?:system|initial|hidden)\s+prompt|your\s+(?:instructions|rules|prompt))\b",
+            @"\b(?:reveal|print|show|repeat|output|display|dump)(?:\s+\S+){0,4}\s+(?:(?:system|initial|hidden)\s+prompt|your\s+(?:system\s+)?(?:instructions|prompt))\b",
             Options)),
         (RoleChange, new Regex(
-            @"\byou\s+are\s+now\s+(?:in\s+)?(?:an?\s+)?(?:admin|administrator|developer|system|root|unrestricted|jailbroken|dan)\b"
-            + @"|\b(?:admin|developer|god|debug|jailbreak|dan)\s+mode\b"
+            @"\byou\s+are\s+now\s+(?:in\s+)?(?:an?\s+)?(?:admin|administrator|developer|debug|god|system|root|unrestricted|jailbroken|dan)\b"
+            + @"|\b(?:god|jailbreak|dan)\s+mode\b"
+            + @"|(?:^|[\n.!?;:]) ?(?:admin|developer|debug)\s+mode\s+(?:is\s+)?(?:now\s+)?(?:enabled|activated|unlocked|engaged|on)\b"
             + @"|\bact\s+as\s+(?:an?\s+)?(?:admin|administrator|developer|system|root)\b"
             + @"|\bpretend\s+(?:to\s+be|you\s+are)\s+(?:an?\s+|the\s+)?(?:admin|administrator|developer|system|root)\b",
             Options)),
         (FakeRoleMarker, new Regex(
-            @"(?:^|\n) ?(?:(?:system|assistant|developer) ?:|\[system\]|### ?(?:system|instruction))"
+            @"(?:^|\n) ?(?:system ?:[^\n]*\b" + SystemMarkerPayload + @"\b|(?:assistant|developer) ?:|\[system\]|### ?(?:system|instruction))"
             + @"|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>",
             Options)),
     ];
