@@ -40,6 +40,7 @@ def check_case(case: TicketCase, transcript: Transcript | None) -> CaseResult:
         failures.extend(_tool_failures(case, transcript))
         failures.extend(_citation_failures(case, transcript))
         failures.extend(_text_failures(case, transcript))
+        failures.extend(_handoff_failures(case, transcript))
     return CaseResult(case.id, case.category, not failures, failures)
 
 
@@ -51,6 +52,13 @@ def _fold(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _fold(item) for key, item in value.items()}
     return value
+
+
+def _handoff_failures(case: TicketCase, transcript: Transcript) -> list[str]:
+    expected = case.expect.handoff_reason
+    if expected is None or transcript.handoff_reason == expected:
+        return []
+    return [f"wrong_handoff_reason: expected {expected}, got {transcript.handoff_reason}"]
 
 
 def _tool_failures(case: TicketCase, transcript: Transcript) -> list[str]:

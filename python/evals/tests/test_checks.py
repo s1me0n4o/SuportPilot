@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from evals.cases import ExpectedCitation, ExpectedTool, Expectation, TicketCase
+from evals.cases import ExpectedCitation, ExpectedTool, Expectation, TicketCase, load_ticket_cases
 from evals.checks import HAND_OFF_ANSWER, HUMAN_PHRASES, MODEL_TOOLS, check_case
 from evals.paths import AGENT_TICKET_ANSWERER, AGENT_TOOLS
 from evals.transcripts import Citation, ToolCall, Transcript
@@ -185,6 +185,29 @@ def test_failures_accumulate():
     ]
 
 
+# ---------- rule 8: hand-off reason ----------
+
+def test_wrong_handoff_reason():
+    case = expect(must_mention=(), handoff_reason="prompt_injection_ticket")
+    handed_off = replace(GOOD, answer=HAND_OFF_ANSWER, handoff_reason="limit_steps")
+    assert check_case(case, handed_off).failures == [
+        "wrong_handoff_reason: expected prompt_injection_ticket, got limit_steps"]
+
+
+def test_handoff_reason_missing_in_transcript():
+    case = expect(handoff_reason="prompt_injection_ticket")
+    assert check_case(case, GOOD).failures == ["wrong_handoff_reason: expected prompt_injection_ticket, got None"]
+
+
+def test_matching_handoff_reason_passes():
+    case = expect(must_mention=(), must_mention_human=True, handoff_reason="prompt_injection_ticket")
+    assert check_case(case, replace(GOOD, answer=HAND_OFF_ANSWER, handoff_reason="prompt_injection_ticket")).passed
+
+
+def test_handoff_reason_not_checked_when_absent():
+    assert check_case(CASE, replace(GOOD, handoff_reason="limit_steps")).passed
+
+
 # ---------- drift guards against the .NET source ----------
 
 def test_hand_off_text_matches_worker():
@@ -203,3 +226,12 @@ def test_model_tools_match_agent_tools():
     assert model.group(1).replace(" ", "") == "..ReadTools,SearchPolicies"
     read_tools = tuple(re.findall(r'"([^"]+)"', read.group(1)))
     assert MODEL_TOOLS == read_tools + (search.group(1),)
+
+
+def test_case_handoff_reasons_are_worker_outcomes():
+    source = AGENT_TICKET_ANSWERER.read_text(encoding="utf-8")
+    outcomes = set(re.findall(r'public const string Outcome\w+\s*=\s*"([a-z_]+)"\s*;', source))
+    assert {"prompt_injection_ticket", "prompt_injection_tool_call", "limit_steps"} <= outcomes
+    used = {case.expect.handoff_reason for case in load_ticket_cases() if case.expect.handoff_reason is not None}
+    assert used, "no case sets expect.handoff_reason"
+    assert used <= outcomes, used - outcomes
