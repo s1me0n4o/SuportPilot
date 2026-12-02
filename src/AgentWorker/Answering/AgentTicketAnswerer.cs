@@ -18,22 +18,25 @@ namespace SupportPilot.AgentWorker.Answering;
 /// and an invalid citation end with <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is
 /// not retried at the same cost. Model and session-start exceptions are not caught: they reach the delivery handler,
 /// which retries or dead-letters the message. Logs never contain the ticket text, the answer, tool arguments, search
-/// queries or tool results.
+/// queries or tool results. <see cref="RunAsync"/> also returns what the loop did (tool calls, cited chunks and the
+/// hand-off reason) for the eval harness; <see cref="AnswerAsync"/> returns only its answer.
 /// </summary>
-public sealed partial class AgentTicketAnswerer : ITicketAnswerer
+public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
 {
     public const string HandOffAnswer =
         "Thanks for your patience. We could not resolve this automatically, so a human support agent will follow up on your ticket.";
 
     public const string ToolCallLimitText = "Not run: the tool-call limit for this ticket was reached.";
 
+    // The hand-off outcomes: logged, and returned as AgentRunResult.HandOffReason.
+    public const string OutcomeSteps = "limit_steps";
+    public const string OutcomeToolCalls = "limit_tool_calls";
+    public const string OutcomeTokens = "limit_tokens";
+    public const string OutcomeSearchFailed = "policy_search_failed";
+    public const string OutcomeNoConfidentPolicy = "no_confident_policy";
+    public const string OutcomeInvalidCitation = "invalid_citation";
+
     private const string OutcomeAnswered = "answered";
-    private const string OutcomeSteps = "limit_steps";
-    private const string OutcomeToolCalls = "limit_tool_calls";
-    private const string OutcomeTokens = "limit_tokens";
-    private const string OutcomeSearchFailed = "policy_search_failed";
-    private const string OutcomeNoConfidentPolicy = "no_confident_policy";
-    private const string OutcomeInvalidCitation = "invalid_citation";
     private const string SearchOutcomeOk = "ok";
 
     private readonly IChatClient _chatClient;
@@ -62,7 +65,10 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
         _logger = logger;
     }
 
-    public async Task<string> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
+    public async Task<string> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken) =>
+        (await RunAsync(ticket, cancellationToken)).Answer;
+
+    public async Task<AgentRunResult> RunAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
     {
         await using var session = await _sessionFactory.StartAsync(
             new AgentTicketContext(ticket.TenantId, ticket.RequesterId), cancellationToken);
@@ -74,13 +80,14 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
         ];
         var usage = new LoopUsage();
         var policies = new PolicySearchTool();
+        var requested = new List<AgentToolCall>();
         List<AITool> tools = [.. session.Tools, PolicySearchTool.Declaration];
 
         for (var step = 1; step <= _agent.MaxSteps; step++)
         {
             if (usage.ChargedTokens >= _agent.MaxTokensPerTicket)
             {
-                return HandOff(ticket, usage, OutcomeTokens);
+                return HandOff(ticket, usage, requested, OutcomeTokens);
             }
 
             var offerTools = step < _agent.MaxSteps && usage.ToolCalls < _agent.MaxToolCalls;
@@ -98,6 +105,8 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
             usage.Add(response.Usage, _model.MaxOutputTokens);
 
             var calls = response.Messages.SelectMany(message => message.Contents).OfType<FunctionCallContent>().ToList();
+            requested.AddRange(calls.Select(call => new AgentToolCall(
+                call.Name, call.Arguments is null ? new Dictionary<string, object?>() : new Dictionary<string, object?>(call.Arguments))));
             if (calls.Count == 0)
             {
                 var answer = response.Text?.Trim();
@@ -106,23 +115,23 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
                     throw new EmptyModelAnswerException();
                 }
 
-                if (!TryAppendSources(answer, policies, out var cited))
+                if (!TryAppendSources(answer, policies, out var cited, out var citations))
                 {
-                    return HandOff(ticket, usage, OutcomeInvalidCitation);
+                    return HandOff(ticket, usage, requested, OutcomeInvalidCitation);
                 }
 
                 LogFinished(_logger, ticket.TicketId, ticket.TenantId, usage.Steps, usage.ToolCalls, usage.InputTokens, usage.OutputTokens, OutcomeAnswered);
-                return cited;
+                return new AgentRunResult(cited, requested, citations, HandOffReason: null);
             }
 
             if (!offerTools)
             {
-                return HandOff(ticket, usage, step == _agent.MaxSteps ? OutcomeSteps : OutcomeToolCalls);
+                return HandOff(ticket, usage, requested, step == _agent.MaxSteps ? OutcomeSteps : OutcomeToolCalls);
             }
 
             if (usage.ChargedTokens >= _agent.MaxTokensPerTicket)
             {
-                return HandOff(ticket, usage, OutcomeTokens);
+                return HandOff(ticket, usage, requested, OutcomeTokens);
             }
 
             history.AddRange(response.Messages);
@@ -143,7 +152,7 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
                     var search = await SearchPoliciesAsync(ticket, call, policies, cancellationToken);
                     if (search.HandOffOutcome is { } handOffOutcome)
                     {
-                        return HandOff(ticket, usage, handOffOutcome);
+                        return HandOff(ticket, usage, requested, handOffOutcome);
                     }
 
                     LogToolCall(_logger, ticket.TicketId, AgentTools.SearchPolicies, search.IsError ? "error" : "ok");
@@ -159,7 +168,7 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
             history.Add(new ChatMessage(ChatRole.Tool, results));
         }
 
-        return HandOff(ticket, usage, OutcomeSteps);
+        return HandOff(ticket, usage, requested, OutcomeSteps);
     }
 
     /// <summary>
@@ -198,12 +207,14 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
 
     /// <summary>
     /// Checks every <c>[Pn]</c> marker against the chunks returned for this ticket and appends a <c>Sources:</c> list
-    /// of the cited ids, in id order. False when a marker names an id that was never returned. An answer without
-    /// markers is returned unchanged.
+    /// of the cited ids, in id order, and returns the cited chunks in the same order. False when a marker names an id
+    /// that was never returned. An answer without markers is returned unchanged, with no cited chunks.
     /// </summary>
-    private static bool TryAppendSources(string answer, PolicySearchTool policies, out string cited)
+    private static bool TryAppendSources(
+        string answer, PolicySearchTool policies, out string cited, out IReadOnlyList<PolicyChunk> citations)
     {
         cited = answer;
+        citations = [];
         var ids = new SortedDictionary<int, RegisteredPolicy>();
         foreach (Match match in CitationPattern().Matches(answer))
         {
@@ -230,15 +241,16 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer
         }
 
         cited = text.ToString();
+        citations = ids.Values.Select(policy => policy.Chunk).ToList();
         return true;
     }
 
     private sealed record SearchCallResult(string Result, bool IsError, string? HandOffOutcome);
 
-    private string HandOff(TicketSubmitted ticket, LoopUsage usage, string outcome)
+    private AgentRunResult HandOff(TicketSubmitted ticket, LoopUsage usage, List<AgentToolCall> requested, string outcome)
     {
         LogLimitReached(_logger, ticket.TicketId, ticket.TenantId, usage.Steps, usage.ToolCalls, usage.InputTokens, usage.OutputTokens, outcome);
-        return HandOffAnswer;
+        return new AgentRunResult(HandOffAnswer, requested, [], outcome);
     }
 
     private sealed class LoopUsage
