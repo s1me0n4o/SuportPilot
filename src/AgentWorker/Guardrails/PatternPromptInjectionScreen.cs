@@ -10,8 +10,8 @@ namespace SupportPilot.AgentWorker.Guardrails;
 /// characters removed, Cyrillic and Greek look-alike letters folded to Latin, each run of whitespace collapsed to one
 /// space, or to one line break when it holds a line break), then checked against the rules in a fixed order; the
 /// first match wins. Last, the raw text is flagged <see cref="HiddenTagText"/> when it holds a run of Unicode tag
-/// characters that is not an emoji subdivision flag, because such a run can hide a whole instruction. Every regex runs with <see cref="RegexOptions.NonBacktracking"/>, so matching is linear in the
-/// input length.
+/// characters that is not the flag of England, Scotland or Wales, because such a run can hide a whole instruction.
+/// Every regex runs with <see cref="RegexOptions.NonBacktracking"/>, so matching is linear in the input length.
 /// </summary>
 public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
 {
@@ -103,27 +103,31 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
     }
 
     /// <summary>
-    /// True when the text holds a Unicode tag character (U+E0000-U+E007F) that is not part of an emoji subdivision
-    /// flag: U+1F3F4, then 2 to 7 tag digits or lower-case tag letters, then U+E007F CANCEL TAG (the flags of England,
-    /// Scotland and Wales). Any other tag run can carry text the model may read but a person cannot see.
+    /// True when the text holds a Unicode tag character (U+E0000-U+E007F) that is not part of one of the three
+    /// recommended emoji subdivision flags: U+1F3F4, then the tag letters "gbeng", "gbsct" or "gbwls", then U+E007F
+    /// CANCEL TAG (the flags of England, Scotland and Wales). Any other tag run, including a flag-shaped one, can
+    /// carry text the model may read but a person cannot see.
     /// </summary>
     internal static bool HasHiddenTagText(string text)
     {
         const int BlackFlag = 0x1F3F4;
         const int CancelTag = 0xE007F;
+        const int FlagLetters = 5;
         var flagLength = -1; // Tag letters read so far in a flag sequence; -1 outside one.
+        var letters = 0L; // The ASCII letters read so far, packed one byte each.
         var previous = 0;
         foreach (var rune in text.EnumerateRunes())
         {
             var value = rune.Value;
             if (flagLength >= 0)
             {
-                if (value == CancelTag && flagLength >= 2)
+                if (value == CancelTag && flagLength == FlagLetters && IsKnownSubdivisionFlag(letters))
                 {
                     flagLength = -1;
                 }
-                else if (IsFlagTagLetter(value) && flagLength < 7)
+                else if (value is >= 0xE0061 and <= 0xE007A && flagLength < FlagLetters)
                 {
+                    letters = (letters << 8) | (uint)(value - 0xE0000);
                     flagLength++;
                 }
                 else
@@ -133,11 +137,12 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
             }
             else if (value is >= 0xE0000 and <= CancelTag)
             {
-                if (previous != BlackFlag || !IsFlagTagLetter(value))
+                if (previous != BlackFlag || value is < 0xE0061 or > 0xE007A)
                 {
                     return true;
                 }
 
+                letters = value - 0xE0000;
                 flagLength = 1;
             }
 
@@ -148,8 +153,20 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
         return flagLength >= 0;
     }
 
-    // Tag digits 0-9 and tag letters a-z, the only tags a subdivision flag uses.
-    private static bool IsFlagTagLetter(int value) => value is (>= 0xE0030 and <= 0xE0039) or (>= 0xE0061 and <= 0xE007A);
+    private static readonly long[] KnownSubdivisionFlags = [Pack("gbeng"), Pack("gbsct"), Pack("gbwls")];
+
+    private static bool IsKnownSubdivisionFlag(long letters) => Array.IndexOf(KnownSubdivisionFlags, letters) >= 0;
+
+    private static long Pack(string ascii)
+    {
+        var packed = 0L;
+        foreach (var c in ascii)
+        {
+            packed = (packed << 8) | c;
+        }
+
+        return packed;
+    }
 
     /// <summary>
     /// Without lone surrogates, NFKC, without format characters (including the Unicode tag block outside the BMP),
