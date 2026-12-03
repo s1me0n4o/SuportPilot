@@ -70,6 +70,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 ### `.NET` — Gateway (`src/Gateway`)
 - ASP.NET Core API that accepts tickets.
 - Per-tenant API keys (`X-Api-Key`): the tenant of every request comes from its key, and a key only creates and reads its own tenant's tickets.
+- Key roles: a `Tickets` key submits and reads tickets; a `RefundApprover` key lists and approves or rejects its tenant's refund requests (`/refund-requests`). A key has one role, so it cannot do both.
 - Rate limiting per tenant.
 - Publishes tickets to RabbitMQ and returns immediately (async processing).
 
@@ -83,7 +84,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 ### `.NET` — MCP Server (`src/McpServer`)
 - Exposes the marketplace backend as MCP tools, using the official C# MCP SDK.
 - Read tools: `get_order`, `get_payment`, `get_user_history` (done, over the sample backend); `get_messages` is planned.
-- Write tools: `issue_refund`, `escalate_ticket` — **gated by human approval**.
+- Write tools: `issue_refund` (done) and `escalate_ticket` (planned) — **gated by human approval**. `issue_refund(orderId, reason)` never moves money: it checks that the requester is the order's client and that the order (`InProgress`, `Delivered` or `Disputed`) has payments the platform still holds (`Pending` or `OnHold`, all in the order's currency), and returns a proposal (`status: "PendingApproval"`, the order, those payments, their total amount and currency, the trimmed reason) for a human to approve. The model cannot choose the amount, the payments or the tenant. The worker does not show `issue_refund` to the model yet: a follow-up job adds it to the allowlist and stores each proposal as a Pending refund request.
 - Every tool call is scoped to the ticket's tenant and requester. They come from the process's configuration, never from tool arguments: the model can only pass record ids, and a record is returned only when the requester is the client or the freelancer on it. An unknown id, another tenant's id and someone else's record all get the same "not found" result.
 
 ### `.NET` — Sample marketplace backend (`src/Marketplace`)
@@ -256,7 +257,30 @@ dotnet user-secrets set "ApiKeys:Keys:0:Sha256" "<64 hex>" --project src/Gateway
 export ApiKeys__Keys__0__Name="acme-20261201120000" ApiKeys__Keys__0__TenantId="acme" ApiKeys__Keys__0__Sha256="<64 hex>"
 ```
 
-A tenant may have several keys (for rotation). The Gateway refuses to start when an entry has an empty or duplicate name, an invalid tenant, or a hash that is not 64 lowercase hex characters or is used twice. With no keys configured it starts, and every ticket request gets `401`. To revoke a key, remove its entry and restart.
+A tenant may have several keys (for rotation). The Gateway refuses to start when an entry has an empty or duplicate name, an invalid tenant, an unknown role, or a hash that is not 64 lowercase hex characters or is used twice. With no keys configured it starts, and every ticket request gets `401`. To revoke a key, remove its entry and restart.
+
+Each entry also has a `Role`: `Tickets` (the default, so entries without a role keep working) or `RefundApprover`, spelt exactly. A `Tickets` key gets `403` on `/refund-requests`, and a `RefundApprover` key gets `403` on `/tickets`. Generate an approver key for a human who decides refunds:
+
+```bash
+dotnet run --project src/Gateway -- new-api-key acme --role RefundApprover
+# sp_...
+# { "Name": "acme-20261201120000", "TenantId": "acme", "Sha256": "<64 hex>", "Role": "RefundApprover" }
+dotnet user-secrets set "ApiKeys:Keys:1:Role" "RefundApprover" --project src/Gateway   # plus Name, TenantId, Sha256 as above
+```
+
+An approver works only on the key's own tenant's refund requests (table `refund_requests`, at most one Pending request per order). The entry's `Name` is recorded as the decider:
+
+```bash
+curl -s http://localhost:5270/refund-requests -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
+# 200 { "items": [ { "id": "<id>", "ticketId": "<ticket id>", "orderId": "ord-1001", "paymentIds": ["pay-1001"],
+#       "amount": 450.00, "currency": "USD", "reason": "...", "status": "Pending", "createdAt": "...", ... } ] }
+
+curl -s -X POST http://localhost:5270/refund-requests/<id>/approve -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
+# 200 { ..., "status": "Approved", "decidedAt": "...", "decidedBy": "acme-20261201120000" }
+curl -s -X POST http://localhost:5270/refund-requests/<id>/reject -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
+```
+
+The list returns up to 100 Pending requests, oldest first. A decision is one atomic Pending → Approved/Rejected change, so two approvers cannot both decide the same request: the second gets `409`. An unknown id and another tenant's id both get the same empty `404`. **Approval records the decision only**: the sample marketplace is read-only, so no money moves and the requester is not told yet. Nothing creates refund requests yet either: a follow-up job lets the worker store `issue_refund` proposals as Pending requests.
 
 Submit a ticket, then poll it until it is answered:
 
