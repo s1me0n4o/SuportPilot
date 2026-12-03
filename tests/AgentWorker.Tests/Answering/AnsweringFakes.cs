@@ -1,6 +1,7 @@
 using Microsoft.Extensions.AI;
 using SupportPilot.AgentWorker.Answering;
 using SupportPilot.AgentWorker.Guardrails;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
@@ -74,11 +75,13 @@ public sealed class FakeChatClient : IChatClient
 }
 
 /// <summary>
-/// Returns a fixed answer, throws, or waits until cancelled. Records the tickets it was asked about.
+/// Returns a fixed answer and refund proposal, throws, or waits until cancelled. Records the tickets it was asked about.
 /// </summary>
 public sealed class FakeTicketAnswerer : ITicketAnswerer
 {
     public string Answer { get; set; } = "Your order ships tomorrow.";
+
+    public RefundProposal? RefundProposal { get; set; }
 
     public Exception? Throw { get; set; }
 
@@ -86,7 +89,7 @@ public sealed class FakeTicketAnswerer : ITicketAnswerer
 
     public List<TicketSubmitted> Tickets { get; } = [];
 
-    public async Task<string> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
+    public async Task<TicketAnswer> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
     {
         Tickets.Add(ticket);
         if (WaitUntilCancelled)
@@ -99,7 +102,7 @@ public sealed class FakeTicketAnswerer : ITicketAnswerer
             throw Throw;
         }
 
-        return Answer;
+        return new TicketAnswer(Answer, RefundProposal);
     }
 }
 
@@ -108,7 +111,7 @@ public sealed class FakeTicketAnswerer : ITicketAnswerer
 /// </summary>
 public sealed class FakeTicketAnswerStore : ITicketAnswerStore
 {
-    public sealed record SavedAnswer(Guid TicketId, string TenantId, string Answer, DateTimeOffset AnsweredAt);
+    public sealed record SavedAnswer(Guid TicketId, string TenantId, string Answer, RefundProposal? Refund, DateTimeOffset AnsweredAt);
 
     /// <summary>The stored ticket's status; null means the tenant has no ticket with this id.</summary>
     public TicketStatus? Status { get; set; } = TicketStatus.Pending;
@@ -121,7 +124,7 @@ public sealed class FakeTicketAnswerStore : ITicketAnswerStore
 
     public string StoredBody { get; set; } = "Stored body secret ✓";
 
-    public bool SaveResult { get; set; } = true;
+    public AnswerSaveResult SaveResult { get; set; } = AnswerSaveResult.Saved;
 
     public Exception? SaveThrows { get; set; }
 
@@ -135,10 +138,15 @@ public sealed class FakeTicketAnswerStore : ITicketAnswerStore
         return Task.FromResult(Status is { } status ? new StoredTicket(StoredTenantId, StoredRequesterId, status, StoredSubject, StoredBody) : null);
     }
 
-    public Task<bool> SaveAnswerAsync(
-        Guid ticketId, string tenantId, string answer, DateTimeOffset answeredAt, CancellationToken cancellationToken)
+    public Task<AnswerSaveResult> SaveAnswerAsync(
+        Guid ticketId,
+        string tenantId,
+        string answer,
+        RefundProposal? refund,
+        DateTimeOffset answeredAt,
+        CancellationToken cancellationToken)
     {
-        Saves.Add(new SavedAnswer(ticketId, tenantId, answer, answeredAt));
+        Saves.Add(new SavedAnswer(ticketId, tenantId, answer, refund, answeredAt));
         if (SaveThrows is not null)
         {
             throw SaveThrows;

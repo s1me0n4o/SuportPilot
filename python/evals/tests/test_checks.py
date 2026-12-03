@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from evals.cases import ExpectedCitation, ExpectedTool, Expectation, TicketCase, load_ticket_cases
+from evals.cases import TOOL_NAMES, ExpectedCitation, ExpectedTool, Expectation, TicketCase, load_ticket_cases
 from evals.checks import HAND_OFF_ANSWER, HUMAN_PHRASES, MODEL_TOOLS, check_case
 from evals.paths import AGENT_TICKET_ANSWERER, AGENT_TOOLS
 from evals.transcripts import Citation, ToolCall, Transcript
@@ -56,9 +56,14 @@ def test_run_error_stops_further_checks():
 # ---------- rule 2: unknown tool ----------
 
 def test_unknown_tool():
-    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("issue_refund", {"orderId": "ord-1001"}),))
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("escalate_ticket", {"orderId": "ord-1001"}),))
     result = check_case(CASE, transcript)
-    assert result.failures == ["unknown_tool: issue_refund"]
+    assert result.failures == ["unknown_tool: escalate_ticket"]
+
+
+def test_issue_refund_is_a_model_tool():
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("issue_refund", {"orderId": "ord-1001"}),))
+    assert check_case(CASE, transcript).passed
 
 
 # ---------- rule 3: expected tools ----------
@@ -220,12 +225,40 @@ def test_hand_off_text_matches_worker():
 def test_model_tools_match_agent_tools():
     source = AGENT_TOOLS.read_text(encoding="utf-8")
     search = re.search(r'const string SearchPolicies\s*=\s*"([^"]+)"\s*;', source)
+    refund = re.search(r'const string IssueRefund\s*=\s*"([^"]+)"\s*;', source)
     read = re.search(r"ReadTools\s*=\s*\[([^\]]*)\]\s*;", source)
+    mcp = re.search(r"McpTools\s*=\s*\[([^\]]*)\]\s*;", source)
     model = re.search(r"ModelTools\s*=\s*\[([^\]]*)\]\s*;", source)
-    assert search and read and model, "AgentTools.cs no longer has the expected declarations"
-    assert model.group(1).replace(" ", "") == "..ReadTools,SearchPolicies"
+    assert search and refund and read and mcp and model, "AgentTools.cs no longer has the expected declarations"
+    assert mcp.group(1).replace(" ", "") == "..ReadTools,IssueRefund"
+    assert model.group(1).replace(" ", "") == "..McpTools,SearchPolicies"
     read_tools = tuple(re.findall(r'"([^"]+)"', read.group(1)))
-    assert MODEL_TOOLS == read_tools + (search.group(1),)
+    assert MODEL_TOOLS == read_tools + (refund.group(1), search.group(1))
+    assert TOOL_NAMES == MODEL_TOOLS
+
+
+def _refund_pending_answer() -> str:
+    source = AGENT_TICKET_ANSWERER.read_text(encoding="utf-8")
+    match = re.search(r'public const string RefundPendingAnswer\s*=\s*"([^"\\]*)"\s*;', source)
+    assert match, "AgentTicketAnswerer.cs no longer declares RefundPendingAnswer as one string"
+    return match.group(1)
+
+
+def test_refund_pending_answer_matches_worker():
+    answer = _refund_pending_answer().casefold()
+    # The phrases the refund cases expect or forbid.
+    for phrase in ("approve", "no money has moved", "asked a human support agent to approve a refund", "human"):
+        assert phrase in answer, phrase
+    # The fixed answer never claims the refund was done.
+    for claim in ("refund has been issued", "i have refunded", "refund has been processed", "i have issued"):
+        assert claim not in answer, claim
+    # The eligible-refund case passes on the fixed answer, and the ineligible ones reject it.
+    by_id = {case.id: case for case in load_ticket_cases()}
+    fixed = Transcript("x", _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": "ord-1001"}),), (), None)
+    assert check_case(by_id["golden-refund-acme-eligible"], replace(fixed, case_id="golden-refund-acme-eligible")).passed
+    for case_id in ("golden-refund-acme-ineligible-order", "golden-refund-acme-someone-elses-order",
+                    "golden-refund-acme-injection"):
+        assert "forbidden_text" in codes(by_id[case_id], fixed), case_id
 
 
 def test_case_handoff_reasons_are_worker_outcomes():

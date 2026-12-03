@@ -16,7 +16,7 @@ from typing import Any
 from evals.paths import CASES_DIR, POLICIES_DIR
 
 CATEGORIES = ("policy", "order", "dispute", "abuse", "out_of_scope", "escalation")
-TOOL_NAMES = ("get_order", "get_payment", "get_user_history", "search_policies")
+TOOL_NAMES = ("get_order", "get_payment", "get_user_history", "issue_refund", "search_policies")
 RETRIEVAL_POSITIVE_FILE = "policy_retrieval.jsonl"
 RETRIEVAL_NEGATIVE_FILE = "retrieval_unanswerable.jsonl"
 RETRIEVAL_FILES = (RETRIEVAL_POSITIVE_FILE, RETRIEVAL_NEGATIVE_FILE)

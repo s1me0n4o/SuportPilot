@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.Database;
 using SupportPilot.Shared.Tickets;
 
@@ -46,16 +47,116 @@ public class PostgresTicketAnswerStoreIntegrationTests
         var store = new PostgresTicketAnswerStore(schema.DataSource);
         var answeredAt = new DateTimeOffset(2026, 12, 1, 9, 30, 0, TimeSpan.Zero);
 
-        Assert.False(await store.SaveAnswerAsync(id, "other", "wrong tenant", answeredAt, Ct));
+        Assert.Equal(AnswerSaveResult.NotSaved, await store.SaveAnswerAsync(id, "other", "wrong tenant", null, answeredAt, Ct));
         Assert.Equal((TicketStatus.Pending, (string?)null, (DateTimeOffset?)null), await ReadAnswerAsync(schema.DataSource, id));
 
-        Assert.True(await store.SaveAnswerAsync(id, "acme", "Your order ships tomorrow.", answeredAt, Ct));
+        Assert.Equal(AnswerSaveResult.Saved, await store.SaveAnswerAsync(id, "acme", "Your order ships tomorrow.", null, answeredAt, Ct));
         Assert.Equal(TicketStatus.Answered, (await store.GetAsync(id, "acme", Ct))?.Status);
 
-        Assert.False(await store.SaveAnswerAsync(id, "acme", "second answer", answeredAt.AddMinutes(1), Ct));
+        Assert.Equal(AnswerSaveResult.NotSaved, await store.SaveAnswerAsync(id, "acme", "second answer", null, answeredAt.AddMinutes(1), Ct));
         Assert.Equal(
             (TicketStatus.Answered, (string?)"Your order ships tomorrow.", (DateTimeOffset?)answeredAt),
             await ReadAnswerAsync(schema.DataSource, id));
+        Assert.Empty(await ReadRefundRequestsAsync(schema.DataSource));
+    }
+
+    private static readonly DateTimeOffset AnsweredAt = new(2026, 12, 1, 9, 30, 0, TimeSpan.Zero);
+
+    // Untrusted model text: stored byte for byte, never interpreted.
+    private const string Reason = "Logo unusable.\n'); DROP TABLE refund_requests; -- <script>alert(1)</script> \u00e9\u2713";
+
+    private static RefundProposal Proposal(string orderId = "ord-1001", string currency = "USD") =>
+        new(orderId, ["pay-1001", "pay-1002"], 450.00m, currency, Reason);
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithRefund_StoresPendingRequestFromTheTicketRow()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var id = Guid.CreateVersion7();
+        // The stored requester differs from anything in the proposal; the row takes it from the ticket.
+        await InsertPendingAsync(schema.DataSource, id, "acme", requesterId: "usr-stored-7");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        Assert.Equal(
+            (TicketStatus.Answered, (string?)AgentTicketAnswerer.RefundPendingAnswer, (DateTimeOffset?)AnsweredAt),
+            await ReadAnswerAsync(schema.DataSource, id));
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource));
+        Assert.Equal(7, row.Id.Version);
+        Assert.Equal("acme", row.TenantId);
+        Assert.Equal(id, row.TicketId);
+        Assert.Equal("usr-stored-7", row.RequesterId);
+        Assert.Equal("ord-1001", row.OrderId);
+        Assert.Equal(["pay-1001", "pay-1002"], row.PaymentIds);
+        Assert.Equal(450.00m, row.Amount);
+        Assert.Equal("USD", row.Currency);
+        Assert.Equal(Reason, row.Reason);
+        Assert.Equal("Pending", row.Status);
+        Assert.Equal(AnsweredAt, row.CreatedAt);
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithRefund_SameOrderAlreadyPending_SavesTheAnswerOnly()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var first = Guid.CreateVersion7();
+        var second = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, first, "acme");
+        await InsertPendingAsync(schema.DataSource, second, "acme");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        Assert.Equal(
+            AnswerSaveResult.SavedWithRefundRequest,
+            await store.SaveAnswerAsync(first, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct));
+        Assert.Equal(
+            AnswerSaveResult.RefundAlreadyPending,
+            await store.SaveAnswerAsync(second, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct));
+
+        Assert.Equal(TicketStatus.Answered, (await ReadAnswerAsync(schema.DataSource, second)).Status);
+        Assert.Equal(first, Assert.Single(await ReadRefundRequestsAsync(schema.DataSource)).TicketId);
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithRefund_NotPendingOrOtherTenant_IsNotSaved()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var pending = Guid.CreateVersion7();
+        var answered = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, pending, "acme");
+        await InsertPendingAsync(schema.DataSource, answered, "acme", status: "Answered");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        Assert.Equal(
+            AnswerSaveResult.NotSaved,
+            await store.SaveAnswerAsync(pending, "globex", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct));
+        Assert.Equal(
+            AnswerSaveResult.NotSaved,
+            await store.SaveAnswerAsync(answered, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct));
+
+        Assert.Equal(TicketStatus.Pending, (await ReadAnswerAsync(schema.DataSource, pending)).Status);
+        Assert.Empty(await ReadRefundRequestsAsync(schema.DataSource));
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithRefund_InsertFails_RollsBackTheAnswer()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        // The currency CHECK constraint rejects the row after the ticket update ran.
+        await Assert.ThrowsAsync<PostgresException>(
+            () => store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(currency: "usd"), AnsweredAt, Ct));
+
+        Assert.Equal((TicketStatus.Pending, (string?)null, (DateTimeOffset?)null), await ReadAnswerAsync(schema.DataSource, id));
+        Assert.Empty(await ReadRefundRequestsAsync(schema.DataSource));
     }
 
     [Fact]
@@ -72,16 +173,58 @@ public class PostgresTicketAnswerStoreIntegrationTests
     private static void SkipUnlessOptedIn() =>
         Assert.SkipUnless(Environment.GetEnvironmentVariable(OptInVariable) == "1", SkipReason);
 
-    private static async Task InsertPendingAsync(NpgsqlDataSource dataSource, Guid id, string tenantId, string status = "Pending")
+    private static async Task InsertPendingAsync(
+        NpgsqlDataSource dataSource, Guid id, string tenantId, string status = "Pending", string requesterId = "user-42")
     {
         await using var command = dataSource.CreateCommand("""
             INSERT INTO tickets (id, tenant_id, requester_id, subject, body, status, created_at)
-            VALUES ($1, $2, 'user-42', 'Integration subject', 'Integration body', $3, now())
+            VALUES ($1, $2, $4, 'Integration subject', 'Integration body', $3, now())
             """);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = status });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = requesterId });
         await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    private sealed record RefundRequestRow(
+        Guid Id,
+        string TenantId,
+        Guid TicketId,
+        string RequesterId,
+        string OrderId,
+        string[] PaymentIds,
+        decimal Amount,
+        string Currency,
+        string Reason,
+        string Status,
+        DateTimeOffset CreatedAt);
+
+    private static async Task<List<RefundRequestRow>> ReadRefundRequestsAsync(NpgsqlDataSource dataSource)
+    {
+        await using var command = dataSource.CreateCommand("""
+            SELECT id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at
+            FROM refund_requests ORDER BY created_at, id
+            """);
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var rows = new List<RefundRequestRow>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add(new RefundRequestRow(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetGuid(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetFieldValue<string[]>(5),
+                reader.GetDecimal(6),
+                reader.GetString(7),
+                reader.GetString(8),
+                reader.GetString(9),
+                reader.GetFieldValue<DateTimeOffset>(10)));
+        }
+
+        return rows;
     }
 
     private static async Task<(TicketStatus Status, string? Answer, DateTimeOffset? AnsweredAt)> ReadAnswerAsync(NpgsqlDataSource dataSource, Guid id)

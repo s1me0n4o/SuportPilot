@@ -9,11 +9,16 @@ namespace SupportPilot.AgentWorker.Answering;
 /// requester or text, so the McpServer's ticket context comes only from the stored row.
 /// A ticket that is unknown for its tenant or already answered never reaches the model, so redeliveries
 /// cost nothing.
+/// The answer and its refund proposal (if any) are stored together, after the run has finished, so a failed run or a
+/// redelivery before the commit leaves no refund request behind.
 /// Model and store failures propagate, so the delivery handler retries or dead-letters the message.
-/// Logs carry the ticket id and tenant id only, never the subject, body or answer.
+/// Logs carry the ticket id and tenant id only, never the subject, body, answer or refund proposal.
 /// </summary>
 public sealed partial class AnsweringTicketHandler : ITicketHandler
 {
+    public const string RefundRequestCreated = "refund_request_created";
+    public const string RefundRequestExists = "refund_request_exists";
+
     private readonly ITicketAnswerStore _store;
     private readonly ITicketAnswerer _answerer;
     private readonly TimeProvider _timeProvider;
@@ -59,14 +64,23 @@ public sealed partial class AnsweringTicketHandler : ITicketHandler
             cancellationToken);
 
         var saved = await _store.SaveAnswerAsync(
-            ticket.TicketId, ticket.TenantId, answer, _timeProvider.GetUtcNow(), cancellationToken);
-        if (saved)
+            ticket.TicketId, ticket.TenantId, answer.Text, answer.RefundProposal, _timeProvider.GetUtcNow(), cancellationToken);
+        switch (saved)
         {
-            LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
-        }
-        else
-        {
-            LogLostRace(_logger, ticket.TicketId, ticket.TenantId);
+            case AnswerSaveResult.NotSaved:
+                LogLostRace(_logger, ticket.TicketId, ticket.TenantId);
+                break;
+            case AnswerSaveResult.SavedWithRefundRequest:
+                LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
+                LogRefundRequest(_logger, ticket.TicketId, ticket.TenantId, RefundRequestCreated);
+                break;
+            case AnswerSaveResult.RefundAlreadyPending:
+                LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
+                LogRefundRequest(_logger, ticket.TicketId, ticket.TenantId, RefundRequestExists);
+                break;
+            default:
+                LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
+                break;
         }
     }
 
@@ -78,6 +92,9 @@ public sealed partial class AnsweringTicketHandler : ITicketHandler
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId} for tenant {TenantId} answered")]
     private static partial void LogAnswered(ILogger logger, Guid ticketId, string tenantId);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId} for tenant {TenantId}: {RefundOutcome}")]
+    private static partial void LogRefundRequest(ILogger logger, Guid ticketId, string tenantId, string refundOutcome);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Ticket {TicketId} for tenant {TenantId} was answered by another delivery first; discarding this answer")]
     private static partial void LogLostRace(ILogger logger, Guid ticketId, string tenantId);

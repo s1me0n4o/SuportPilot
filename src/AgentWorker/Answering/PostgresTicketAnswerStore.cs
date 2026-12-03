@@ -1,11 +1,14 @@
 using Npgsql;
 using NpgsqlTypes;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
 
 /// <summary>
-/// Reads tickets (tenant, requester, status, subject and body) and stores answers in PostgreSQL with parameterized SQL. The schema comes
+/// Reads tickets (tenant, requester, status, subject and body) and stores answers in PostgreSQL with parameterized SQL.
+/// An answer and its refund proposal are stored in one transaction: the proposal becomes a Pending
+/// <c>refund_requests</c> row whose tenant, ticket and requester come from the stored ticket row. The schema comes
 /// from the <c>SupportPilot.Database</c> migrations; this store never creates it.
 /// </summary>
 public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
@@ -15,6 +18,14 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
     private const string SaveAnswerSql = """
         UPDATE tickets SET status = 'Answered', answer = $3, answered_at = $4
         WHERE id = $1 AND tenant_id = $2 AND status = 'Pending'
+        """;
+
+    // The request's tenant, ticket and requester are copied from the stored ticket row, never from the proposal.
+    private const string InsertRefundRequestSql = """
+        INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at)
+        SELECT $3, t.tenant_id, t.id, t.requester_id, $4, $5, $6, $7, $8, 'Pending', $9
+        FROM tickets t WHERE t.id = $1 AND t.tenant_id = $2
+        ON CONFLICT (tenant_id, order_id) WHERE status = 'Pending' DO NOTHING
         """;
 
     private readonly NpgsqlDataSource _dataSource;
@@ -44,19 +55,66 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
             reader.GetString(4));
     }
 
-    public async Task<bool> SaveAnswerAsync(
-        Guid ticketId, string tenantId, string answer, DateTimeOffset answeredAt, CancellationToken cancellationToken)
+    public async Task<AnswerSaveResult> SaveAnswerAsync(
+        Guid ticketId,
+        string tenantId,
+        string answer,
+        RefundProposal? refund,
+        DateTimeOffset answeredAt,
+        CancellationToken cancellationToken)
     {
-        await using var command = _dataSource.CreateCommand(SaveAnswerSql);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        // Disposing the transaction without a commit rolls it back, so any exception leaves nothing behind.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        await using (var update = new NpgsqlCommand(SaveAnswerSql, connection, transaction))
+        {
+            AddTicketAndTenant(update, ticketId, tenantId);
+            update.Parameters.Add(new NpgsqlParameter<string> { TypedValue = answer, NpgsqlDbType = NpgsqlDbType.Text });
+            update.Parameters.Add(Timestamp(answeredAt));
+
+            if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return AnswerSaveResult.NotSaved;
+            }
+        }
+
+        var result = AnswerSaveResult.Saved;
+        if (refund is not null)
+        {
+            await using var insert = new NpgsqlCommand(InsertRefundRequestSql, connection, transaction);
+            AddTicketAndTenant(insert, ticketId, tenantId);
+            insert.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7(), NpgsqlDbType = NpgsqlDbType.Uuid });
+            insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = refund.OrderId, NpgsqlDbType = NpgsqlDbType.Text });
+            insert.Parameters.Add(new NpgsqlParameter<string[]>
+            {
+                TypedValue = [.. refund.PaymentIds],
+                NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+            });
+            insert.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = refund.Amount, NpgsqlDbType = NpgsqlDbType.Numeric });
+            insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = refund.Currency, NpgsqlDbType = NpgsqlDbType.Text });
+            insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = refund.Reason, NpgsqlDbType = NpgsqlDbType.Text });
+            insert.Parameters.Add(Timestamp(answeredAt));
+
+            result = await insert.ExecuteNonQueryAsync(cancellationToken) == 1
+                ? AnswerSaveResult.SavedWithRefundRequest
+                : AnswerSaveResult.RefundAlreadyPending;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    private static void AddTicketAndTenant(NpgsqlCommand command, Guid ticketId, string tenantId)
+    {
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ticketId, NpgsqlDbType = NpgsqlDbType.Uuid });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
-        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = answer, NpgsqlDbType = NpgsqlDbType.Text });
-        command.Parameters.Add(new NpgsqlParameter<DateTimeOffset>
-        {
-            TypedValue = answeredAt.ToUniversalTime(),
-            NpgsqlDbType = NpgsqlDbType.TimestampTz,
-        });
-
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
+
+    private static NpgsqlParameter<DateTimeOffset> Timestamp(DateTimeOffset value) => new()
+    {
+        TypedValue = value.ToUniversalTime(),
+        NpgsqlDbType = NpgsqlDbType.TimestampTz,
+    };
 }

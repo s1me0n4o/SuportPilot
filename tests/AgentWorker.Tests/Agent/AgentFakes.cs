@@ -34,7 +34,7 @@ public sealed class FakeToolSession : IToolSession
     public int DisposeCount { get; private set; }
 
     public static IReadOnlyList<AITool> DefaultTools() =>
-        AgentTools.ReadTools.Select(name => (AITool)AIFunctionFactory.CreateDeclaration(
+        AgentTools.McpTools.Select(name => (AITool)AIFunctionFactory.CreateDeclaration(
             name, $"Looks up {name}.", JsonDocument.Parse("""{"type":"object","properties":{}}""").RootElement)).ToList();
 
     public async Task<ToolCallOutcome> CallAsync(string name, IDictionary<string, object?>? arguments, CancellationToken cancellationToken)

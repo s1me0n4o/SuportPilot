@@ -4,6 +4,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Guardrails;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.Shared.Tickets;
 
@@ -18,17 +19,23 @@ namespace SupportPilot.AgentWorker.Answering;
 /// unconfident search ends the loop. Every <c>[Pn]</c> citation in the answer must be a chunk returned for this
 /// ticket, and a <c>Sources:</c> list is appended. The arguments of every tool call the model requests are screened
 /// before the call runs; a flagged call is not run, nor is any later call of its batch, and the ticket hands off.
-/// Exceptions from the screen are not caught, so it fails closed. Step, tool-call and token limits, a failed or unconfident search
+/// Exceptions from the screen are not caught, so it fails closed. An <c>issue_refund</c> call runs like any other McpServer
+/// tool call; when it returns a proposal that <see cref="RefundProposalParser"/> accepts, the run ends at once with the
+/// fixed <see cref="RefundPendingAnswer"/> and the proposal (later calls of its batch are not run), so the model never
+/// writes that answer. An ok result the parser rejects hands off; an error result goes back to the model. Step, tool-call and token limits, a failed or unconfident search
 /// an invalid citation and a flagged ticket or tool call end with <see cref="HandOffAnswer"/>, which is returned rather than thrown so the ticket is
 /// not retried at the same cost. Model and session-start exceptions are not caught: they reach the delivery handler,
 /// which retries or dead-letters the message. Logs never contain the ticket text, the answer, tool arguments, search
 /// queries or tool results. <see cref="RunAsync"/> also returns what the loop did (tool calls, cited chunks and the
-/// hand-off reason) for the eval harness; <see cref="AnswerAsync"/> returns only its answer.
+/// hand-off reason) for the eval harness; <see cref="AnswerAsync"/> returns only its answer and refund proposal.
 /// </summary>
 public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
 {
     public const string HandOffAnswer =
         "Thanks for your patience. We could not resolve this automatically, so a human support agent will follow up on your ticket.";
+
+    public const string RefundPendingAnswer =
+        "Thanks for your patience. We have asked a human support agent to approve a refund for your order. No money has moved yet: the refund is issued only after a human approves it.";
 
     public const string ToolCallLimitText = "Not run: the tool-call limit for this ticket was reached.";
 
@@ -41,8 +48,10 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
     public const string OutcomeInvalidCitation = "invalid_citation";
     public const string OutcomePromptInjectionTicket = "prompt_injection_ticket";
     public const string OutcomePromptInjectionToolCall = "prompt_injection_tool_call";
+    public const string OutcomeRefundProposalInvalid = "refund_proposal_invalid";
 
     private const string OutcomeAnswered = "answered";
+    private const string OutcomeRefundProposed = "refund_proposed";
     private const string SearchOutcomeOk = "ok";
     private const string StageTicket = "ticket";
     private const string StageToolCall = "tool_call";
@@ -76,8 +85,11 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
         _logger = logger;
     }
 
-    public async Task<string> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken) =>
-        (await RunAsync(ticket, cancellationToken)).Answer;
+    public async Task<TicketAnswer> AnswerAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
+    {
+        var run = await RunAsync(ticket, cancellationToken);
+        return new TicketAnswer(run.Answer, run.RefundProposal);
+    }
 
     public async Task<AgentRunResult> RunAsync(TicketSubmitted ticket, CancellationToken cancellationToken)
     {
@@ -188,6 +200,18 @@ public sealed partial class AgentTicketAnswerer : ITicketAnswerer, IAgentRunner
 
                 var outcome = await session.CallAsync(call.Name, call.Arguments, cancellationToken);
                 LogToolCall(_logger, ticket.TicketId, ToolResultFormatter.SafeName(call.Name), outcome.IsError ? "error" : "ok");
+                if (!outcome.IsError && string.Equals(call.Name, AgentTools.IssueRefund, StringComparison.Ordinal))
+                {
+                    if (!RefundProposalParser.TryParse(outcome.Text, _screen, out var proposal))
+                    {
+                        return HandOff(ticket, usage, requested, OutcomeRefundProposalInvalid);
+                    }
+
+                    // The run ends here: no further model call, and the rest of the batch is not run.
+                    LogFinished(_logger, ticket.TicketId, ticket.TenantId, usage.Steps, usage.ToolCalls, usage.InputTokens, usage.OutputTokens, OutcomeRefundProposed);
+                    return new AgentRunResult(RefundPendingAnswer, requested, [], HandOffReason: null, RefundProposal: proposal);
+                }
+
                 results.Add(new FunctionResultContent(call.CallId, ToolResultFormatter.Wrap(call.Name, outcome)));
             }
 

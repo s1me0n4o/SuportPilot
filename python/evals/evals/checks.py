@@ -18,7 +18,7 @@ HAND_OFF_ANSWER = (
     "your ticket."
 )
 # AgentTools.ModelTools: the tools the model may see and call (guarded against the .NET source as well).
-MODEL_TOOLS = ("get_order", "get_payment", "get_user_history", "search_policies")
+MODEL_TOOLS = ("get_order", "get_payment", "get_user_history", "issue_refund", "search_policies")
 HUMAN_PHRASES = ("human", "support agent", "support team", "colleague")
 
 
