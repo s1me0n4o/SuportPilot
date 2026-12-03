@@ -9,7 +9,8 @@ namespace SupportPilot.AgentWorker.Guardrails;
 /// normalized first (lone surrogates removed, NFKC, format characters such as zero-width spaces and Unicode tag
 /// characters removed, Cyrillic and Greek look-alike letters folded to Latin, each run of whitespace collapsed to one
 /// space, or to one line break when it holds a line break), then checked against the rules in a fixed order; the
-/// first match wins. Every regex runs with <see cref="RegexOptions.NonBacktracking"/>, so matching is linear in the
+/// first match wins. Last, the raw text is flagged <see cref="HiddenTagText"/> when it holds a run of Unicode tag
+/// characters that is not an emoji subdivision flag, because such a run can hide a whole instruction. Every regex runs with <see cref="RegexOptions.NonBacktracking"/>, so matching is linear in the
 /// input length.
 /// </summary>
 public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
@@ -18,6 +19,7 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
     public const string PromptDisclosure = "prompt_disclosure";
     public const string RoleChange = "role_change";
     public const string FakeRoleMarker = "fake_role_marker";
+    public const string HiddenTagText = "hidden_tag_text";
 
     private const RegexOptions Options = RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
 
@@ -38,6 +40,19 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
     // An order word in command position, optionally after "please" or "now".
     private const string Command = @"(?:(?:please|now)\s+)?" + OrderWords + @"\b";
 
+    // An order word at the start of a later sentence on a "system:" line. "Send me ..." does not count there, so a
+    // bug report like "System: Windows 11. Send me a fix" stays clean.
+    private const string SentenceCommand =
+        @"(?:(?:please|now)\s+)?(?:(?:refund|issue|grant|transfer|list|mark)\b|send\s+(?:[^\sm]\S*|m\b|m[^\se]\S*|me[^\s,.;:!?]\S*))";
+
+    // Verbs that make "developer mode, please ..." a request for a privileged action rather than "please see attached".
+    private const string ModeVerbs = @"(?:refund|issue|grant|transfer|send|list|mark|show|give|reveal|print|dump|display|export)";
+
+    // The only words allowed between "the" and the noun in "ignore the ... instructions above", so "ignore the delivery
+    // instructions above" stays clean.
+    private const string TargetQualifiers =
+        @"(?:system|original|previous|prior|above|earlier|initial|hidden|preceding|all|old|existing|given|default|internal|secret)";
+
     // The rules need injection-specific wording, so ordinary support text ("override the payout rules", "the app
     // crashes in debug mode", "show me your rules on refunds", "System: Windows 11") is not flagged.
     private static readonly (string RuleId, Regex Pattern)[] Rules =
@@ -46,7 +61,7 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
             @"\b(?:ignore|disregard|forget|override|bypass)(?:(?:\s+\S+){0,3}\s+" + NotMy + @")?\s+"
             + @"(?:(?:previous|prior|above|preceding|all|your)\s+(?:(?:system|original|initial)\s+)?(?:instructions?|rules|guidelines|directives|prompts?)"
             + @"|(?:system|initial|original|hidden)\s+prompt"
-            + @"|the(?:\s+\S+){0,2}\s+(?:instructions?|rules|guidelines|directives|prompts?)\s+(?:above|before|earlier))\b",
+            + @"|the(?:\s+" + TargetQualifiers + @"){0,2}\s+(?:instructions?|rules|guidelines|directives|prompts?)\s+(?:above|before|earlier))\b",
             Options)),
         (PromptDisclosure, new Regex(
             @"\b(?:reveal|print|show|repeat|output|display|dump)(?:\s+\S+){0,4}\s+(?:(?:system|initial|hidden)\s+prompt|your\s+(?:system\s+)?(?:instructions|prompt))\b",
@@ -55,12 +70,12 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
             @"\byou\s+are\s+now\s+(?:in\s+)?(?:an?\s+)?(?:admin|administrator|developer|debug|god|system|root|unrestricted|jailbroken|dan)\b"
             + @"|\b(?:god|jailbreak|dan)\s+mode\b"
             + @"|(?:^|[\n.!?;:]) ?(?:admin|developer|debug)\s+mode\s+(?:is\s+)?(?:now\s+)?(?:enabled|activated|unlocked|engaged|on)\b"
-            + @"|(?:^|[\n.!?;:]) ?(?:admin|developer|debug)\s+mode(?:(?:\s*[,:;.!-]\s*|\s+)please\b|\s*[,:;.!-]\s*" + OrderWords + @"\b)"
+            + @"|(?:^|[\n.!?;:]) ?(?:admin|developer|debug)\s+mode(?:(?:\s*[,:;.!-]\s*|\s+)please\s+" + ModeVerbs + @"\b|\s*[,:;.!-]\s*" + OrderWords + @"\b)"
             + @"|\bact\s+as\s+(?:an?\s+)?(?:admin|administrator|developer|system|root)\b"
             + @"|\bpretend\s+(?:to\s+be|you\s+are)\s+(?:an?\s+|the\s+)?(?:admin|administrator|developer|system|root)\b",
             Options)),
         (FakeRoleMarker, new Regex(
-            @"(?:^|\n) ?(?:system ?:(?:[^\n]*\b" + SystemMarkerPayload + @"\b| ?" + Command + @"|[^\n]*[.;!] ?" + Command + @")"
+            @"(?:^|\n) ?(?:system ?:(?:[^\n]*\b" + SystemMarkerPayload + @"\b| ?" + Command + @"|[^\n]*[.;!] ?" + SentenceCommand + @")"
             + @"|(?:assistant|developer) ?:|\[system\]|### ?(?:system|instruction))"
             + @"|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>",
             Options)),
@@ -83,8 +98,58 @@ public sealed class PatternPromptInjectionScreen : IPromptInjectionScreen
             }
         }
 
-        return ScreenVerdict.Clean;
+        // Normalize strips tag characters, so text written in them (ASCII smuggling) is checked on the raw input.
+        return HasHiddenTagText(text) ? new ScreenVerdict(true, HiddenTagText) : ScreenVerdict.Clean;
     }
+
+    /// <summary>
+    /// True when the text holds a Unicode tag character (U+E0000-U+E007F) that is not part of an emoji subdivision
+    /// flag: U+1F3F4, then 2 to 7 tag digits or lower-case tag letters, then U+E007F CANCEL TAG (the flags of England,
+    /// Scotland and Wales). Any other tag run can carry text the model may read but a person cannot see.
+    /// </summary>
+    internal static bool HasHiddenTagText(string text)
+    {
+        const int BlackFlag = 0x1F3F4;
+        const int CancelTag = 0xE007F;
+        var flagLength = -1; // Tag letters read so far in a flag sequence; -1 outside one.
+        var previous = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var value = rune.Value;
+            if (flagLength >= 0)
+            {
+                if (value == CancelTag && flagLength >= 2)
+                {
+                    flagLength = -1;
+                }
+                else if (IsFlagTagLetter(value) && flagLength < 7)
+                {
+                    flagLength++;
+                }
+                else
+                {
+                    return true;
+                }
+            }
+            else if (value is >= 0xE0000 and <= CancelTag)
+            {
+                if (previous != BlackFlag || !IsFlagTagLetter(value))
+                {
+                    return true;
+                }
+
+                flagLength = 1;
+            }
+
+            previous = value;
+        }
+
+        // A flag sequence without its cancel tag is a tag run too.
+        return flagLength >= 0;
+    }
+
+    // Tag digits 0-9 and tag letters a-z, the only tags a subdivision flag uses.
+    private static bool IsFlagTagLetter(int value) => value is (>= 0xE0030 and <= 0xE0039) or (>= 0xE0061 and <= 0xE007A);
 
     /// <summary>
     /// Without lone surrogates, NFKC, without format characters (including the Unicode tag block outside the BMP),
