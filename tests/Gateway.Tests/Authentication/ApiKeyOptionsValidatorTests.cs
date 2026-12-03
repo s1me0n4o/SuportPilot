@@ -38,6 +38,8 @@ public class ApiKeyOptionsValidatorTests
         ["empty hash"] = ([Entry("main", "acme", "")], "Sha256 must be exactly 64 lowercase hex characters"),
         ["duplicate hash, same tenant"] = ([Entry("a", "acme", HashA), Entry("b", "acme", HashA)], "ApiKeys:Keys:1 ('b'): Sha256 is used by another key"),
         ["duplicate hash, other tenant"] = ([Entry("a", "acme", HashA), Entry("b", "other-tenant", HashA)], "Sha256 is used by another key"),
+        ["undefined role"] = ([Entry("main", "acme", HashA, (ApiKeyRole)7)], "ApiKeys:Keys:0 ('main'): Role must be one of Tickets, RefundApprover."),
+        ["negative role"] = ([Entry("main", "acme", HashA, (ApiKeyRole)(-1))], "Role must be one of Tickets, RefundApprover."),
     };
 
     public static TheoryData<string> InvalidConfigNames => new(InvalidConfigs.Keys);
@@ -59,6 +61,20 @@ public class ApiKeyOptionsValidatorTests
     }
 
     [Fact]
+    public void Role_DefaultsToTickets()
+    {
+        Assert.Equal(ApiKeyRole.Tickets, new ApiKeyEntry().Role);
+    }
+
+    [Fact]
+    public void BothRoles_Succeed()
+    {
+        var result = Validate(Entry("acme-main", "acme", HashA), Entry("acme-approver", "acme", HashB, ApiKeyRole.RefundApprover));
+
+        Assert.True(result.Succeeded, result.FailureMessage);
+    }
+
+    [Fact]
     public void SeveralErrors_AreAllReported()
     {
         var result = Validate(Entry("", "ACME", "nope"));
@@ -69,6 +85,6 @@ public class ApiKeyOptionsValidatorTests
     private static Microsoft.Extensions.Options.ValidateOptionsResult Validate(params ApiKeyEntry[] entries) =>
         new ApiKeyOptionsValidator().Validate(null, new ApiKeyOptions { Keys = [.. entries] });
 
-    private static ApiKeyEntry Entry(string name, string tenantId, string sha256) =>
-        new() { Name = name, TenantId = tenantId, Sha256 = sha256 };
+    private static ApiKeyEntry Entry(string name, string tenantId, string sha256, ApiKeyRole role = ApiKeyRole.Tickets) =>
+        new() { Name = name, TenantId = tenantId, Sha256 = sha256, Role = role };
 }

@@ -21,4 +21,7 @@ public sealed class ApiKeyEntry
 
     /// <summary>The lowercase hex SHA-256 of the key (64 characters).</summary>
     public string Sha256 { get; set; } = string.Empty;
+
+    /// <summary>What the key may do. Defaults to <see cref="ApiKeyRole.Tickets"/>, so older entries keep working.</summary>
+    public ApiKeyRole Role { get; set; } = ApiKeyRole.Tickets;
 }

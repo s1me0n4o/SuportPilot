@@ -15,9 +15,22 @@ public class ApiKeyRegistryTests
         var registry = CreateRegistry(Entry("acme-main", "acme", FirstKey), Entry("other-main", "other-tenant", OtherKey));
 
         Assert.True(registry.TryAuthenticate(FirstKey, out var acme));
-        Assert.Equal("acme", acme);
+        Assert.Equal("acme", acme.TenantId);
         Assert.True(registry.TryAuthenticate(OtherKey, out var other));
-        Assert.Equal("other-tenant", other);
+        Assert.Equal("other-tenant", other.TenantId);
+    }
+
+    [Fact]
+    public void KnownKey_ReturnsItsWholeEntry()
+    {
+        var approver = Entry("acme-approver", "acme", SecondKey, ApiKeyRole.RefundApprover);
+        var registry = CreateRegistry(Entry("acme-main", "acme", FirstKey), approver);
+
+        Assert.True(registry.TryAuthenticate(FirstKey, out var tickets));
+        Assert.Equal(("acme-main", "acme", ApiKeyRole.Tickets), (tickets.Name, tickets.TenantId, tickets.Role));
+        Assert.True(registry.TryAuthenticate(SecondKey, out var refunds));
+        Assert.Same(approver, refunds);
+        Assert.Equal(ApiKeyRole.RefundApprover, refunds.Role);
     }
 
     [Fact]
@@ -27,8 +40,8 @@ public class ApiKeyRegistryTests
 
         Assert.True(registry.TryAuthenticate(FirstKey, out var first));
         Assert.True(registry.TryAuthenticate(SecondKey, out var second));
-        Assert.Equal("acme", first);
-        Assert.Equal("acme", second);
+        Assert.Equal("acme", first.TenantId);
+        Assert.Equal("acme", second.TenantId);
     }
 
     [Theory]
@@ -40,8 +53,8 @@ public class ApiKeyRegistryTests
     {
         var registry = CreateRegistry(Entry("acme-main", "acme", FirstKey));
 
-        Assert.False(registry.TryAuthenticate(presented, out var tenantId));
-        Assert.Equal(string.Empty, tenantId);
+        Assert.False(registry.TryAuthenticate(presented, out var entry));
+        Assert.Null(entry);
     }
 
     [Fact]
@@ -63,6 +76,6 @@ public class ApiKeyRegistryTests
     private static ApiKeyRegistry CreateRegistry(params ApiKeyEntry[] entries) =>
         new(Options.Create(new ApiKeyOptions { Keys = [.. entries] }));
 
-    private static ApiKeyEntry Entry(string name, string tenantId, string key) =>
-        new() { Name = name, TenantId = tenantId, Sha256 = ApiKeyHasher.Hash(key) };
+    private static ApiKeyEntry Entry(string name, string tenantId, string key, ApiKeyRole role = ApiKeyRole.Tickets) =>
+        new() { Name = name, TenantId = tenantId, Sha256 = ApiKeyHasher.Hash(key), Role = role };
 }

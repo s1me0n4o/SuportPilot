@@ -451,6 +451,27 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.True(store.ObservedCancellation);
     }
 
+    [Theory]
+    [InlineData(TestApiKeys.AcmeApprover)]
+    [InlineData(TestApiKeys.OtherApprover)]
+    public async Task ApproverKey_Gets403(string approverKey)
+    {
+        var store = new FakeTicketStore { GetResult = new TicketView(Guid.CreateVersion7(), TicketStatus.Pending, null) };
+        var publisher = new FakeTicketPublisher();
+        using var client = CreateClient(store, publisher);
+
+        using var post = await SendAsync(client, JsonContent.Create(ValidBody()), approverKey);
+        using var get = await GetTicketAsync(client, Guid.CreateVersion7().ToString(), approverKey);
+
+        Assert.Equal(HttpStatusCode.Forbidden, post.StatusCode);
+        Assert.Equal(string.Empty, await post.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(HttpStatusCode.Forbidden, get.StatusCode);
+        Assert.Equal(string.Empty, await get.Content.ReadAsStringAsync(Ct));
+        Assert.Empty(store.Tickets);
+        Assert.Empty(store.GetCalls);
+        Assert.Empty(publisher.Messages);
+    }
+
     [Fact]
     public void Services_RegisterRealAdaptersWithoutConnecting()
     {

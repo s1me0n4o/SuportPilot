@@ -18,9 +18,9 @@ public static partial class TicketEndpoints
         var maxRequestBodySize = app.ServiceProvider.GetRequiredService<IOptions<TicketOptions>>().Value.MaxRequestBodySize;
         app.MapPost(Path, SubmitAsync)
             .WithMetadata(new RequestSizeLimitAttribute(maxRequestBodySize))
-            .RequireAuthorization();
+            .RequireAuthorization(AuthorizationPolicies.Tickets);
         app.MapGet($"{Path}/{{id:guid}}", GetAsync)
-            .RequireAuthorization();
+            .RequireAuthorization(AuthorizationPolicies.Tickets);
         return app;
     }
 

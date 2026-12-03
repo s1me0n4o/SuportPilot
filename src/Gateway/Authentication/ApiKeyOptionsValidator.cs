@@ -4,8 +4,8 @@ using Microsoft.Extensions.Options;
 namespace SupportPilot.Gateway.Authentication;
 
 /// <summary>
-/// Rejects key entries with an empty or duplicate name, an invalid tenant, or a hash that is not
-/// 64 lowercase hex characters or is used twice. Messages name the entry, never its hash.
+/// Rejects key entries with an empty or duplicate name, an invalid tenant, an undefined role, or a hash
+/// that is not 64 lowercase hex characters or is used twice. Messages name the entry, never its hash.
 /// </summary>
 public sealed partial class ApiKeyOptionsValidator : IValidateOptions<ApiKeyOptions>
 {
@@ -38,6 +38,11 @@ public sealed partial class ApiKeyOptionsValidator : IValidateOptions<ApiKeyOpti
             if (!TenantId.IsValid(entry.TenantId))
             {
                 failures.Add($"{label}: TenantId must be a lowercase slug of 1-{TenantId.MaxLength} characters (a-z, 0-9, '-').");
+            }
+
+            if (!Enum.IsDefined(entry.Role))
+            {
+                failures.Add($"{label}: Role must be one of {string.Join(", ", Enum.GetNames<ApiKeyRole>())}.");
             }
 
             if (entry.Sha256 is null || !Sha256Pattern().IsMatch(entry.Sha256))
