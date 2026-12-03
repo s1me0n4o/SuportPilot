@@ -97,3 +97,16 @@ public sealed record DisputeView(
         dispute.Id, dispute.OrderId, dispute.OpenedById, dispute.Reason, dispute.Status, dispute.OpenedAt,
         dispute.ResolvedAt, dispute.Resolution);
 }
+
+/// <summary>
+/// What <c>issue_refund</c> returns: a refund a human must approve. <see cref="PaymentIds"/> are the order's pending
+/// and on-hold payments, oldest first, and <see cref="Amount"/> is their sum. No money has moved.
+/// </summary>
+public sealed record RefundProposalView(
+    string Status,
+    string OrderId,
+    IReadOnlyList<string> PaymentIds,
+    decimal Amount,
+    string Currency,
+    string Reason,
+    string Message);

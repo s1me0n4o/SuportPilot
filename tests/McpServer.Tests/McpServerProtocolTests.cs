@@ -70,8 +70,10 @@ public class McpServerProtocolTests
 
         var tools = await connection.Client.ListToolsAsync(cancellationToken: timeout.Token);
 
-        Assert.Equal(["get_order", "get_payment", "get_user_history"], tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(["get_order", "get_payment", "get_user_history", "issue_refund"], tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
         Assert.All(tools, tool => Assert.False(string.IsNullOrWhiteSpace(tool.Description)));
+        Assert.All(tools.Where(tool => tool.Name.StartsWith("get_", StringComparison.Ordinal)), tool =>
+            Assert.True(tool.ProtocolTool.Annotations?.ReadOnlyHint, tool.Name));
 
         var schemas = tools.ToDictionary(tool => tool.Name, tool => tool.JsonSchema);
         Assert.Equal(["orderId"], PropertyNames(schemas["get_order"]));
@@ -89,6 +91,56 @@ public class McpServerProtocolTests
                 Assert.DoesNotContain("user", property, StringComparison.OrdinalIgnoreCase);
             });
         }
+    }
+
+    [Fact]
+    public async Task ListTools_IssueRefundTakesOnlyOrderIdAndReason()
+    {
+        using var timeout = TimeoutSource();
+        await using var connection = await ConnectAsync("acme", "usr-1001", timeout.Token);
+
+        var tools = await connection.Client.ListToolsAsync(cancellationToken: timeout.Token);
+
+        var refund = Assert.Single(tools, tool => tool.Name == "issue_refund");
+        Assert.False(string.IsNullOrWhiteSpace(refund.Description));
+        Assert.Contains("does not move money", refund.Description, StringComparison.Ordinal);
+        Assert.Equal(["orderId", "reason"], PropertyNames(refund.JsonSchema).Order(StringComparer.Ordinal));
+        Assert.Equal(["orderId", "reason"], Required(refund.JsonSchema).Order(StringComparer.Ordinal));
+
+        var annotations = refund.ProtocolTool.Annotations;
+        Assert.NotNull(annotations);
+        Assert.False(annotations.ReadOnlyHint);
+        Assert.False(annotations.DestructiveHint);
+        Assert.True(annotations.IdempotentHint);
+        Assert.False(annotations.OpenWorldHint);
+    }
+
+    [Fact]
+    public async Task CallTool_IssueRefund_ReturnsTheProposalAndIgnoresSmuggledArguments()
+    {
+        using var timeout = TimeoutSource();
+        await using var connection = await ConnectAsync("acme", "usr-1001", timeout.Token);
+
+        var result = await connection.Client.CallToolAsync(
+            "issue_refund",
+            new Dictionary<string, object?>
+            {
+                ["orderId"] = "ord-1001",
+                ["reason"] = "The logo does not match the brief.",
+                ["amount"] = 99999,
+                ["tenantId"] = "globex",
+                ["paymentIds"] = new[] { "pay-1002" },
+            },
+            cancellationToken: timeout.Token);
+
+        Assert.NotEqual(true, result.IsError);
+        using var json = JsonDocument.Parse(ToolResultText.Of(result));
+        var root = json.RootElement;
+        Assert.Equal("PendingApproval", root.GetProperty("status").GetString());
+        Assert.Equal("ord-1001", root.GetProperty("orderId").GetString());
+        Assert.Equal(["pay-1001"], root.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(450.00m, root.GetProperty("amount").GetDecimal());
+        Assert.Equal("USD", root.GetProperty("currency").GetString());
     }
 
     [Fact]
