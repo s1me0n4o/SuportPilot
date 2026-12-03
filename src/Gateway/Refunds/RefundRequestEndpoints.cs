@@ -1,0 +1,122 @@
+using Microsoft.Extensions.Options;
+using SupportPilot.Gateway.Authentication;
+using SupportPilot.Gateway.Tickets;
+using SupportPilot.Shared.Refunds;
+
+namespace SupportPilot.Gateway.Refunds;
+
+/// <summary>
+/// The refund approval endpoints. Only <see cref="ApiKeyRole.RefundApprover"/> keys reach them; the tenant always
+/// comes from the key and the decider is the key's configured name. A decision only records that a human approved or
+/// rejected the refund: no money moves.
+/// </summary>
+public static partial class RefundRequestEndpoints
+{
+    public const string Path = "/refund-requests";
+    public const int ListLimit = 100;
+    public const string AlreadyDecidedTitle = "The refund request has already been decided.";
+    public const string ListUnavailableTitle = "The refund requests could not be read. Try again later.";
+    public const string DecideUnavailableTitle = "The refund request could not be decided. Try again later.";
+
+    private const string LoggerCategory = "SupportPilot.Gateway.Refunds.RefundRequestEndpoints";
+
+    public static IEndpointRouteBuilder MapRefundRequestEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup(Path).RequireAuthorization(AuthorizationPolicies.RefundApprover);
+        group.MapGet(string.Empty, ListAsync);
+        group.MapPost("/{id:guid}/approve", ApproveAsync);
+        group.MapPost("/{id:guid}/reject", RejectAsync);
+        return app;
+    }
+
+    private static Task<IResult> ApproveAsync(
+        HttpContext context, Guid id, IRefundRequestStore store, TimeProvider timeProvider, IOptions<TicketOptions> options, ILoggerFactory loggerFactory) =>
+        DecideAsync(context, id, RefundRequestStatus.Approved, store, timeProvider, options, loggerFactory);
+
+    private static Task<IResult> RejectAsync(
+        HttpContext context, Guid id, IRefundRequestStore store, TimeProvider timeProvider, IOptions<TicketOptions> options, ILoggerFactory loggerFactory) =>
+        DecideAsync(context, id, RefundRequestStatus.Rejected, store, timeProvider, options, loggerFactory);
+
+    private static async Task<IResult> ListAsync(
+        HttpContext context,
+        IRefundRequestStore store,
+        IOptions<TicketOptions> options,
+        ILoggerFactory loggerFactory)
+    {
+        var tenantId = TenantClaims.GetTenantId(context.User);
+
+        var requestAborted = context.RequestAborted;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+        timeout.CancelAfter(options.Value.DependencyTimeout);
+
+        IReadOnlyList<RefundRequestView> requests;
+        try
+        {
+            requests = await store.ListPendingAsync(tenantId, ListLimit, timeout.Token);
+        }
+        catch (Exception exception) when (!requestAborted.IsCancellationRequested)
+        {
+            LogNotListed(loggerFactory.CreateLogger(LoggerCategory), tenantId, exception.GetType().FullName);
+            return Results.Problem(title: ListUnavailableTitle, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        return Results.Ok(new RefundRequestListResponse(requests.Select(RefundRequestResponse.From).ToArray()));
+    }
+
+    private static async Task<IResult> DecideAsync(
+        HttpContext context,
+        Guid id,
+        RefundRequestStatus decision,
+        IRefundRequestStore store,
+        TimeProvider timeProvider,
+        IOptions<TicketOptions> options,
+        ILoggerFactory loggerFactory)
+    {
+        // The tenant and the decider come only from the authenticated key, never from the request.
+        var tenantId = TenantClaims.GetTenantId(context.User);
+        var keyName = TenantClaims.GetKeyName(context.User);
+        var logger = loggerFactory.CreateLogger(LoggerCategory);
+
+        var requestAborted = context.RequestAborted;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+        timeout.CancelAfter(options.Value.DependencyTimeout);
+
+        RefundDecisionResult result;
+        try
+        {
+            result = await store.DecideAsync(id, tenantId, decision, keyName, timeProvider.GetUtcNow(), timeout.Token);
+        }
+        catch (Exception exception) when (!requestAborted.IsCancellationRequested)
+        {
+            LogNotDecided(logger, id, tenantId, decision, keyName, exception.GetType().FullName);
+            return Results.Problem(title: DecideUnavailableTitle, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        switch (result)
+        {
+            case RefundDecisionResult.Decided decided:
+                LogDecided(logger, id, tenantId, decision, keyName);
+                return Results.Ok(RefundRequestResponse.From(decided.Request));
+            case RefundDecisionResult.AlreadyDecided:
+                LogOutcome(logger, id, tenantId, decision, keyName, "already_decided");
+                return Results.Problem(title: AlreadyDecidedTitle, statusCode: StatusCodes.Status409Conflict);
+            default:
+                // The same bodiless 404 for an unknown id and for another tenant's request, so ids cannot be probed.
+                LogOutcome(logger, id, tenantId, decision, keyName, "not_found");
+                return Results.NotFound();
+        }
+    }
+
+    // Logs ids, the tenant, the decision and the key name only: never the reason, the amount or an exception message.
+    [LoggerMessage(Level = LogLevel.Information, Message = "Refund request {RequestId} for tenant {TenantId}: {Decision} by key {KeyName}.")]
+    private static partial void LogDecided(ILogger logger, Guid requestId, string tenantId, RefundRequestStatus decision, string keyName);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Refund request {RequestId} for tenant {TenantId}: {Decision} by key {KeyName} not applied ({Outcome}).")]
+    private static partial void LogOutcome(ILogger logger, Guid requestId, string tenantId, RefundRequestStatus decision, string keyName, string outcome);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Refund request {RequestId} for tenant {TenantId}: {Decision} by key {KeyName} could not be stored ({ErrorType}).")]
+    private static partial void LogNotDecided(ILogger logger, Guid requestId, string tenantId, RefundRequestStatus decision, string keyName, string? errorType);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Refund requests for tenant {TenantId} could not be listed ({ErrorType}).")]
+    private static partial void LogNotListed(ILogger logger, string tenantId, string? errorType);
+}

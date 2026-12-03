@@ -11,7 +11,7 @@ public static class McpServerServiceCollectionExtensions
 {
     /// <summary>
     /// Registers the SupportPilot MCP server over the stdio transport: the validated <see cref="TicketContext"/>,
-    /// the sample marketplace and the read tools.
+    /// the sample marketplace, the read tools and the write tools.
     /// </summary>
     public static IServiceCollection AddSupportPilotMcpServer(this IServiceCollection services, IConfiguration configuration) =>
         services.AddSupportPilotMcpServer(configuration, builder => builder.WithStdioServerTransport());
@@ -41,7 +41,9 @@ public static class McpServerServiceCollectionExtensions
 
         services.AddSampleMarketplace();
 
-        var builder = services.AddMcpServer().WithTools<MarketplaceReadTools>();
+        var builder = services.AddMcpServer()
+            .WithTools<MarketplaceReadTools>()
+            .WithTools<MarketplaceWriteTools>();
         configureTransport(builder);
         return services;
     }

@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Options;
 
 namespace SupportPilot.Gateway.Authentication;
@@ -14,16 +15,9 @@ public sealed class ApiKeyRegistry
             .ToFrozenDictionary(entry => entry.Sha256, StringComparer.Ordinal);
     }
 
-    /// <summary>True when the key is configured; <paramref name="tenantId"/> is then its tenant.</summary>
-    public bool TryAuthenticate(string presentedKey, out string tenantId)
-    {
-        if (_keysByHash.TryGetValue(ApiKeyHasher.Hash(presentedKey), out var entry))
-        {
-            tenantId = entry.TenantId;
-            return true;
-        }
-
-        tenantId = string.Empty;
-        return false;
-    }
+    /// <summary>
+    /// True when the key is configured; <paramref name="entry"/> is then its entry (tenant, role and name).
+    /// </summary>
+    public bool TryAuthenticate(string presentedKey, [NotNullWhen(true)] out ApiKeyEntry? entry) =>
+        _keysByHash.TryGetValue(ApiKeyHasher.Hash(presentedKey), out entry);
 }

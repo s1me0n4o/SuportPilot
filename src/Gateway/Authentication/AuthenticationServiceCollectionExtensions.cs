@@ -8,7 +8,7 @@ public static class AuthenticationServiceCollectionExtensions
 {
     /// <summary>
     /// Registers the <c>ApiKey</c> scheme as the default, with the keys from <c>ApiKeys:Keys</c>
-    /// validated on startup, and authorization.
+    /// validated on startup, and authorization with one policy per <see cref="ApiKeyRole"/>.
     /// </summary>
     public static IServiceCollection AddApiKeyAuthentication(this IServiceCollection services, IConfiguration configuration)
     {
@@ -20,7 +20,13 @@ public static class AuthenticationServiceCollectionExtensions
 
         services.AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(ApiKeyAuthenticationHandler.SchemeName, null);
-        services.AddAuthorization();
+        services.AddAuthorization(options =>
+        {
+            options.AddPolicy(AuthorizationPolicies.Tickets, policy =>
+                policy.RequireAuthenticatedUser().RequireClaim(TenantClaims.RoleClaimType, nameof(ApiKeyRole.Tickets)));
+            options.AddPolicy(AuthorizationPolicies.RefundApprover, policy =>
+                policy.RequireAuthenticatedUser().RequireClaim(TenantClaims.RoleClaimType, nameof(ApiKeyRole.RefundApprover)));
+        });
 
         return services;
     }

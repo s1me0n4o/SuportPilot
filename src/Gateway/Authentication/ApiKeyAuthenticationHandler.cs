@@ -8,7 +8,7 @@ namespace SupportPilot.Gateway.Authentication;
 
 /// <summary>
 /// Authenticates the <c>X-Api-Key</c> header against <see cref="ApiKeyRegistry"/>. The principal
-/// carries only the key's tenant. Never logs the presented key or its hash.
+/// carries only the key's tenant, role and name. Never logs the presented key or its hash.
 /// </summary>
 public sealed class ApiKeyAuthenticationHandler(
     IOptionsMonitor<AuthenticationSchemeOptions> options,
@@ -29,12 +29,18 @@ public sealed class ApiKeyAuthenticationHandler(
         }
 
         if (values.Count != 1 || string.IsNullOrEmpty(values[0])
-            || !registry.TryAuthenticate(values[0]!, out var tenantId))
+            || !registry.TryAuthenticate(values[0]!, out var entry))
         {
             return Task.FromResult(AuthenticateResult.Fail(FailureMessage));
         }
 
-        var identity = new ClaimsIdentity([new Claim(TenantClaims.TenantIdClaimType, tenantId)], SchemeName);
+        var identity = new ClaimsIdentity(
+            [
+                new Claim(TenantClaims.TenantIdClaimType, entry.TenantId),
+                new Claim(TenantClaims.RoleClaimType, entry.Role.ToString()),
+                new Claim(TenantClaims.KeyNameClaimType, entry.Name),
+            ],
+            SchemeName);
         var ticket = new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName);
         return Task.FromResult(AuthenticateResult.Success(ticket));
     }

@@ -229,6 +229,52 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
         Assert.DoesNotContain(TestApiKeys.Entries[0].Sha256, exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("Admin")]
+    [InlineData("1")]
+    [InlineData("refundapprover")]
+    [InlineData("Tickets,RefundApprover")]
+    [InlineData(" RefundApprover")]
+    public void UnknownRole_FailsStartup(string value)
+    {
+        var setting = $"{ApiKeyOptions.SectionName}:Keys:0:Role";
+        using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(setting, value));
+
+        StartupAssert.Fails(factory);
+
+        var exception = StartupAssert.OptionsValidationFails<ApiKeyOptions>(
+            (services, configuration) => services.AddApiKeyAuthentication(configuration),
+            KeySettings(new KeyValuePair<string, string?>(setting, value)));
+        Assert.Contains("ApiKeys:Keys:0 ('acme-test'): Role must be one of Tickets, RefundApprover.", exception.Message, StringComparison.Ordinal);
+        foreach (var entry in TestApiKeys.Entries)
+        {
+            Assert.DoesNotContain(entry.Sha256, exception.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void KeyConfig_RoleOmittedOrSet_BindsTheRole()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(
+            [
+                new($"{ApiKeyOptions.SectionName}:Keys:0:Name", "acme-main"),
+                new($"{ApiKeyOptions.SectionName}:Keys:0:TenantId", "acme"),
+                new($"{ApiKeyOptions.SectionName}:Keys:0:Sha256", ApiKeyHasher.Hash("sp_role-test-a")),
+                new($"{ApiKeyOptions.SectionName}:Keys:1:Name", "acme-approver"),
+                new($"{ApiKeyOptions.SectionName}:Keys:1:TenantId", "acme"),
+                new($"{ApiKeyOptions.SectionName}:Keys:1:Sha256", ApiKeyHasher.Hash("sp_role-test-b")),
+                new($"{ApiKeyOptions.SectionName}:Keys:1:Role", "RefundApprover"),
+            ])
+            .Build();
+        var services = new ServiceCollection();
+        services.AddApiKeyAuthentication(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        var keys = provider.GetRequiredService<IOptions<ApiKeyOptions>>().Value.Keys;
+        Assert.Equal([ApiKeyRole.Tickets, ApiKeyRole.RefundApprover], keys.Select(key => key.Role));
+    }
+
     [Fact]
     public void ValidKeyConfig_PassesValidation()
     {
@@ -253,6 +299,7 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
             settings[prefix + nameof(ApiKeyEntry.Name)] = entry.Name;
             settings[prefix + nameof(ApiKeyEntry.TenantId)] = entry.TenantId;
             settings[prefix + nameof(ApiKeyEntry.Sha256)] = entry.Sha256;
+            settings[prefix + nameof(ApiKeyEntry.Role)] = entry.Role.ToString();
         }
 
         foreach (var (key, value) in overrides)

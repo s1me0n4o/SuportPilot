@@ -1,11 +1,13 @@
 using SupportPilot.Database;
 using SupportPilot.Gateway;
 using SupportPilot.Gateway.Authentication;
+using SupportPilot.Gateway.Refunds;
 using SupportPilot.Gateway.Tickets;
 
 if (ApiKeyCommand.IsRequested(args))
 {
-    // `dotnet run --project src/Gateway -- new-api-key <tenant>`: print a new key and its config entry, then exit.
+    // `dotnet run --project src/Gateway -- new-api-key <tenant> [--role RefundApprover]`: print a new key and its
+    // config entry, then exit.
     return ApiKeyCommand.Run(args, Console.Out, Console.Error);
 }
 
@@ -13,6 +15,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddHealthChecks();
 builder.Services.AddApiKeyAuthentication(builder.Configuration);
 builder.Services.AddTickets(builder.Configuration);
+builder.Services.AddRefundRequests();
 builder.Services.AddDatabaseMigrations(builder.Configuration);
 
 var app = builder.Build();
@@ -30,6 +33,7 @@ app.UseAuthorization();
 app.UseMiddleware<RequestBodySizeLimitMiddleware>();
 app.MapHealthChecks(HealthEndpoints.Path);
 app.MapTicketEndpoints();
+app.MapRefundRequestEndpoints();
 
 await app.RunAsync();
 return 0;

@@ -11,13 +11,25 @@ public class ApiKeyCommandTests
         Assert.True(ApiKeyCommand.IsRequested(["new-api-key", "acme"]));
     }
 
+    [Theory]
+    [InlineData("RefundApprover")]
+    [InlineData("Tickets")]
+    [InlineData("Bogus")]
+    public void IsRequested_NewApiKeyWithRoleOption_ReturnsTrue(string role)
+    {
+        // An unknown role is still the command, so Run prints the usage instead of the host starting.
+        Assert.True(ApiKeyCommand.IsRequested(["new-api-key", "acme", "--role", role]));
+    }
+
     public static TheoryData<string[]> NotRequestedArgs => new(
         [],
         ["new-api-key"],
         ["new-api-key", "acme", "extra"],
         ["migrate"],
         ["acme", "new-api-key"],
-        ["NEW-API-KEY", "acme"]);
+        ["NEW-API-KEY", "acme"],
+        ["new-api-key", "acme", "--role"],
+        ["new-api-key", "acme", "--other", "RefundApprover"]);
 
     [Theory]
     [MemberData(nameof(NotRequestedArgs))]
@@ -45,7 +57,57 @@ public class ApiKeyCommandTests
         Assert.Equal("acme", entry.TenantId);
         Assert.Equal(ApiKeyHasher.Hash(key), entry.Sha256);
         Assert.StartsWith("acme-", entry.Name, StringComparison.Ordinal);
+        Assert.Equal(ApiKeyRole.Tickets, entry.Role);
+        Assert.Contains("\"Role\": \"Tickets\"", text, StringComparison.Ordinal);
         Assert.Equal(string.Empty, error.ToString());
+    }
+
+    [Theory]
+    [InlineData("RefundApprover", ApiKeyRole.RefundApprover)]
+    [InlineData("Tickets", ApiKeyRole.Tickets)]
+    public void Run_WithRole_WritesEntryWithThatRole(string roleText, ApiKeyRole expected)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var exitCode = ApiKeyCommand.Run(["new-api-key", "acme", "--role", roleText], output, error);
+
+        Assert.Equal(0, exitCode);
+        var text = output.ToString();
+        var newLine = text.IndexOf('\n');
+        var key = text[..newLine].TrimEnd('\r');
+        Assert.Contains($"\"Role\": \"{roleText}\"", text, StringComparison.Ordinal);
+        var entry = JsonSerializer.Deserialize<ApiKeyEntry>(text[(newLine + 1)..])!;
+        Assert.Equal(expected, entry.Role);
+        Assert.Equal("acme", entry.TenantId);
+        Assert.Equal(ApiKeyHasher.Hash(key), entry.Sha256);
+        Assert.True(new ApiKeyOptionsValidator().Validate(null, new ApiKeyOptions { Keys = [entry] }).Succeeded);
+        Assert.Equal(string.Empty, error.ToString());
+    }
+
+    public static TheoryData<string[]> InvalidRoleArgs => new(
+        ["new-api-key", "acme", "--role", "Admin"],
+        ["new-api-key", "acme", "--role", "refundapprover"],
+        ["new-api-key", "acme", "--role", "1"],
+        ["new-api-key", "acme", "--role", ""],
+        ["new-api-key", "acme", "--role"],
+        ["new-api-key", "acme", "--other", "RefundApprover"],
+        ["new-api-key", "acme", "extra"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "extra"],
+        ["new-api-key", "ACME", "--role", "RefundApprover"]);
+
+    [Theory]
+    [MemberData(nameof(InvalidRoleArgs))]
+    public void Run_UnknownRoleOrExtraArguments_Returns1AndWritesUsageOnly(string[] args)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var exitCode = ApiKeyCommand.Run(args, output, error);
+
+        Assert.Equal(1, exitCode);
+        Assert.Equal(string.Empty, output.ToString());
+        Assert.StartsWith("Usage: new-api-key <tenant> [--role Tickets|RefundApprover]", error.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

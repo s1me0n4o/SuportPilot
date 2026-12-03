@@ -75,3 +75,27 @@ internal static class ToolResultText
         return Assert.IsType<TextContentBlock>(block).Text;
     }
 }
+
+/// <summary>
+/// An <see cref="IMarketplaceReader"/> over one tenant's hand-built orders and payments, for cases the seed does not
+/// have. Payments are returned oldest first, like the real reader.
+/// </summary>
+internal sealed class StubMarketplaceReader(string ownTenantId, IReadOnlyList<Order> orders, IReadOnlyList<Payment> payments) : IMarketplaceReader
+{
+    public Task<MarketplaceUser?> GetUserAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
+        Task.FromResult<MarketplaceUser?>(null);
+
+    public Task<Order?> GetOrderAsync(string tenantId, string orderId, CancellationToken cancellationToken) =>
+        Task.FromResult(tenantId == ownTenantId ? orders.FirstOrDefault(order => order.Id == orderId) : null);
+
+    public Task<Payment?> GetPaymentAsync(string tenantId, string paymentId, CancellationToken cancellationToken) =>
+        Task.FromResult(tenantId == ownTenantId ? payments.FirstOrDefault(payment => payment.Id == paymentId) : null);
+
+    public Task<IReadOnlyList<Payment>> GetOrderPaymentsAsync(string tenantId, string orderId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<Payment>>(tenantId == ownTenantId
+            ? payments.Where(payment => payment.OrderId == orderId).OrderBy(payment => payment.CreatedAt).ToArray()
+            : []);
+
+    public Task<UserHistory?> GetUserHistoryAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
+        Task.FromResult<UserHistory?>(null);
+}

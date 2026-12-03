@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -23,7 +22,7 @@ public sealed partial class MarketplaceReadTools
     public const string GetPaymentName = "get_payment";
     public const string GetUserHistoryName = "get_user_history";
 
-    public const int MaxIdLength = 100;
+    public const int MaxIdLength = ToolHelpers.MaxIdLength;
 
     public const string InvalidOrderIdMessage = "The orderId is not valid.";
     public const string InvalidPaymentIdMessage = "The paymentId is not valid.";
@@ -119,10 +118,10 @@ public sealed partial class MarketplaceReadTools
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (invalidMessage is not null && !IsValidId(id))
+        if (invalidMessage is not null && !ToolHelpers.IsValidId(id))
         {
             LogOutcome(_logger, tool, "invalid_argument", _context.TenantId);
-            return Error(invalidMessage);
+            return ToolHelpers.Error(invalidMessage);
         }
 
         TView? view;
@@ -133,13 +132,13 @@ public sealed partial class MarketplaceReadTools
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             LogBackendError(_logger, tool, exception.GetType().FullName, _context.TenantId);
-            return Error(BackendErrorMessage);
+            return ToolHelpers.Error(BackendErrorMessage);
         }
 
         if (view is null)
         {
             LogOutcome(_logger, tool, "not_found", _context.TenantId);
-            return Error(notFoundMessage);
+            return ToolHelpers.Error(notFoundMessage);
         }
 
         LogOutcome(_logger, tool, "found", _context.TenantId);
@@ -149,22 +148,7 @@ public sealed partial class MarketplaceReadTools
         };
     }
 
-    private bool IsParty(Order order) =>
-        string.Equals(order.ClientId, _context.RequesterId, StringComparison.Ordinal)
-        || string.Equals(order.FreelancerId, _context.RequesterId, StringComparison.Ordinal);
-
-    private static bool IsValidId(string? id) =>
-        !string.IsNullOrWhiteSpace(id) && id.Length <= MaxIdLength && IdPattern().IsMatch(id);
-
-    private static CallToolResult Error(string message) => new()
-    {
-        IsError = true,
-        Content = [new TextContentBlock { Text = message }],
-    };
-
-    // \z rather than $: $ also matches before a trailing newline.
-    [GeneratedRegex(@"^[A-Za-z0-9._:-]+\z", RegexOptions.CultureInvariant)]
-    private static partial Regex IdPattern();
+    private bool IsParty(Order order) => ToolHelpers.IsParty(order, _context.RequesterId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Tool {Tool} for tenant {TenantId}: {Outcome}")]
     private static partial void LogOutcome(ILogger logger, string tool, string outcome, string tenantId);
