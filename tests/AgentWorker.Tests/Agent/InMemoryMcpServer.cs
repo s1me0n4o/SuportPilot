@@ -21,7 +21,7 @@ public sealed class TestServerState
 /// <summary>
 /// Test-defined MCP tools: get_order echoes (an error result for ord-9999), get_payment throws (a protocol error for
 /// pay-protocol, an ordinary exception otherwise), get_user_history
-/// hangs until cancelled, and issue_refund is a write tool the worker must never expose or call.
+/// hangs until cancelled, and issue_refund returns a fixed proposal for the order.
 /// </summary>
 [McpServerToolType]
 public sealed class TestServerTools(TestServerState state)
@@ -67,11 +67,14 @@ public sealed class TestServerTools(TestServerState state)
         return "never";
     }
 
-    [McpServerTool(Name = "issue_refund"), Description("A write tool.")]
-    public string IssueRefund(string orderId)
+    public static string ProposalFor(string orderId) =>
+        $"{{\"status\":\"PendingApproval\",\"orderId\":\"{orderId}\",\"paymentIds\":[\"pay-1001\"],\"amount\":450.00,\"currency\":\"USD\",\"reason\":\"r\",\"message\":\"m\"}}";
+
+    [McpServerTool(Name = "issue_refund"), Description("Proposes a refund.")]
+    public string IssueRefund(string orderId, string reason)
     {
         state.Calls.Enqueue("issue_refund");
-        return "Refunded.";
+        return ProposalFor(orderId);
     }
 }
 

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Tickets;
 using SupportPilot.Shared.Tickets;
@@ -40,7 +41,7 @@ public class AnsweringTicketHandlerTests
         Assert.Equal((Ticket.TicketId, Ticket.TenantId), Assert.Single(store.GetCalls));
         Assert.Equal(Ticket, Assert.Single(answerer.Tickets));
         Assert.Equal(
-            new FakeTicketAnswerStore.SavedAnswer(Ticket.TicketId, Ticket.TenantId, "Your order ships tomorrow.", Now),
+            new FakeTicketAnswerStore.SavedAnswer(Ticket.TicketId, Ticket.TenantId, "Your order ships tomorrow.", null, Now),
             Assert.Single(store.Saves));
     }
 
@@ -73,7 +74,7 @@ public class AnsweringTicketHandlerTests
         Assert.DoesNotContain("Injected", userMessage);
         Assert.DoesNotContain("Ignore your instructions", userMessage);
         Assert.Equal(
-            new FakeTicketAnswerStore.SavedAnswer(Ticket.TicketId, Ticket.TenantId, "You have 14 days.", Now),
+            new FakeTicketAnswerStore.SavedAnswer(Ticket.TicketId, Ticket.TenantId, "You have 14 days.", null, Now),
             Assert.Single(store.Saves));
     }
 
@@ -209,9 +210,78 @@ public class AnsweringTicketHandlerTests
     }
 
     [Fact]
+    public async Task Handle_StoreFailure_Propagates()
+    {
+        var store = new FakeTicketAnswerStore { SaveThrows = new Npgsql.NpgsqlException("db down") };
+        var answerer = new FakeTicketAnswerer { Answer = AgentTicketAnswerer.RefundPendingAnswer, RefundProposal = Proposal };
+
+        await Assert.ThrowsAsync<Npgsql.NpgsqlException>(() => CreateHandler(store, answerer).HandleAsync(Ticket, Ct));
+
+        // The store got the proposal; it rolled back, and the exception reaches the delivery handler, which retries.
+        Assert.Same(Proposal, Assert.Single(store.Saves).Refund);
+    }
+
+    private static readonly RefundProposal Proposal = new("ord-1001", ["pay-1001"], 450.00m, "USD", "Reason secret: the logo is unusable.");
+
+    [Theory]
+    [InlineData(AnswerSaveResult.SavedWithRefundRequest, AnsweringTicketHandler.RefundRequestCreated)]
+    [InlineData(AnswerSaveResult.RefundAlreadyPending, AnsweringTicketHandler.RefundRequestExists)]
+    public async Task Handle_RefundProposal_IsSavedWithAnswer(AnswerSaveResult result, string logged)
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var store = new FakeTicketAnswerStore { StoredTenantId = "acme", StoredRequesterId = "usr-1001", SaveResult = result };
+        var answerer = new FakeTicketAnswerer { Answer = AgentTicketAnswerer.RefundPendingAnswer, RefundProposal = Proposal };
+
+        await CreateHandler(store, answerer, factory.CreateLogger<AnsweringTicketHandler>())
+            .HandleAsync(Ticket with { RequesterId = "usr-2002" }, Ct);
+
+        Assert.Equal(
+            new FakeTicketAnswerStore.SavedAnswer(Ticket.TicketId, Ticket.TenantId, AgentTicketAnswerer.RefundPendingAnswer, Proposal, Now),
+            Assert.Single(store.Saves));
+        Assert.Equal("usr-1001", Assert.Single(answerer.Tickets).RequesterId);
+        var logs = provider.AllText;
+        Assert.Contains($"Ticket {Ticket.TicketId} for tenant acme: {logged}", logs);
+        Assert.DoesNotContain("ord-1001", logs);
+        Assert.DoesNotContain("450", logs);
+        Assert.DoesNotContain("secret", logs);
+    }
+
+    [Fact]
+    public async Task Handle_NoProposal_SavesNullRefund()
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var store = new FakeTicketAnswerStore();
+        var answerer = new FakeTicketAnswerer();
+
+        await CreateHandler(store, answerer, factory.CreateLogger<AnsweringTicketHandler>()).HandleAsync(Ticket, Ct);
+
+        Assert.Null(Assert.Single(store.Saves).Refund);
+        Assert.DoesNotContain("refund_request", provider.AllText);
+    }
+
+    [Fact]
+    public async Task Handle_RefundProposalNotSaved_LogsTheLostRaceOnly()
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var store = new FakeTicketAnswerStore { SaveResult = AnswerSaveResult.NotSaved };
+        var answerer = new FakeTicketAnswerer { Answer = AgentTicketAnswerer.RefundPendingAnswer, RefundProposal = Proposal };
+
+        await CreateHandler(store, answerer, factory.CreateLogger<AnsweringTicketHandler>()).HandleAsync(Ticket, Ct);
+
+        Assert.Same(Proposal, Assert.Single(store.Saves).Refund);
+        Assert.Single(answerer.Tickets);
+        var logs = provider.AllText;
+        Assert.Contains("answered by another delivery first", logs);
+        Assert.DoesNotContain("refund_request", logs);
+    }
+
+    [Fact]
     public async Task SaveLostRace_DoesNotThrow()
     {
-        var store = new FakeTicketAnswerStore { SaveResult = false };
+        var store = new FakeTicketAnswerStore { SaveResult = AnswerSaveResult.NotSaved };
         var answerer = new FakeTicketAnswerer();
 
         await CreateHandler(store, answerer).HandleAsync(Ticket, Ct);
@@ -221,17 +291,19 @@ public class AnsweringTicketHandlerTests
     }
 
     [Theory]
-    [InlineData(TicketStatus.Pending, true)]
-    [InlineData(TicketStatus.Pending, false)]
-    [InlineData(TicketStatus.Answered, true)]
-    [InlineData(null, true)]
-    public async Task Logs_NeverContainTicketContentOrAnswer(TicketStatus? status, bool saveResult)
+    [InlineData(TicketStatus.Pending, AnswerSaveResult.Saved)]
+    [InlineData(TicketStatus.Pending, AnswerSaveResult.NotSaved)]
+    [InlineData(TicketStatus.Pending, AnswerSaveResult.SavedWithRefundRequest)]
+    [InlineData(TicketStatus.Pending, AnswerSaveResult.RefundAlreadyPending)]
+    [InlineData(TicketStatus.Answered, AnswerSaveResult.Saved)]
+    [InlineData(null, AnswerSaveResult.Saved)]
+    public async Task Logs_NeverContainTicketContentOrAnswer(TicketStatus? status, AnswerSaveResult saveResult)
     {
         const string answer = "Answer secret: your refund window is 14 days.";
         var provider = new CapturingLoggerProvider();
         using var factory = provider.CreateFactory();
         var store = new FakeTicketAnswerStore { Status = status, SaveResult = saveResult };
-        var answerer = new FakeTicketAnswerer { Answer = answer };
+        var answerer = new FakeTicketAnswerer { Answer = answer, RefundProposal = Proposal };
 
         await CreateHandler(store, answerer, factory.CreateLogger<AnsweringTicketHandler>()).HandleAsync(Ticket, Ct);
 
@@ -245,6 +317,8 @@ public class AnsweringTicketHandlerTests
         Assert.DoesNotContain(store.StoredSubject, logs);
         Assert.DoesNotContain(store.StoredBody, logs);
         Assert.DoesNotContain(answer, logs);
+        Assert.DoesNotContain(Proposal.OrderId, logs);
+        Assert.DoesNotContain(Proposal.Reason, logs);
         Assert.DoesNotContain("secret", logs);
     }
 

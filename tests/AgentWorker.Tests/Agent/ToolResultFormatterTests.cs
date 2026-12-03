@@ -41,7 +41,7 @@ public class ToolResultFormatterTests
     }
 
     [Theory]
-    [InlineData("issue_refund")]
+    [InlineData("escalate_ticket")]
     [InlineData("get_order\" status=\"ok")]
     [InlineData("GET_ORDER")]
     [InlineData("")]

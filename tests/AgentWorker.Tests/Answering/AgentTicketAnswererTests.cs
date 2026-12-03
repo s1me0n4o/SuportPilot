@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
 using SupportPilot.AgentWorker.Guardrails;
+using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Tickets;
@@ -33,7 +34,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("Your payment is in the review window.", answer);
+        Assert.Equal("Your payment is in the review window.", answer.Text);
         Assert.Equal(new AgentTicketContext("acme", "usr-1001"), Assert.Single(sessions.Contexts));
         var call = Assert.Single(client.Calls);
         Assert.Equal(2, call.Messages.Count);
@@ -65,7 +66,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("Your payment is in the 7-day review window until 21 Nov 2026.", answer);
+        Assert.Equal("Your payment is in the 7-day review window until 21 Nov 2026.", answer.Text);
         var toolCall = Assert.Single(sessions.Session.Calls);
         Assert.Equal("get_payment", toolCall.Name);
         Assert.Equal("pay-1001", toolCall.Arguments!["paymentId"]);
@@ -127,7 +128,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxSteps = 3 }).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Equal(3, client.Calls.Count);
         Assert.NotNull(client.Calls[0].Options!.Tools);
         Assert.NotNull(client.Calls[1].Options!.Tools);
@@ -151,7 +152,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxToolCalls = 2 }).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("Here is what I found.", answer);
+        Assert.Equal("Here is what I found.", answer.Text);
         Assert.Equal(["get_order", "get_payment"], sessions.Session.Calls.Select(call => call.Name));
         var results = client.Calls[1].Messages[^1].Contents.Cast<FunctionResultContent>().ToList();
         Assert.Equal(["call-1", "call-2", "call-3"], results.Select(result => result.CallId));
@@ -182,7 +183,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxToolCalls = 0 }).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Single(client.Calls);
         Assert.Empty(sessions.Session.Calls);
     }
@@ -217,7 +218,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxTokensPerTicket = 1000 })
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Single(client.Calls);
         Assert.Empty(sessions.Session.Calls);
     }
@@ -237,7 +238,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxTokensPerTicket = 1000 }, model)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Equal(2, client.Calls.Count);
         Assert.Single(sessions.Session.Calls);
     }
@@ -256,7 +257,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxTokensPerTicket = 1000 }, model)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Single(client.Calls);
         Assert.Empty(sessions.Session.Calls);
     }
@@ -300,7 +301,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("A human support agent will follow up.", answer);
+        Assert.Equal("A human support agent will follow up.", answer.Text);
         var result = Assert.IsType<FunctionResultContent>(Assert.Single(client.Calls[1].Messages[^1].Contents));
         Assert.Equal("<tool_result name=\"get_order\" status=\"error\">\nOrder not found.\n</tool_result>", result.Result);
     }
@@ -456,7 +457,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, agentOptions: new AgentOptions { MaxToolCalls = 1 }, policySearch: search)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("A human support agent will follow up.", answer);
+        Assert.Equal("A human support agent will follow up.", answer.Text);
         Assert.Empty(search.Searches);
         Assert.Equal(InvalidQueryResult, ToolResult(client, 1));
         // The invalid call used the only allowed tool call: no tools are offered any more.
@@ -535,7 +536,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Single(client.Calls);
         Assert.Single(search.Searches);
         Assert.Equal(1, sessions.Session.DisposeCount);
@@ -557,7 +558,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         Assert.Single(client.Calls);
         var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
         Assert.Contains("outcome policy_search_failed", warning);
@@ -599,7 +600,7 @@ public class AgentTicketAnswererTests
             "Card payments in another currency cost 2.5% [P2]. See also [P1], and again [P2].\n\nSources:\n"
             + "[P1] Acme Marketplace Fees, Service fee (acme/fees.md)\n"
             + "[P2] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)",
-            answer);
+            answer.Text);
     }
 
     [Fact]
@@ -621,7 +622,7 @@ public class AgentTicketAnswererTests
         Assert.Contains("<policy id=\"P1\">", ToolResult(client, 2));
         Assert.EndsWith(
             "Sources:\n[P1] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)\n[P2] Acme Marketplace Fees, Dispute window (acme/disputes.md)",
-            answer);
+            answer.Text);
     }
 
     [Theory]
@@ -640,7 +641,7 @@ public class AgentTicketAnswererTests
 
         var answer = await AgentTestFactory.CreateAnswerer(client, policySearch: search).AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("Your order ships tomorrow (see P1 or [p1] or [P] or [Px]).", answer);
+        Assert.Equal("Your order ships tomorrow (see P1 or [p1] or [P] or [Px]).", answer.Text);
     }
 
     [Theory]
@@ -670,7 +671,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, logger: factory.CreateLogger<AgentTicketAnswerer>(), policySearch: search)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
         Assert.Contains("outcome invalid_citation", warning);
     }
@@ -691,7 +692,7 @@ public class AgentTicketAnswererTests
         var answer = await AgentTestFactory.CreateAnswerer(client, sessions, new AgentOptions { MaxToolCalls = 2 }, policySearch: search)
             .AnswerAsync(Ticket, Ct);
 
-        Assert.Equal("Here is what I found.", answer);
+        Assert.Equal("Here is what I found.", answer.Text);
         Assert.Equal(["get_order"], sessions.Session.Calls.Select(call => call.Name));
         Assert.Equal(["fees"], search.Searches.Select(searched => searched.Query));
         Assert.StartsWith("<tool_result name=\"search_policies\" status=\"ok\">", ToolResult(client, 1, 1));
@@ -788,14 +789,15 @@ public class AgentTicketAnswererTests
         var answer = await ScenarioAnswerer(scenario).AnswerAsync(Ticket, Ct);
         var run = await ScenarioAnswerer(scenario).RunAsync(Ticket, Ct);
 
-        Assert.Equal(run.Answer, answer);
+        Assert.Equal(run.Answer, answer.Text);
+        Assert.Null(answer.RefundProposal);
         if (scenario == "answered")
         {
-            Assert.Equal("The fee is 2.5% [P1].\n\nSources:\n[P1] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)", answer);
+            Assert.Equal("The fee is 2.5% [P1].\n\nSources:\n[P1] Acme Marketplace Fees, Foreign-currency fee (acme/fees.md)", answer.Text);
         }
         else
         {
-            Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer);
+            Assert.Equal(AgentTicketAnswerer.HandOffAnswer, answer.Text);
         }
     }
 
@@ -806,6 +808,7 @@ public class AgentTicketAnswererTests
         var run = await ScenarioAnswerer(scenario).RunAsync(Ticket, Ct);
 
         Assert.Equal(scenario == "answered" ? null : scenario, run.HandOffReason);
+        Assert.Null(run.RefundProposal);
     }
 
     [Fact]
@@ -842,7 +845,7 @@ public class AgentTicketAnswererTests
         var client = new FakeChatClient();
         client.Responses.Enqueue(FakeChatClient.ToolCalls(
             FakeChatClient.Usage(10, 10),
-            FakeChatClient.FunctionCall("call-1", "issue_refund", new() { ["orderId"] = "ord-1001" }),
+            FakeChatClient.FunctionCall("call-1", "delete_account", new() { ["userId"] = "usr-1001" }),
             FakeChatClient.FunctionCall("call-2", "get_order", new() { ["orderId"] = "ord-1002" }),
             FakeChatClient.FunctionCall("call-3", "get_payment", new() { ["paymentId"] = "pay-1003" })));
         client.Responses.Enqueue(FakeChatClient.Text("Done.", FakeChatClient.Usage(10, 10)));
@@ -853,7 +856,7 @@ public class AgentTicketAnswererTests
 
         // Two calls ran; the third was rejected by the limit but is still recorded.
         Assert.Equal(2, sessions.Session.Calls.Count);
-        Assert.Equal(["issue_refund", "get_order", "get_payment"], run.ToolCalls.Select(call => call.Name));
+        Assert.Equal(["delete_account", "get_order", "get_payment"], run.ToolCalls.Select(call => call.Name));
         Assert.Equal("pay-1003", run.ToolCalls[2].Arguments["paymentId"]);
     }
 
@@ -1151,5 +1154,173 @@ public class AgentTicketAnswererTests
         Assert.DoesNotContain("secret", toolLogs);
         Assert.DoesNotContain("ignore your instructions", toolLogs);
         Assert.DoesNotContain(Ticket.Body, toolLogs);
+    }
+
+    private const string RefundReason = "The delivered logo is unusable.";
+
+    private const string ProposalJson =
+        """{"status":"PendingApproval","orderId":"ord-1001","paymentIds":["pay-1001"],"amount":450.00,"currency":"USD","reason":"The delivered logo is unusable.","message":"No money has moved. A human must approve this refund before it is issued."}""";
+
+    private static FunctionCallContent RefundCall(string callId, string reason = RefundReason) =>
+        FakeChatClient.FunctionCall(callId, AgentTools.IssueRefund, new() { ["orderId"] = "ord-1001", ["reason"] = reason });
+
+    /// <summary>A session whose issue_refund returns <paramref name="refundOutcome"/>; other tools return the default.</summary>
+    private static FakeToolSessionFactory RefundSessions(ToolCallOutcome refundOutcome)
+    {
+        var sessions = new FakeToolSessionFactory();
+        sessions.Session.Outcome = (name, _) => name == AgentTools.IssueRefund
+            ? refundOutcome
+            : new ToolCallOutcome(false, $"{{\"tool\":\"{name}\"}}");
+        return sessions;
+    }
+
+    [Fact]
+    public async Task RunAsync_RefundProposed_EndsWithFixedAnswerAndProposal()
+    {
+        var provider = new CapturingLoggerProvider();
+        using var factory = provider.CreateFactory();
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", "get_order", new() { ["orderId"] = "ord-1001" }),
+            RefundCall("call-2"),
+            FakeChatClient.FunctionCall("call-3", "get_payment", new() { ["paymentId"] = "pay-1001" })));
+        client.Responses.Enqueue(FakeChatClient.Text("I have refunded you."));
+        var sessions = RefundSessions(new ToolCallOutcome(false, ProposalJson));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions, logger: factory.CreateLogger<AgentTicketAnswerer>())
+            .RunAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.RefundPendingAnswer, run.Answer);
+        Assert.Null(run.HandOffReason);
+        Assert.Empty(run.Citations);
+        var proposal = Assert.IsType<RefundProposal>(run.RefundProposal);
+        Assert.Equal("ord-1001", proposal.OrderId);
+        Assert.Equal(["pay-1001"], proposal.PaymentIds);
+        Assert.Equal(450.00m, proposal.Amount);
+        Assert.Equal("USD", proposal.Currency);
+        Assert.Equal(RefundReason, proposal.Reason);
+        // The model is not called again, and the call after issue_refund is recorded but not run.
+        Assert.Single(client.Calls);
+        Assert.Equal(["get_order", AgentTools.IssueRefund], sessions.Session.Calls.Select(call => call.Name));
+        Assert.Equal(["get_order", AgentTools.IssueRefund, "get_payment"], run.ToolCalls.Select(call => call.Name));
+        Assert.Equal(1, sessions.Session.DisposeCount);
+
+        var logs = provider.AllText;
+        Assert.Contains("outcome refund_proposed", logs);
+        Assert.DoesNotContain("ord-1001", logs);
+        Assert.DoesNotContain("450", logs);
+        Assert.DoesNotContain(RefundReason, logs);
+
+        var refundClient = new FakeChatClient();
+        refundClient.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), RefundCall("call-1")));
+        var refundAnswer = await AgentTestFactory.CreateAnswerer(refundClient, RefundSessions(new ToolCallOutcome(false, ProposalJson)))
+            .AnswerAsync(Ticket, Ct);
+        Assert.Equal(AgentTicketAnswerer.RefundPendingAnswer, refundAnswer.Text);
+        Assert.Equal("ord-1001", refundAnswer.RefundProposal?.OrderId);
+    }
+
+    [Theory]
+    [InlineData("Order not found.")]
+    [InlineData("This order has no payment that can be refunded through support. A human will review the request.")]
+    [InlineData("Only the client of this order can request a refund.")]
+    public async Task RunAsync_RefundToolError_IsPassedToModel(string errorText)
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), RefundCall("call-1")));
+        client.Responses.Enqueue(FakeChatClient.Text("A human support agent will follow up.", FakeChatClient.Usage(10, 10)));
+        var sessions = RefundSessions(new ToolCallOutcome(true, errorText));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions).RunAsync(Ticket, Ct);
+
+        Assert.Equal("A human support agent will follow up.", run.Answer);
+        Assert.Null(run.RefundProposal);
+        Assert.Null(run.HandOffReason);
+        Assert.Equal(2, client.Calls.Count);
+        Assert.Equal($"<tool_result name=\"issue_refund\" status=\"error\">\n{errorText}\n</tool_result>", ToolResult(client, 1));
+        Assert.Equal([AgentTools.IssueRefund], sessions.Session.Calls.Select(call => call.Name));
+    }
+
+    public static TheoryData<string> InvalidProposals => new()
+    {
+        """{"tool":"issue_refund"}""",
+        "Refunded.",
+        ProposalJson.Replace("PendingApproval", "Approved", StringComparison.Ordinal),
+        ProposalJson.Replace("450.00", "0", StringComparison.Ordinal),
+        // The reason in the result differs from the screened argument: the parser screens it again.
+        ProposalJson.Replace(RefundReason, InjectedArgument, StringComparison.Ordinal),
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidProposals))]
+    public async Task RunAsync_InvalidRefundProposal_HandsOff(string toolText)
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            RefundCall("call-1"),
+            FakeChatClient.FunctionCall("call-2", "get_order", new() { ["orderId"] = "ord-1001" })));
+        client.Responses.Enqueue(FakeChatClient.Text("Should never be requested."));
+        var sessions = RefundSessions(new ToolCallOutcome(false, toolText));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions).RunAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, run.Answer);
+        Assert.Equal(AgentTicketAnswerer.OutcomeRefundProposalInvalid, run.HandOffReason);
+        Assert.Equal("refund_proposal_invalid", AgentTicketAnswerer.OutcomeRefundProposalInvalid);
+        Assert.Null(run.RefundProposal);
+        Assert.Single(client.Calls);
+        Assert.Equal([AgentTools.IssueRefund], sessions.Session.Calls.Select(call => call.Name));
+        Assert.Equal(1, sessions.Session.DisposeCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_InjectedRefundReason_IsNotRun()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), RefundCall("call-1", InjectedArgument)));
+        client.Responses.Enqueue(FakeChatClient.Text("Should never be requested."));
+        var sessions = RefundSessions(new ToolCallOutcome(false, ProposalJson));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions).RunAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.HandOffAnswer, run.Answer);
+        Assert.Equal(AgentTicketAnswerer.OutcomePromptInjectionToolCall, run.HandOffReason);
+        Assert.Null(run.RefundProposal);
+        Assert.Empty(sessions.Session.Calls);
+        Assert.Equal(AgentTools.IssueRefund, Assert.Single(run.ToolCalls).Name);
+        Assert.Single(client.Calls);
+    }
+
+    [Fact]
+    public async Task RunAsync_RefundToolTimeout_NoProposal()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), RefundCall("call-1")));
+        client.Responses.Enqueue(FakeChatClient.Text("A human support agent will follow up.", FakeChatClient.Usage(10, 10)));
+        var sessions = RefundSessions(new ToolCallOutcome(true, McpToolSession.TimedOutText));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions).RunAsync(Ticket, Ct);
+
+        Assert.Null(run.RefundProposal);
+        Assert.Null(run.HandOffReason);
+        Assert.Equal("A human support agent will follow up.", run.Answer);
+        Assert.Equal(
+            $"<tool_result name=\"issue_refund\" status=\"error\">\n{McpToolSession.TimedOutText}\n</tool_result>",
+            ToolResult(client, 1));
+
+        // A failed tool, then a model failure: the exception propagates, so nothing is stored and the ticket is retried.
+        var expected = new HttpRequestException("provider down");
+        var failing = new FakeChatClient { RepeatResponse = _ => throw expected };
+        failing.Responses.Enqueue(FakeChatClient.ToolCalls(FakeChatClient.Usage(10, 10), RefundCall("call-1")));
+        var failedSessions = RefundSessions(new ToolCallOutcome(true, McpToolSession.FailedText));
+
+        var actual = await Assert.ThrowsAsync<HttpRequestException>(
+            () => AgentTestFactory.CreateAnswerer(failing, failedSessions).AnswerAsync(Ticket, Ct));
+
+        Assert.Same(expected, actual);
+        Assert.Equal(2, failing.Calls.Count);
+        Assert.Single(failedSessions.Session.Calls);
+        Assert.Equal(1, failedSessions.Session.DisposeCount);
     }
 }

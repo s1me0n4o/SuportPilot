@@ -33,10 +33,12 @@ public class McpToolSessionTests
 
         await using var session = await factory.StartAsync(Context, timeout.Token);
 
-        Assert.Equal(["get_order", "get_payment", "get_user_history"], session.Tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            ["get_order", "get_payment", "get_user_history", "issue_refund"],
+            session.Tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
         Assert.All(session.Tools, tool => Assert.IsNotType<Microsoft.Extensions.AI.AIFunction>(tool, exactMatch: false));
-        var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
-        Assert.Contains("issue_refund", warning);
+        // Every tool the server lists is allowlisted, so there is no warning.
+        Assert.DoesNotContain(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -56,10 +58,15 @@ public class McpToolSessionTests
         var outcome = await session.CallAsync(
             AgentTools.SearchPolicies, new Dictionary<string, object?> { ["query"] = "fees", ["tenantId"] = "globex" }, timeout.Token);
 
-        Assert.Equal(["get_order", "get_payment", "get_user_history"], session.Tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            ["get_order", "get_payment", "get_user_history", "issue_refund"],
+            session.Tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
         Assert.Equal(new ToolCallOutcome(true, McpToolSession.UnknownToolText), outcome);
         Assert.Empty(server.State.Calls);
-        Assert.Contains(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal) && line.Contains("search_policies"));
+        // The warning names the unknown tool only.
+        var warning = Assert.Single(provider.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
+        Assert.Contains("search_policies", warning);
+        Assert.DoesNotContain("issue_refund", warning);
     }
 
     [Fact]
@@ -85,14 +92,30 @@ public class McpToolSessionTests
         await using var server = await InMemoryMcpServer.StartAsync(timeout.Token);
         await using var session = await server.CreateFactory(TimeSpan.FromSeconds(5)).StartAsync(Context, timeout.Token);
 
-        var refund = await session.CallAsync("issue_refund", new Dictionary<string, object?> { ["orderId"] = "ord-1001" }, timeout.Token);
         var invented = await session.CallAsync("get_everything", null, timeout.Token);
         var wrongCase = await session.CallAsync("GET_ORDER", null, timeout.Token);
+        var wrongCaseRefund = await session.CallAsync("Issue_Refund", null, timeout.Token);
 
-        Assert.Equal(new ToolCallOutcome(true, "Unknown tool."), refund);
         Assert.Equal(new ToolCallOutcome(true, "Unknown tool."), invented);
+        Assert.Equal(new ToolCallOutcome(true, "Unknown tool."), wrongCaseRefund);
         Assert.Equal(new ToolCallOutcome(true, "Unknown tool."), wrongCase);
         Assert.Empty(server.State.Calls);
+    }
+
+    [Fact]
+    public async Task CallAsync_IssueRefund_ReachesTheServer()
+    {
+        using var timeout = TimeoutSource();
+        await using var server = await InMemoryMcpServer.StartAsync(timeout.Token);
+        await using var session = await server.CreateFactory(TimeSpan.FromSeconds(5)).StartAsync(Context, timeout.Token);
+
+        var outcome = await session.CallAsync(
+            AgentTools.IssueRefund,
+            new Dictionary<string, object?> { ["orderId"] = "ord-1001", ["reason"] = "The logo is unusable." },
+            timeout.Token);
+
+        Assert.Equal(new ToolCallOutcome(false, TestServerTools.ProposalFor("ord-1001")), outcome);
+        Assert.Equal(["issue_refund"], server.State.Calls);
     }
 
     [Fact]

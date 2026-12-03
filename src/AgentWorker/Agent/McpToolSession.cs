@@ -5,8 +5,9 @@ using ModelContextProtocol.Protocol;
 namespace SupportPilot.AgentWorker.Agent;
 
 /// <summary>
-/// An MCP client session over one McpServer process. Only tools in <see cref="AgentTools.ReadTools"/> are exposed and
-/// callable. Tool failures become fixed texts; their messages are never logged or passed on.
+/// An MCP client session over one McpServer process. Only tools in <see cref="AgentTools.McpTools"/> are exposed and
+/// callable; any other listed tool is dropped with a warning. Tool failures become fixed texts; their messages are
+/// never logged or passed on.
 /// </summary>
 public sealed partial class McpToolSession : IToolSession
 {
