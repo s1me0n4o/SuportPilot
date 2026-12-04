@@ -212,6 +212,95 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
+    public async Task Poll_ProcessLocalWriter_HoldsLeaseBeforeEveryRequest()
+    {
+        var first = Approved();
+        var second = Approved();
+        var third = Approved();
+        var events = new ConcurrentQueue<string>();
+        var store = new FakeRefundExecutionStore { Events = events }.Add(first).Add(second).Add(third);
+        var lease = new FakeLease(store) { Events = events };
+        // A request that fails is still followed by a lease check before the next one.
+        var executor = new FakeExecutor { Events = events, Failures = { [first.Id] = new TimeoutException() } };
+
+        await RunUntilAsync(store, executor, () => events.Count >= 8, writer: new ProcessLocalWriter(), lease: lease);
+
+        Assert.Equal(
+            ["lease", "list", "lease", Exec(first), "lease", Exec(second), "lease", Exec(third)],
+            events.Take(8).ToArray());
+    }
+
+    [Fact]
+    public async Task Poll_LeaseLostMidBatch_StopsBeforeTheNextRequest()
+    {
+        var first = Approved();
+        var second = Approved();
+        var third = Approved();
+        var store = new FakeRefundExecutionStore().Add(first).Add(second).Add(third);
+        var lease = new FakeLease(store, true, true, false);
+        var executor = new FakeExecutor();
+        var logs = new CapturingLoggerProvider();
+        using var service = Service(store, executor, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
+
+        await service.StartAsync(Ct);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!.WaitAsync(WaitLimit, Ct));
+        await service.StopAsync(Ct);
+
+        Assert.Contains("another Gateway instance", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal([first.Id], executor.Calls.Select(call => call.Id).ToArray());
+        Assert.Equal(3, lease.Calls.Count);
+        Assert.Single(store.ListCalls);
+        Assert.Contains(
+            "Critical: Another Gateway instance executes refunds against its own in-memory marketplace", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Poll_LeaseCheckThrowsMidBatch_SkipsTheRestAndALaterPollExecutesThem()
+    {
+        var first = Approved();
+        var second = Approved();
+        var third = Approved();
+        var events = new ConcurrentQueue<string>();
+        var store = new FakeRefundExecutionStore { Events = events }.Add(first).Add(second).Add(third);
+        var lease = new FakeLease(store, true, true, new InvalidOperationException("secret-detail")) { Events = events };
+        var executor = new FakeExecutor { Events = events };
+        var logs = new CapturingLoggerProvider();
+
+        await RunUntilAsync(
+            store, executor, () => executor.Calls.Any(call => call.Id == third.Id), logs: logs,
+            writer: new ProcessLocalWriter(), lease: lease);
+
+        // The first poll executed only the first request; the next poll started over with the pre-list check.
+        Assert.Equal(
+            ["lease", "list", "lease", Exec(first), "lease", "lease", "list", "lease", Exec(first), "lease", Exec(second), "lease", Exec(third)],
+            events.Take(13).ToArray());
+        Assert.Contains("Error: The refund executor lease could not be checked (System.InvalidOperationException)", logs.AllText);
+        Assert.DoesNotContain("secret-detail", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Poll_LeaseCheckTimesOutMidBatch_SkipsTheRestOfThePoll()
+    {
+        var first = Approved();
+        var second = Approved();
+        var events = new ConcurrentQueue<string>();
+        var store = new FakeRefundExecutionStore { Events = events }.Add(first).Add(second);
+        var lease = new FakeLease(store, true, true, FakeLease.Hang) { Events = events };
+        var executor = new FakeExecutor { Events = events };
+        var logs = new CapturingLoggerProvider();
+
+        await RunUntilAsync(
+            store, executor, () => executor.Calls.Any(call => call.Id == second.Id), logs: logs,
+            writer: new ProcessLocalWriter(), lease: lease, requestTimeout: TimeSpan.FromMilliseconds(200));
+
+        Assert.True(lease.HungCallCancelled);
+        Assert.Equal(
+            ["lease", "list", "lease", Exec(first), "lease", "lease", "list", "lease", Exec(first), "lease", Exec(second)],
+            events.Take(11).ToArray());
+        Assert.Contains("Error: The refund executor lease could not be checked (System.Threading.Tasks.TaskCanceledException)", logs.AllText);
+    }
+
+    [Fact]
     public async Task Poll_LeaseHeldByAnotherGateway_StopsWithCriticalAndExecutesNothing()
     {
         var store = new FakeRefundExecutionStore().Add(Approved());
@@ -292,14 +381,17 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     [Fact]
     public async Task Poll_SharedWriter_NeverAsksForTheLease()
     {
-        var store = new FakeRefundExecutionStore().Add(Approved());
+        var first = Approved();
+        var second = Approved();
+        var store = new FakeRefundExecutionStore().Add(first).Add(second);
         var lease = new FakeLease(store, false);
         var executor = new FakeExecutor();
 
-        await RunUntilAsync(store, executor, () => store.ListCalls.Count >= 3, writer: new SharedWriter(), lease: lease);
+        await RunUntilAsync(
+            store, executor, () => store.ListCalls.Count >= 3 && executor.Calls.Count >= 4, writer: new SharedWriter(), lease: lease);
 
         Assert.Empty(lease.Calls);
-        Assert.NotEmpty(executor.Calls);
+        Assert.Equal([first.Id, second.Id, first.Id, second.Id], executor.Calls.Take(4).Select(call => call.Id).ToArray());
     }
 
     [Fact]
@@ -373,11 +465,18 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     private static ApprovedRefund Approved(string tenantId = "acme") =>
         new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), "usr-1001", "ord-1001", ["pay-1001"], 450.00m, "USD");
 
-    private static IOptions<RefundOptions> Options(TimeSpan pollInterval, int batchSize)
+    private static string Exec(ApprovedRefund request) => $"exec {request.Id}";
+
+    private static IOptions<RefundOptions> Options(TimeSpan pollInterval, int batchSize, TimeSpan? requestTimeout = null)
     {
         var options = new RefundOptions();
         options.Execution.PollInterval = pollInterval;
         options.Execution.BatchSize = batchSize;
+        if (requestTimeout is not null)
+        {
+            options.Execution.RequestTimeout = requestTimeout.Value;
+        }
+
         return Microsoft.Extensions.Options.Options.Create(options);
     }
 
@@ -388,7 +487,8 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         CapturingLoggerProvider? logs = null,
         IMarketplaceRefundWriter? writer = null,
         IRefundExecutorLease? lease = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        TimeSpan? requestTimeout = null)
     {
         var loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -400,7 +500,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         return new RefundExecutionService(
             store, executor, writer is IProcessLocalRefundWriter processLocal ? [processLocal] : [], lease ?? new FakeLease(),
             timeProvider ?? TimeProvider.System,
-            Options(TimeSpan.FromMilliseconds(20), batchSize), loggerFactory.CreateLogger<RefundExecutionService>());
+            Options(TimeSpan.FromMilliseconds(20), batchSize, requestTimeout), loggerFactory.CreateLogger<RefundExecutionService>());
     }
 
     private static RefundExecutor RealExecutor(IRefundExecutionStore store, IMarketplaceRefundWriter writer, TimeProvider clock) =>
@@ -414,9 +514,10 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         CapturingLoggerProvider? logs = null,
         IMarketplaceRefundWriter? writer = null,
         IRefundExecutorLease? lease = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        TimeSpan? requestTimeout = null)
     {
-        using var service = Service(store, executor, batchSize, logs, writer, lease, timeProvider);
+        using var service = Service(store, executor, batchSize, logs, writer, lease, timeProvider, requestTimeout);
         await service.StartAsync(Ct);
         try
         {
@@ -449,11 +550,15 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 
         public bool WaitUntilCancelled { get; init; }
 
+        /// <summary>When set, each call adds "exec &lt;id&gt;", so a test can order it among other fakes' calls.</summary>
+        public ConcurrentQueue<string>? Events { get; init; }
+
         public bool ObservedCancellation { get; private set; }
 
         public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
         {
             Calls.Enqueue((id, tenantId));
+            Events?.Enqueue($"exec {id}");
             if (WaitUntilCancelled)
             {
                 try
@@ -476,23 +581,48 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         }
     }
 
-    /// <summary>Answers each <see cref="TryHoldAsync"/> with the next queued result (true once they run out), or throws it.</summary>
+    /// <summary>
+    /// Answers each <see cref="TryHoldAsync"/> with the next queued result (true once they run out), throws it, or for
+    /// <see cref="Hang"/> waits until the call is cancelled.
+    /// </summary>
     private sealed class FakeLease(FakeRefundExecutionStore? store = null, params object[] results) : IRefundExecutorLease
     {
+        /// <summary>A result that waits until the call's token is cancelled.</summary>
+        public static readonly object Hang = new();
+
         public ConcurrentQueue<object> Results { get; } = new(results);
 
         /// <summary>For each call, how many list calls the store had seen before it.</summary>
         public ConcurrentQueue<int> Calls { get; } = new();
 
-        public Task<bool> TryHoldAsync(CancellationToken cancellationToken)
+        /// <summary>When set, each call adds "lease", so a test can order it among other fakes' calls.</summary>
+        public ConcurrentQueue<string>? Events { get; init; }
+
+        public bool HungCallCancelled { get; private set; }
+
+        public async Task<bool> TryHoldAsync(CancellationToken cancellationToken)
         {
             Calls.Enqueue(store?.ListCalls.Count ?? 0);
+            Events?.Enqueue("lease");
             if (!Results.TryDequeue(out var result))
             {
-                return Task.FromResult(true);
+                return true;
             }
 
-            return result is Exception exception ? Task.FromException<bool>(exception) : Task.FromResult((bool)result);
+            if (result == Hang)
+            {
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    HungCallCancelled = cancellationToken.IsCancellationRequested;
+                    throw;
+                }
+            }
+
+            return result is Exception exception ? throw exception : (bool)result;
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

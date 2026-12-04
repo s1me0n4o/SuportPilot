@@ -31,6 +31,9 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
 
     public ConcurrentQueue<int> ListCalls { get; } = new();
 
+    /// <summary>When set, each <see cref="ListDueAsync"/> call adds "list", so a test can order it among other fakes' calls.</summary>
+    public ConcurrentQueue<string>? Events { get; set; }
+
     public ConcurrentQueue<(Guid Id, string TenantId)> ClaimCalls { get; } = new();
 
     public ConcurrentQueue<(Guid Id, string TenantId)> ExecuteCalls { get; } = new();
@@ -91,6 +94,7 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
     public Task<IReadOnlyList<ApprovedRefundKey>> ListDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
     {
         ListCalls.Enqueue(limit);
+        Events?.Enqueue("list");
         if (ListFailures.TryDequeue(out var failure))
         {
             throw failure;
