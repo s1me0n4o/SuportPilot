@@ -42,7 +42,7 @@ public class OrderToolsEvalCasesTests
                     .ToArray());
         Assert.Equal(3, toolParameters.Count);
 
-        var reader = new InMemoryMarketplaceReader(MarketplaceSeed.LoadEmbedded());
+        var reader = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
         var validator = new TicketContextOptionsValidator();
         var ids = new HashSet<string>(StringComparer.Ordinal);
 

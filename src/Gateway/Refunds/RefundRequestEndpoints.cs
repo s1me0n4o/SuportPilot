@@ -9,7 +9,7 @@ namespace SupportPilot.Gateway.Refunds;
 /// The refund approval endpoints. Only <see cref="ApiKeyRole.RefundApprover"/> keys reach them, each limited by
 /// <see cref="RateLimitPolicy"/>; the tenant, the approver (the person who holds the key) and the key name always come
 /// from the key. A request above its tenant's threshold needs two different approvers. A decision only records that
-/// humans approved or rejected the refund: no money moves.
+/// humans approved or rejected the refund; the <c>RefundExecutionService</c> later executes Approved requests.
 /// </summary>
 public static partial class RefundRequestEndpoints
 {

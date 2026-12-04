@@ -1,6 +1,11 @@
+using SupportPilot.Gateway.Refunds.Execution;
+
 namespace SupportPilot.Gateway.Refunds;
 
-/// <summary>The <c>Refunds</c> section: second-approval thresholds and the per-key rate limit of <c>/refund-requests</c>.</summary>
+/// <summary>
+/// The <c>Refunds</c> section: second-approval thresholds, the per-key rate limit of <c>/refund-requests</c> and the
+/// execution of Approved requests.
+/// </summary>
 public sealed class RefundOptions
 {
     public const string SectionName = "Refunds";
@@ -12,6 +17,8 @@ public sealed class RefundOptions
     public Dictionary<string, Dictionary<string, decimal>> SecondApprovalThresholds { get; set; } = new();
 
     public RefundRateLimitOptions RateLimit { get; set; } = new();
+
+    public RefundExecutionOptions Execution { get; set; } = new();
 }
 
 /// <summary>A fixed window per API key, shared by every <c>/refund-requests</c> endpoint.</summary>

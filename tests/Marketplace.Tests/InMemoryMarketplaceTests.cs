@@ -1,8 +1,8 @@
 namespace SupportPilot.Marketplace.Tests;
 
-public class InMemoryMarketplaceReaderTests
+public class InMemoryMarketplaceTests
 {
-    private readonly InMemoryMarketplaceReader _reader = new(MarketplaceSeed.LoadEmbedded());
+    private readonly InMemoryMarketplace _reader = new(MarketplaceSeed.LoadEmbedded());
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -161,7 +161,7 @@ public class InMemoryMarketplaceReaderTests
     [Fact]
     public async Task GetUserHistory_Client_ReturnsOwnOrdersAndTheirDisputesNewestFirst()
     {
-        var reader = new InMemoryMarketplaceReader(MarketplaceSeed.Parse(SeedJson.History));
+        var reader = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.History));
 
         var history = await reader.GetUserHistoryAsync("h", "c1", Ct);
 
@@ -174,7 +174,7 @@ public class InMemoryMarketplaceReaderTests
     [Fact]
     public async Task GetUserHistory_Freelancer_ReturnsOwnOrdersAndTheirDisputesNewestFirst()
     {
-        var reader = new InMemoryMarketplaceReader(MarketplaceSeed.Parse(SeedJson.History));
+        var reader = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.History));
 
         var history = await reader.GetUserHistoryAsync("h", "f1", Ct);
 
@@ -187,7 +187,7 @@ public class InMemoryMarketplaceReaderTests
     [Fact]
     public async Task GetUserHistory_UserWithNoOrders_ReturnsEmptyLists()
     {
-        var reader = new InMemoryMarketplaceReader(MarketplaceSeed.Parse(SeedJson.History));
+        var reader = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.History));
 
         var history = await reader.GetUserHistoryAsync("h", "c3", Ct);
 
@@ -200,7 +200,7 @@ public class InMemoryMarketplaceReaderTests
     [Fact]
     public async Task GetUserHistory_UnknownUser_ReturnsNull()
     {
-        var reader = new InMemoryMarketplaceReader(MarketplaceSeed.Parse(SeedJson.History));
+        var reader = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.History));
 
         Assert.Null(await reader.GetUserHistoryAsync("h", "nobody", Ct));
     }

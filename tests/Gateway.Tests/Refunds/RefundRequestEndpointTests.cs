@@ -263,6 +263,10 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
     [InlineData("reject", RefundRequestStatus.Approved)]
     [InlineData("approve", RefundRequestStatus.Rejected)]
     [InlineData("reject", RefundRequestStatus.Rejected)]
+    [InlineData("approve", RefundRequestStatus.Executed)]
+    [InlineData("reject", RefundRequestStatus.Executed)]
+    [InlineData("approve", RefundRequestStatus.Failed)]
+    [InlineData("reject", RefundRequestStatus.Failed)]
     public async Task Decide_AlreadyDecided_Gets409(string action, RefundRequestStatus current)
     {
         var request = Request(status: current, decidedAt: Created.AddHours(1), decidedBy: "first-approver");

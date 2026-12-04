@@ -90,7 +90,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - Every tool call is scoped to the ticket's tenant and requester. They come from the process's configuration, never from tool arguments: the model can only pass record ids, and a record is returned only when the requester is the client or the freelancer on it. An unknown id, another tenant's id and someone else's record all get the same "not found" result.
 
 ### `.NET` — Sample marketplace backend (`src/Marketplace`)
-- A class library with seeded sample data (users, orders, payments, disputes) for the tenants `acme` and `globex`, so the project runs without a real platform. It is read-only and tenant-scoped: every lookup takes the tenant, and another tenant's record looks the same as an unknown id. The MCP tools will read through it (`IMarketplaceReader`).
+- A class library with seeded sample data (users, orders, payments, disputes) for the tenants `acme` and `globex`, so the project runs without a real platform. It is tenant-scoped: every lookup takes the tenant, and another tenant's record looks the same as an unknown id. The MCP tools read through it (`IMarketplaceReader`) and get no way to write. The Gateway's refund executor also writes through it (`IMarketplaceRefundWriter`): `RefundPaymentsAsync` re-checks a refund's eligibility and marks the payments `Refunded` in one atomic step, and an idempotency key makes a retry replay the first result. Users, orders and disputes stay frozen. The state is in memory, per process, and resets to the seed on restart.
 
 ### `Python` — RAG Service (`python/rag`)
 - FastAPI service for ingestion and retrieval over the platform's policies and FAQ.
@@ -169,7 +169,7 @@ supportpilot/
 │   ├── Gateway/            # ASP.NET Core API
 │   ├── AgentWorker/        # RabbitMQ consumer + agent loop
 │   ├── McpServer/          # Marketplace tools over MCP
-│   ├── Marketplace/        # Sample marketplace backend (seeded, read-only)
+│   ├── Marketplace/        # Sample marketplace backend (seeded, in memory)
 │   └── Shared/             # Contracts, tenancy, telemetry
 ├── python/
 │   ├── rag/                # FastAPI ingestion + retrieval
@@ -304,7 +304,25 @@ SELECT decided_at, action, approver, key_name, amount, currency, resulting_statu
 FROM refund_decisions WHERE refund_request_id = '<id>' ORDER BY decided_at;
 ```
 
-**Rate limit.** Every `/refund-requests` endpoint shares one fixed window per API key: `Refunds:RateLimit:PermitLimit` requests (default `60`, 1-10000) per `Refunds:RateLimit:Window` (default `00:01:00`, at most one hour). Over the limit the Gateway answers `429` without touching the database. A request with no key, an invalid key or the wrong role gets `401` or `403` first and uses up no key's budget. An authenticated request without a key name, which the Gateway never produces, always gets `429` (fail closed) instead of sharing an unnamed budget. The windows are kept in memory per Gateway instance. **Approval records the decision only**: the sample marketplace is read-only, so no money moves and the requester is not told yet. The Agent Worker creates the requests: each valid `issue_refund` proposal becomes a Pending request, and a second proposal for an order that already has one adds no row.
+**Rate limit.** Every `/refund-requests` endpoint shares one fixed window per API key: `Refunds:RateLimit:PermitLimit` requests (default `60`, 1-10000) per `Refunds:RateLimit:Window` (default `00:01:00`, at most one hour). Over the limit the Gateway answers `429` without touching the database. A request with no key, an invalid key or the wrong role gets `401` or `403` first and uses up no key's budget. An authenticated request without a key name, which the Gateway never produces, always gets `429` (fail closed) instead of sharing an unnamed budget. The windows are kept in memory per Gateway instance. The Agent Worker creates the requests: each valid `issue_refund` proposal becomes a Pending request, and a second proposal for an order that already has one adds no row.
+
+**Execution.** Approving a request does not move money by itself: a background poller in the Gateway executes Approved requests, exactly once each. A request goes `Pending` → `Approved` or `Rejected` (by approvers) → `Executed` or `Failed` (by the executor, once). Approving or rejecting an `Executed` or `Failed` request gets `409`. For each Approved request the executor locks its row (`SELECT ... FOR UPDATE SKIP LOCKED`, so two executors never run one request), asks the marketplace to refund the stored payments with the request id as the idempotency key, and then, in the same transaction, records the outcome on the request (`executed_at`, and a `failure_reason` code on a `Failed` request) and replaces the ticket's `answer` (and `answered_at`) with a fixed text:
+
+- `Executed`: "Your refund of 450.00 USD for order ord-1001 has been issued."
+- `Failed`: "Your refund for order ord-1001 could not be issued. A human support agent will follow up."
+
+The stored amount and payment ids are a snapshot from proposal time, so the marketplace re-checks everything against its live records in the same atomic step as the refund: the order exists in the tenant, the requester is its client, the order is `InProgress`, `Delivered` or `Disputed`, every payment belongs to the order and is still `Pending` or `OnHold`, every currency matches, and the payments' current amounts add up to the amount exactly. Any failed check refunds nothing and makes the request `Failed` with the matching code: `invalid_request`, `order_not_found`, `not_client`, `order_not_refundable`, `payment_not_refundable` (for example a payment released or refunded since the proposal), `amount_mismatch`, `currency_mismatch` or `idempotency_conflict`. There are no partial refunds: one ineligible payment fails the whole request. When the marketplace call throws or times out, nothing is recorded and the request stays `Approved`, so the next poll retries it (without a cap for now); when the Gateway crashes after the refund but before the commit, the retry replays the first refund through the same idempotency key instead of paying twice. Logs carry the request id, the tenant, the outcome and the failure code or exception type, never the reason or the amount.
+
+The `Refunds:Execution` settings are read at startup:
+
+| Setting | Default | Range |
+|---|---|---|
+| `Enabled` | `false` (`true` in `appsettings.Development.json`) | money moves only when an operator turns it on |
+| `PollInterval` | `00:00:10` | 1 second to 1 hour |
+| `BatchSize` | `20` | 1-100 requests per poll, oldest decision first, across all tenants |
+| `RequestTimeout` | `00:00:30` | more than zero, at most 5 minutes, per request |
+
+The Gateway refuses to start on a value out of range. **Sample-backend limitation:** the marketplace that executes refunds is the in-memory sample, one instance per process. The Gateway's refunds are not visible to the McpServer processes the Agent Worker starts per ticket (they still see the seed), and a Gateway restart resets every payment to the seed. A shared, persistent marketplace store is a later job.
 
 Submit a ticket, then poll it until it is answered:
 

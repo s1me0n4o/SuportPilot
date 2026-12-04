@@ -73,4 +73,58 @@ internal static class SeedJson
           ]
         }
         """;
+
+    /// <summary>
+    /// Refund cases. Tenant <c>r</c>: client <c>c1</c> (and <c>c2</c>), freelancer <c>f1</c>.
+    /// o-two (Delivered, 30 USD): p-a OnHold 10 USD, p-b Pending 20 USD.
+    /// o-released (Disputed, 40 USD): p-released, Released after the refund was proposed.
+    /// o-completed (Completed) and o-cancelled (Cancelled), each with a Pending payment.
+    /// o-mixed (InProgress, 50 EUR): p-mixed-usd, a Pending USD payment.
+    /// Tenant <c>s</c> has an order with the same id o-two for its own client.
+    /// </summary>
+    public const string Refunds = """
+        {
+          "tenants": [
+            {
+              "tenantId": "r",
+              "users": [
+                { "id": "c1", "displayName": "Client A", "role": "Client", "country": "IE", "joinedAt": "2025-01-01T00:00:00Z" },
+                { "id": "c2", "displayName": "Client B", "role": "Client", "country": "IE", "joinedAt": "2025-01-01T00:00:00Z" },
+                { "id": "f1", "displayName": "Freelancer A", "role": "Freelancer", "country": "FR", "joinedAt": "2025-01-01T00:00:00Z" }
+              ],
+              "orders": [
+                { "id": "o-two", "clientId": "c1", "freelancerId": "f1", "title": "Two payments", "amount": 30, "currency": "USD", "status": "Delivered", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z", "deliveredAt": "2026-01-19T00:00:00Z" },
+                { "id": "o-released", "clientId": "c1", "freelancerId": "f1", "title": "Released", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
+                { "id": "o-completed", "clientId": "c1", "freelancerId": "f1", "title": "Completed", "amount": 5, "currency": "USD", "status": "Completed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
+                { "id": "o-cancelled", "clientId": "c1", "freelancerId": "f1", "title": "Cancelled", "amount": 6, "currency": "USD", "status": "Cancelled", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
+                { "id": "o-mixed", "clientId": "c1", "freelancerId": "f1", "title": "Mixed currency", "amount": 50, "currency": "EUR", "status": "InProgress", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" }
+              ],
+              "payments": [
+                { "id": "p-a", "orderId": "o-two", "amount": 10, "currency": "USD", "status": "OnHold", "createdAt": "2026-01-10T00:00:00Z", "holdReason": "Review window", "expectedReleaseAt": "2026-01-25T00:00:00Z" },
+                { "id": "p-b", "orderId": "o-two", "amount": 20, "currency": "USD", "status": "Pending", "createdAt": "2026-01-11T00:00:00Z" },
+                { "id": "p-released", "orderId": "o-released", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
+                { "id": "p-completed", "orderId": "o-completed", "amount": 5, "currency": "USD", "status": "Pending", "createdAt": "2026-01-10T00:00:00Z" },
+                { "id": "p-cancelled", "orderId": "o-cancelled", "amount": 6, "currency": "USD", "status": "Pending", "createdAt": "2026-01-10T00:00:00Z" },
+                { "id": "p-mixed-usd", "orderId": "o-mixed", "amount": 50, "currency": "USD", "status": "Pending", "createdAt": "2026-01-10T00:00:00Z" }
+              ],
+              "disputes": []
+            },
+            {
+              "tenantId": "s",
+              "users": [
+                { "id": "c1", "displayName": "Client S", "role": "Client", "country": "DE", "joinedAt": "2025-01-01T00:00:00Z" },
+                { "id": "f1", "displayName": "Freelancer S", "role": "Freelancer", "country": "DE", "joinedAt": "2025-01-01T00:00:00Z" }
+              ],
+              "orders": [
+                { "id": "o-two", "clientId": "c1", "freelancerId": "f1", "title": "Same id", "amount": 30, "currency": "USD", "status": "Delivered", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" }
+              ],
+              "payments": [
+                { "id": "p-a", "orderId": "o-two", "amount": 10, "currency": "USD", "status": "Pending", "createdAt": "2026-01-10T00:00:00Z" },
+                { "id": "p-b", "orderId": "o-two", "amount": 20, "currency": "USD", "status": "Pending", "createdAt": "2026-01-11T00:00:00Z" }
+              ],
+              "disputes": []
+            }
+          ]
+        }
+        """;
 }

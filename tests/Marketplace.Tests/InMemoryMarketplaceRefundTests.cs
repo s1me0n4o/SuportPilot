@@ -1,0 +1,375 @@
+namespace SupportPilot.Marketplace.Tests;
+
+public class InMemoryMarketplaceRefundTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly string[] SeedTenants = ["acme", "globex"];
+
+    // ord-1001 of acme: usr-1001 is the client, pay-1001 is OnHold, 450.00 USD.
+    private static PaymentRefund Acme(
+        string key = "key-1",
+        string tenantId = "acme",
+        string orderId = "ord-1001",
+        string requesterId = "usr-1001",
+        string[]? paymentIds = null,
+        decimal amount = 450.00m,
+        string currency = "USD") =>
+        new(tenantId, key, orderId, requesterId, paymentIds ?? ["pay-1001"], amount, currency);
+
+    [Fact]
+    public async Task Refund_EligiblePayment_MarksRefunded()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var before = await marketplace.GetPaymentAsync("acme", "pay-1001", Ct);
+        var orderBefore = await marketplace.GetOrderAsync("acme", "ord-1001", Ct);
+
+        var result = await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        var refunded = Assert.IsType<PaymentRefundResult.Refunded>(result);
+        Assert.Equal(["pay-1001"], refunded.PaymentIds);
+        Assert.Equal(450.00m, refunded.Amount);
+        Assert.Equal("USD", refunded.Currency);
+        Assert.False(refunded.Replayed);
+
+        var after = await marketplace.GetPaymentAsync("acme", "pay-1001", Ct);
+        Assert.Equal(
+            before! with { Status = PaymentStatus.Refunded, HoldReason = null, ExpectedReleaseAt = null, ReleasedAt = null },
+            after);
+        Assert.Equal(PaymentStatus.Refunded, Assert.Single(await marketplace.GetOrderPaymentsAsync("acme", "ord-1001", Ct)).Status);
+
+        // The order record does not change, and the other tenant's pay-1001 is untouched.
+        Assert.Equal(orderBefore, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+        Assert.Equal(PaymentStatus.Released, (await marketplace.GetPaymentAsync("globex", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_SeveralPayments_RefundsAllWithSummedAmount()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+
+        var result = await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("r", "k", "o-two", "c1", ["p-b", "p-a"], 30m, "USD"), Ct);
+
+        var refunded = Assert.IsType<PaymentRefundResult.Refunded>(result);
+        Assert.Equal(["p-b", "p-a"], refunded.PaymentIds);
+        Assert.All(await marketplace.GetOrderPaymentsAsync("r", "o-two", Ct), payment =>
+        {
+            Assert.Equal(PaymentStatus.Refunded, payment.Status);
+            Assert.Null(payment.HoldReason);
+            Assert.Null(payment.ExpectedReleaseAt);
+        });
+
+        // Tenant s has the same order and payment ids; its payments are not touched.
+        Assert.All(await marketplace.GetOrderPaymentsAsync("s", "o-two", Ct), payment => Assert.Equal(PaymentStatus.Pending, payment.Status));
+    }
+
+    [Fact]
+    public async Task Refund_SameKey_Replays()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refunded(["pay-1001"], 450.00m, "USD", Replayed: true), result, RefundedComparer);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    [Theory]
+    [MemberData(nameof(DifferentPayloads))]
+    public async Task Refund_SameKeyDifferentPayload_Conflict(PaymentRefund different)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(different, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.IdempotencyConflict), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    public static TheoryData<PaymentRefund> DifferentPayloads() => new()
+    {
+        Acme(orderId: "ord-1004"),
+        Acme(requesterId: "usr-1002"),
+        Acme(paymentIds: ["pay-1004"]),
+        Acme(amount: 450.01m),
+        Acme(currency: "EUR"),
+    };
+
+    [Fact]
+    public async Task Refund_SameKeyInAnotherTenant_IsIndependent()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        // globex ord-1002: usr-1002 is the client, pay-1002 is OnHold, 950 USD.
+        var result = await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("globex", "key-1", "ord-1002", "usr-1002", ["pay-1002"], 950m, "USD"), Ct);
+
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(result).Replayed);
+        Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("globex", "pay-1002", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_RefusedThenEligible_RetryWithSameKeyChecksAgain()
+    {
+        // Refusals are not remembered: the same key with a corrected payload is not a conflict.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        var refused = await marketplace.RefundPaymentsAsync(Acme(amount: 1m), Ct);
+        var retried = await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.AmountMismatch), refused);
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(retried).Replayed);
+    }
+
+    [Fact]
+    public async Task Refund_AlreadyRefunded_Refused()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(Acme(key: "first"), Ct);
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var second = await marketplace.RefundPaymentsAsync(Acme(key: "second"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), second);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    [Fact]
+    public async Task Refund_SeededRefundedPayment_Refused()
+    {
+        // acme ord-1005 is Cancelled and its pay-1005 already Refunded; the order check comes first.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        var result = await marketplace.RefundPaymentsAsync(Acme(orderId: "ord-1005", paymentIds: ["pay-1005"], amount: 150m), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), result);
+    }
+
+    [Fact]
+    public async Task Refund_ReleasedPayment_Refused()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        var snapshot = await SnapshotAsync(marketplace, "r", "s");
+
+        var result = await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("r", "k", "o-released", "c1", ["p-released"], 40m, "USD"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace, "r", "s"));
+    }
+
+    [Theory]
+    [InlineData("o-completed", "p-completed", 5)]
+    [InlineData("o-cancelled", "p-cancelled", 6)]
+    public async Task Refund_OrderNotRefundable_Refused(string orderId, string paymentId, decimal amount)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        var snapshot = await SnapshotAsync(marketplace, "r", "s");
+
+        var result = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k", orderId, "c1", [paymentId], amount, "USD"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace, "r", "s"));
+    }
+
+    [Fact]
+    public async Task Refund_PaymentCurrencyDiffersFromOrder_CurrencyMismatch()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+
+        // The order is in EUR and its payment in USD: neither currency matches both.
+        var asUsd = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-mixed", "c1", ["p-mixed-usd"], 50m, "USD"), Ct);
+        var asEur = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-mixed", "c1", ["p-mixed-usd"], 50m, "EUR"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.CurrencyMismatch), asUsd);
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.CurrencyMismatch), asEur);
+        Assert.Equal(PaymentStatus.Pending, (await marketplace.GetPaymentAsync("r", "p-mixed-usd", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_OnePaymentIneligible_RefusesWholeRequest()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        var snapshot = await SnapshotAsync(marketplace, "r", "s");
+
+        var result = await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("r", "k", "o-two", "c1", ["p-a", "p-released"], 50m, "USD"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace, "r", "s"));
+    }
+
+    [Theory]
+    [MemberData(nameof(IneligibleRefunds))]
+    public async Task Refund_Ineligible_RefusedWithoutChange(PaymentRefund refund, PaymentRefundRefusal expected)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(refund, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(expected), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    public static TheoryData<PaymentRefund, PaymentRefundRefusal> IneligibleRefunds() => new()
+    {
+        { Acme(amount: 400.00m), PaymentRefundRefusal.AmountMismatch },
+        { Acme(amount: 450.001m), PaymentRefundRefusal.AmountMismatch },
+        { Acme(currency: "EUR"), PaymentRefundRefusal.CurrencyMismatch },
+        // pay-1003 belongs to ord-1003.
+        { Acme(paymentIds: ["pay-1003"], amount: 300m), PaymentRefundRefusal.PaymentNotRefundable },
+        { Acme(paymentIds: ["pay-9999"]), PaymentRefundRefusal.PaymentNotRefundable },
+        // usr-2001 is the freelancer of ord-1001; usr-1002 is another client.
+        { Acme(requesterId: "usr-2001"), PaymentRefundRefusal.NotClient },
+        { Acme(requesterId: "usr-1002"), PaymentRefundRefusal.NotClient },
+        { Acme(orderId: "ord-9999"), PaymentRefundRefusal.OrderNotFound },
+        // ord-1006 exists only in globex.
+        { Acme(orderId: "ord-1006", paymentIds: ["pay-1006"], amount: 220m), PaymentRefundRefusal.OrderNotFound },
+        { Acme(tenantId: "initech"), PaymentRefundRefusal.OrderNotFound },
+        { Acme(tenantId: "ACME"), PaymentRefundRefusal.OrderNotFound },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidRequests))]
+    public async Task Refund_InvalidInput_RefusedAsInvalidRequest(PaymentRefund refund)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(refund, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.InvalidRequest), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    public static TheoryData<PaymentRefund> InvalidRequests() => new()
+    {
+        Acme(paymentIds: []),
+        Acme(paymentIds: ["pay-1001", "pay-1001"]),
+        Acme(paymentIds: ["pay-1001", " "]),
+        Acme(paymentIds: [""]),
+        Acme(amount: 0m),
+        Acme(amount: -450m),
+        Acme(currency: "usd"),
+        Acme(currency: "US"),
+        Acme(currency: "USDX"),
+        Acme(currency: "USD\n"),
+        Acme(currency: ""),
+        Acme() with { PaymentIds = null! },
+        Acme() with { Currency = null! },
+    };
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task Refund_InvalidInput_BlankIdentifierThrows(string? blank)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        foreach (var refund in new[]
+        {
+            Acme() with { TenantId = blank! },
+            Acme() with { IdempotencyKey = blank! },
+            Acme() with { OrderId = blank! },
+            Acme() with { RequesterId = blank! },
+        })
+        {
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => marketplace.RefundPaymentsAsync(refund, Ct));
+        }
+
+        Assert.Equal(PaymentStatus.OnHold, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_InvalidInput_NullRefundThrows()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => marketplace.RefundPaymentsAsync(null!, Ct));
+    }
+
+    [Fact]
+    public async Task Refund_InvalidInput_CancelledTokenThrowsWithoutChange()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => marketplace.RefundPaymentsAsync(Acme(), new CancellationToken(canceled: true)));
+
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        // Nothing was remembered either: the key still refunds for real.
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(), Ct)).Replayed);
+    }
+
+    [Fact]
+    public async Task Refund_ConcurrentDifferentKeys_ExactlyOneSucceeds()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        using var start = new ManualResetEventSlim();
+
+        var calls = Enumerable.Range(0, 50)
+            .Select(index => Task.Run(() =>
+            {
+                start.Wait(Ct);
+                return marketplace.RefundPaymentsAsync(Acme(key: $"key-{index}"), Ct);
+            }, Ct))
+            .ToArray();
+        start.Set();
+        var results = await Task.WhenAll(calls);
+
+        Assert.Single(results, result => result is PaymentRefundResult.Refunded);
+        Assert.Equal(49, results.Count(result => result == new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable)));
+        Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_ConcurrentSameKey_OneRefundOthersReplay()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 20)
+            .Select(_ => Task.Run(() => marketplace.RefundPaymentsAsync(Acme(), Ct), Ct)));
+
+        var refunded = results.Select(result => Assert.IsType<PaymentRefundResult.Refunded>(result)).ToArray();
+        Assert.Single(refunded, result => !result.Replayed);
+    }
+
+    [Fact]
+    public void Eligibility_MatchesIssueRefundRules()
+    {
+        Assert.Equal([OrderStatus.InProgress, OrderStatus.Delivered, OrderStatus.Disputed], RefundEligibility.OrderStatuses);
+        Assert.Equal([PaymentStatus.Pending, PaymentStatus.OnHold], RefundEligibility.PaymentStatuses);
+    }
+
+    private static readonly IEqualityComparer<PaymentRefundResult> RefundedComparer = EqualityComparer<PaymentRefundResult>.Create(
+        (left, right) => left is PaymentRefundResult.Refunded l && right is PaymentRefundResult.Refunded r
+            && l.PaymentIds.SequenceEqual(r.PaymentIds) && l.Amount == r.Amount && l.Currency == r.Currency && l.Replayed == r.Replayed);
+
+    /// <summary>Every payment of the given tenants (the embedded seed's by default), in a comparable form.</summary>
+    private static async Task<List<Payment?>> SnapshotAsync(InMemoryMarketplace marketplace, params string[] tenants)
+    {
+        var snapshot = new List<Payment?>();
+        foreach (var tenant in tenants.Length == 0 ? SeedTenants : tenants)
+        {
+            for (var number = 1001; number <= 1006; number++)
+            {
+                snapshot.Add(await marketplace.GetPaymentAsync(tenant, $"pay-{number}", Ct));
+            }
+
+            foreach (var id in new[] { "p-a", "p-b", "p-released", "p-completed", "p-cancelled", "p-mixed-usd" })
+            {
+                snapshot.Add(await marketplace.GetPaymentAsync(tenant, id, Ct));
+            }
+        }
+
+        return snapshot;
+    }
+}

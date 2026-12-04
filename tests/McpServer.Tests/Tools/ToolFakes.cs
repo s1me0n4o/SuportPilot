@@ -15,7 +15,7 @@ internal sealed class FakeMarketplaceReader : IMarketplaceReader
 
     public FakeMarketplaceReader(IMarketplaceReader? inner = null)
     {
-        _inner = inner ?? new InMemoryMarketplaceReader(MarketplaceSeed.LoadEmbedded());
+        _inner = inner ?? new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
     }
 
     public ConcurrentQueue<string> Calls { get; } = new();
