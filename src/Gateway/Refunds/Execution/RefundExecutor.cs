@@ -1,4 +1,3 @@
-using System.Globalization;
 using Microsoft.Extensions.Options;
 using SupportPilot.Marketplace;
 using SupportPilot.Shared.Refunds;
@@ -7,17 +6,26 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 
 public interface IRefundExecutor
 {
-    /// <summary>Executes one Approved refund request once; see <see cref="RefundExecutor"/>.</summary>
-    Task<RefundExecutionStoreResult> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken);
+    /// <summary>Claims and executes one Approved refund request once; see <see cref="RefundExecutor"/>.</summary>
+    Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken);
 }
 
 /// <summary>
-/// Executes one Approved refund request exactly once. Under the store's row lock it asks the marketplace to refund the
-/// stored payments, with the request id as the idempotency key, and records <see cref="RefundRequestStatus.Executed"/>
-/// or <see cref="RefundRequestStatus.Failed"/> (with the refusal's code) and a fixed ticket answer. The stored amount
-/// and payment ids are only a snapshot: the marketplace re-checks them against the live records. When the backend call
-/// throws or the request runs past <see cref="RefundExecutionOptions.RequestTimeout"/>, nothing is recorded, the request
-/// stays Approved and the exception propagates; a later run replays the backend's result through the same key.
+/// The outcome of one <see cref="IRefundExecutor.ExecuteAsync"/>: the claim, and the execution when the claim was
+/// <see cref="RefundClaimResult.Claimed"/> (null otherwise).
+/// </summary>
+public sealed record RefundExecutionOutcome(RefundClaimResult Claim, RefundExecutionStoreResult? Execution = null);
+
+/// <summary>
+/// Executes one Approved refund request exactly once. It first claims an attempt (counted and committed before the
+/// backend call; a request with <see cref="RefundRetryOptions.MaxAttempts"/> attempts is dead-lettered instead). Then,
+/// under the store's row lock, it asks the marketplace to refund the stored payments, with the request id as the
+/// idempotency key, and records <see cref="RefundRequestStatus.Executed"/> or <see cref="RefundRequestStatus.Failed"/>
+/// (with the refusal's code), the backend's result and a fixed ticket answer from <see cref="RefundExecutionAnswers"/>.
+/// The stored amount and payment ids are only a snapshot: the marketplace re-checks them against the live records. When
+/// the backend call throws or the request runs past <see cref="RefundExecutionOptions.RequestTimeout"/>, nothing is
+/// recorded, the request stays Approved with its attempt counted and the exception propagates; a later attempt, after
+/// the backoff, replays the backend's result through the same key.
 /// </summary>
 public sealed partial class RefundExecutor : IRefundExecutor
 {
@@ -25,6 +33,7 @@ public sealed partial class RefundExecutor : IRefundExecutor
     private readonly IMarketplaceRefundWriter _writer;
     private readonly TimeProvider _timeProvider;
     private readonly RefundExecutionOptions _options;
+    private readonly RefundRetryPolicy _policy;
     private readonly ILogger<RefundExecutor> _logger;
 
     public RefundExecutor(
@@ -38,32 +47,38 @@ public sealed partial class RefundExecutor : IRefundExecutor
         _writer = writer;
         _timeProvider = timeProvider;
         _options = options.Value.Execution;
+        _policy = RefundRetryPolicy.From(_options.RetryPolicy);
         _logger = logger;
     }
 
-    public static string ExecutedAnswer(decimal amount, string currency, string orderId) => string.Create(
-        CultureInfo.InvariantCulture, $"Your refund of {amount:0.00} {currency} for order {orderId} has been issued.");
+    public static string ExecutedAnswer(decimal amount, string currency, string orderId) =>
+        RefundExecutionAnswers.Executed(amount, currency, orderId);
 
-    public static string FailedAnswer(string orderId) =>
-        $"Your refund for order {orderId} could not be issued. A human support agent will follow up.";
+    public static string FailedAnswer(string orderId) => RefundExecutionAnswers.Failed(orderId);
 
-    public async Task<RefundExecutionStoreResult> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+    public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
 
+        // One timeout covers the claim, the backend call and the commit.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_options.RequestTimeout);
 
         string? failureCode = null;
-        RefundExecutionStoreResult result;
+        RefundClaimResult claim;
+        RefundExecutionStoreResult? execution = null;
         try
         {
-            result = await _store.ExecuteAsync(id, tenantId, async (refund, token) =>
+            claim = await _store.ClaimAsync(id, tenantId, _timeProvider.GetUtcNow(), _policy, timeout.Token);
+            if (claim is RefundClaimResult.Claimed claimed)
             {
-                var record = await RefundAsync(refund, token);
-                failureCode = record.FailureCode;
-                return record;
-            }, timeout.Token);
+                execution = await _store.ExecuteAsync(id, tenantId, claimed.Attempt, async (refund, token) =>
+                {
+                    var record = await RefundAsync(refund, token);
+                    failureCode = record.FailureCode;
+                    return record;
+                }, timeout.Token);
+            }
         }
         catch (OperationCanceledException exception) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -76,10 +91,44 @@ public sealed partial class RefundExecutor : IRefundExecutor
             throw;
         }
 
-        switch (result)
+        switch (claim)
+        {
+            case RefundClaimResult.Claimed:
+                LogExecution(id, tenantId, execution!, failureCode);
+                break;
+            case RefundClaimResult.DeadLettered deadLettered:
+                LogDeadLettered(_logger, id, tenantId, deadLettered.Attempts);
+                if (!deadLettered.TicketUpdated)
+                {
+                    LogTicketNotUpdated(_logger, id, tenantId, deadLettered.TicketId);
+                }
+
+                break;
+            case RefundClaimResult.NotDue:
+                LogNotDue(_logger, id, tenantId);
+                break;
+            case RefundClaimResult.NotApproved notApproved:
+                LogNotApproved(_logger, id, tenantId, notApproved.Current);
+                break;
+            default:
+                LogSkipped(_logger, id, tenantId);
+                break;
+        }
+
+        return new RefundExecutionOutcome(claim, execution);
+    }
+
+    private void LogExecution(Guid id, string tenantId, RefundExecutionStoreResult execution, string? failureCode)
+    {
+        switch (execution)
         {
             case RefundExecutionStoreResult.Recorded recorded:
                 LogRecorded(_logger, id, tenantId, recorded.Status, failureCode ?? "none");
+                if (!recorded.TicketUpdated)
+                {
+                    LogTicketNotUpdated(_logger, id, tenantId, recorded.TicketId);
+                }
+
                 break;
             case RefundExecutionStoreResult.NotApproved notApproved:
                 LogNotApproved(_logger, id, tenantId, notApproved.Current);
@@ -88,8 +137,6 @@ public sealed partial class RefundExecutor : IRefundExecutor
                 LogSkipped(_logger, id, tenantId);
                 break;
         }
-
-        return result;
     }
 
     private async Task<RefundExecutionRecord> RefundAsync(ApprovedRefund refund, CancellationToken cancellationToken)
@@ -110,17 +157,34 @@ public sealed partial class RefundExecutor : IRefundExecutor
         return result switch
         {
             PaymentRefundResult.Refunded refunded => new RefundExecutionRecord(
-                RefundRequestStatus.Executed, null, executedAt, ExecutedAnswer(refunded.Amount, refunded.Currency, refund.OrderId)),
+                RefundRequestStatus.Executed,
+                refunded.Replayed ? RefundBackendResult.Replayed : RefundBackendResult.Refunded,
+                null,
+                executedAt,
+                RefundExecutionAnswers.Executed(refunded.Amount, refunded.Currency, refund.OrderId)),
             PaymentRefundResult.Refused refused => new RefundExecutionRecord(
-                RefundRequestStatus.Failed, RefundFailureCodes.For(refused.Reason), executedAt, FailedAnswer(refund.OrderId)),
+                RefundRequestStatus.Failed,
+                RefundBackendResult.Refused,
+                RefundFailureCodes.For(refused.Reason),
+                executedAt,
+                RefundExecutionAnswers.ForRefusal(refused.Reason, refund.OrderId)),
             _ => throw new InvalidOperationException("The marketplace returned an unknown refund result."),
         };
     }
 
-    // Logs the request id, the tenant, the outcome and the failure code or exception type only: never the reason, the
-    // amount or an exception message.
+    // Logs the request id, the tenant, the ticket id, the outcome and the failure code or exception type only: never the
+    // reason, the amount, the answer or an exception message.
     [LoggerMessage(Level = LogLevel.Information, Message = "Refund request {RequestId} for tenant {TenantId}: executed, now {Status} (failure code {FailureCode}).")]
     private static partial void LogRecorded(ILogger logger, Guid requestId, string tenantId, RefundRequestStatus status, string failureCode);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId}: dead-lettered after {Attempts} attempts without a recorded result; a human must check the backend.")]
+    private static partial void LogDeadLettered(ILogger logger, Guid requestId, string tenantId, int attempts);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId}: the outcome is recorded but ticket {TicketId} was not updated (no matching ticket row).")]
+    private static partial void LogTicketNotUpdated(ILogger logger, Guid requestId, string tenantId, Guid ticketId);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Refund request {RequestId} for tenant {TenantId}: not executed, it is not due yet (not_due).")]
+    private static partial void LogNotDue(ILogger logger, Guid requestId, string tenantId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Refund request {RequestId} for tenant {TenantId}: not executed, it is {Status} (not_approved).")]
     private static partial void LogNotApproved(ILogger logger, Guid requestId, string tenantId, RefundRequestStatus status);

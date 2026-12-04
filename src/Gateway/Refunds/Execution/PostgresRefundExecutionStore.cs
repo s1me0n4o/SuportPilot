@@ -5,30 +5,39 @@ using SupportPilot.Shared.Refunds;
 namespace SupportPilot.Gateway.Refunds.Execution;
 
 /// <summary>
-/// Executes Approved refund requests in PostgreSQL with parameterized SQL, over the <c>refund_requests</c> and
-/// <c>tickets</c> tables of the <c>SupportPilot.Database</c> migrations; this store never creates schema.
+/// Executes Approved refund requests in PostgreSQL with parameterized SQL, over the <c>refund_requests</c>,
+/// <c>refund_executions</c> and <c>tickets</c> tables of the <c>SupportPilot.Database</c> migrations; this store never
+/// creates schema.
 /// </summary>
 /// <remarks>
-/// The row lock is held during the backend call on purpose: two executors never run one request at the same time, and
-/// a crash before the commit leaves the row Approved, so the next run replays the backend's result through its
-/// idempotency key instead of refunding again.
+/// An attempt is claimed and committed first (<see cref="ClaimAsync"/>), so a crash or a timeout during the backend call
+/// still counts towards <see cref="RefundRetryPolicy.MaxAttempts"/>. The row lock of <see cref="ExecuteAsync"/> is then
+/// held during the backend call on purpose: two executors never run one request at the same time, and a crash before
+/// the commit leaves the row Approved, so the next attempt replays the backend's result through its idempotency key
+/// instead of refunding again. The tenant and the ticket always come from the locked row, never from the callback.
 /// </remarks>
 public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
 {
-    private const string ListApprovedSql = """
+    private const string ListDueSql = """
         SELECT id, tenant_id
         FROM refund_requests
-        WHERE status = 'Approved'
-        ORDER BY decided_at, id
-        LIMIT $1
+        WHERE status = 'Approved' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+        ORDER BY last_attempt_at NULLS FIRST, decided_at, id
+        LIMIT $2
         """;
 
     // SKIP LOCKED: a row another executor holds is skipped rather than waited for.
     private const string SelectForUpdateSql = """
-        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status
+        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at
         FROM refund_requests
         WHERE id = $1 AND tenant_id = $2
         FOR UPDATE SKIP LOCKED
+        """;
+
+    private const string ClaimSql = """
+        UPDATE refund_requests
+        SET attempt_count = $3, last_attempt_at = $4, next_attempt_at = $5
+        WHERE id = $1 AND tenant_id = $2 AND status = 'Approved'
         """;
 
     private const string UpdateRequestSql = """
@@ -43,6 +52,12 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         WHERE id = $1 AND tenant_id = $2
         """;
 
+    private const string InsertExecutionSql = """
+        INSERT INTO refund_executions
+            (id, tenant_id, refund_request_id, actor, attempt, recorded_at, outcome, backend_result, failure_code, amount, currency)
+        VALUES ($1, $2, $3, 'executor', $4, $5, $6, $7, $8, $9, $10)
+        """;
+
     private readonly NpgsqlDataSource _dataSource;
 
     public PostgresRefundExecutionStore(NpgsqlDataSource dataSource)
@@ -50,11 +65,12 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         _dataSource = dataSource;
     }
 
-    public async Task<IReadOnlyList<ApprovedRefundKey>> ListApprovedAsync(int limit, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<ApprovedRefundKey>> ListDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
 
-        await using var command = _dataSource.CreateCommand(ListApprovedSql);
+        await using var command = _dataSource.CreateCommand(ListDueSql);
+        command.Parameters.Add(Timestamp(now));
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = limit, NpgsqlDbType = NpgsqlDbType.Integer });
 
         var keys = new List<ApprovedRefundKey>();
@@ -67,79 +83,202 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         return keys;
     }
 
+    public async Task<RefundClaimResult> ClaimAsync(
+        Guid id,
+        string tenantId,
+        DateTimeOffset now,
+        RefundRetryPolicy policy,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
+        ArgumentNullException.ThrowIfNull(policy);
+
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        // Disposing the transaction without a commit rolls it back: every early return and every failure writes nothing.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var row = await SelectForUpdateAsync(connection, transaction, id, tenantId, cancellationToken);
+        if (row is null)
+        {
+            return new RefundClaimResult.Skipped();
+        }
+
+        if (row.Status != RefundRequestStatus.Approved)
+        {
+            return new RefundClaimResult.NotApproved(row.Status);
+        }
+
+        if (row.NextAttemptAt is { } nextAttemptAt && nextAttemptAt > now)
+        {
+            return new RefundClaimResult.NotDue();
+        }
+
+        if (row.AttemptCount >= policy.MaxAttempts)
+        {
+            await UpdateRequestAsync(connection, transaction, id, tenantId, RefundRequestStatus.DeadLettered, now, null, cancellationToken);
+            var deadLetterUpdated = await UpdateTicketAsync(
+                connection, transaction, row.Refund, RefundExecutionAnswers.DeadLettered, now, cancellationToken);
+            await InsertExecutionAsync(
+                connection, transaction, row.Refund, row.AttemptCount, now, RefundRequestStatus.DeadLettered, null, null, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return new RefundClaimResult.DeadLettered(row.Refund.TicketId, deadLetterUpdated, row.AttemptCount);
+        }
+
+        var attempt = row.AttemptCount + 1;
+        await using (var claim = new NpgsqlCommand(ClaimSql, connection, transaction))
+        {
+            AddIdAndTenant(claim, id, tenantId);
+            claim.Parameters.Add(new NpgsqlParameter<int> { TypedValue = attempt, NpgsqlDbType = NpgsqlDbType.Integer });
+            claim.Parameters.Add(Timestamp(now));
+            claim.Parameters.Add(Timestamp(policy.NextAttemptAt(now, attempt)));
+            // The row is locked and was Approved, so the update always changes it.
+            if (await claim.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                throw new InvalidOperationException("The locked Approved refund request was not claimed.");
+            }
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return new RefundClaimResult.Claimed(attempt);
+    }
+
     public async Task<RefundExecutionStoreResult> ExecuteAsync(
         Guid id,
         string tenantId,
+        int attempt,
         Func<ApprovedRefund, CancellationToken, Task<RefundExecutionRecord>> execute,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
+        ArgumentOutOfRangeException.ThrowIfLessThan(attempt, 1);
         ArgumentNullException.ThrowIfNull(execute);
 
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
         // Disposing the transaction without a commit rolls it back: every early return and every failure writes nothing.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        ApprovedRefund refund;
-        RefundRequestStatus status;
-        await using (var select = new NpgsqlCommand(SelectForUpdateSql, connection, transaction))
+        var row = await SelectForUpdateAsync(connection, transaction, id, tenantId, cancellationToken);
+        if (row is null)
         {
-            AddIdAndTenant(select, id, tenantId);
-            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
-            {
-                return new RefundExecutionStoreResult.Skipped();
-            }
-
-            refund = new ApprovedRefund(
-                id,
-                tenantId,
-                reader.GetGuid(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetFieldValue<string[]>(3),
-                reader.GetDecimal(4),
-                reader.GetString(5));
-            status = RefundRequestStatusText.Parse(reader.GetString(6));
+            return new RefundExecutionStoreResult.Skipped();
         }
 
-        if (status != RefundRequestStatus.Approved)
+        if (row.Status != RefundRequestStatus.Approved)
         {
-            return new RefundExecutionStoreResult.NotApproved(status);
+            return new RefundExecutionStoreResult.NotApproved(row.Status);
         }
 
-        var record = await execute(refund, cancellationToken);
+        // Another run claimed the request since this attempt was claimed: that run owns it now.
+        if (row.AttemptCount != attempt)
+        {
+            return new RefundExecutionStoreResult.Skipped();
+        }
+
+        var record = await execute(row.Refund, cancellationToken);
         ArgumentNullException.ThrowIfNull(record);
         record.Validate();
 
-        await using (var update = new NpgsqlCommand(UpdateRequestSql, connection, transaction))
-        {
-            AddIdAndTenant(update, id, tenantId);
-            update.Parameters.Add(Text(record.Status.ToString()));
-            update.Parameters.Add(Timestamp(record.ExecutedAt));
-            update.Parameters.Add(new NpgsqlParameter
-            {
-                Value = (object?)record.FailureCode ?? DBNull.Value,
-                NpgsqlDbType = NpgsqlDbType.Text,
-            });
-            // The row is locked and was Approved, so the update always changes it.
-            if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
-            {
-                throw new InvalidOperationException("The locked Approved refund request was not updated.");
-            }
-        }
-
-        // The ticket and its tenant come from the locked row, never from the callback.
-        await using (var ticket = new NpgsqlCommand(UpdateTicketSql, connection, transaction))
-        {
-            AddIdAndTenant(ticket, refund.TicketId, refund.TenantId);
-            ticket.Parameters.Add(Text(record.TicketAnswer));
-            ticket.Parameters.Add(Timestamp(record.ExecutedAt));
-            await ticket.ExecuteNonQueryAsync(cancellationToken);
-        }
+        await UpdateRequestAsync(
+            connection, transaction, id, tenantId, record.Status, record.ExecutedAt, record.FailureCode, cancellationToken);
+        var ticketUpdated = await UpdateTicketAsync(
+            connection, transaction, row.Refund, record.TicketAnswer, record.ExecutedAt, cancellationToken);
+        await InsertExecutionAsync(
+            connection, transaction, row.Refund, attempt, record.ExecutedAt, record.Status, record.BackendResult,
+            record.FailureCode, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
-        return new RefundExecutionStoreResult.Recorded(record.Status);
+        return new RefundExecutionStoreResult.Recorded(record.Status, row.Refund.TicketId, ticketUpdated);
+    }
+
+    private static async Task<LockedRequest?> SelectForUpdateAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, string tenantId, CancellationToken cancellationToken)
+    {
+        await using var select = new NpgsqlCommand(SelectForUpdateSql, connection, transaction);
+        AddIdAndTenant(select, id, tenantId);
+        await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        var refund = new ApprovedRefund(
+            id,
+            tenantId,
+            reader.GetGuid(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetFieldValue<string[]>(3),
+            reader.GetDecimal(4),
+            reader.GetString(5));
+        return new LockedRequest(
+            refund,
+            RefundRequestStatusText.Parse(reader.GetString(6)),
+            reader.GetInt32(7),
+            await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(8));
+    }
+
+    private static async Task UpdateRequestAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid id,
+        string tenantId,
+        RefundRequestStatus status,
+        DateTimeOffset executedAt,
+        string? failureCode,
+        CancellationToken cancellationToken)
+    {
+        await using var update = new NpgsqlCommand(UpdateRequestSql, connection, transaction);
+        AddIdAndTenant(update, id, tenantId);
+        update.Parameters.Add(Text(status.ToString()));
+        update.Parameters.Add(Timestamp(executedAt));
+        update.Parameters.Add(NullableText(failureCode));
+        // The row is locked and was Approved, so the update always changes it.
+        if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException("The locked Approved refund request was not updated.");
+        }
+    }
+
+    // The ticket and its tenant come from the locked row. Returns whether a ticket row was updated.
+    private static async Task<bool> UpdateTicketAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ApprovedRefund refund,
+        string answer,
+        DateTimeOffset answeredAt,
+        CancellationToken cancellationToken)
+    {
+        await using var ticket = new NpgsqlCommand(UpdateTicketSql, connection, transaction);
+        AddIdAndTenant(ticket, refund.TicketId, refund.TenantId);
+        ticket.Parameters.Add(Text(answer));
+        ticket.Parameters.Add(Timestamp(answeredAt));
+        return await ticket.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    // The tenant, the request, the amount and the currency come from the locked row.
+    private static async Task InsertExecutionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ApprovedRefund refund,
+        int attempt,
+        DateTimeOffset recordedAt,
+        RefundRequestStatus outcome,
+        RefundBackendResult? backendResult,
+        string? failureCode,
+        CancellationToken cancellationToken)
+    {
+        await using var insert = new NpgsqlCommand(InsertExecutionSql, connection, transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7(), NpgsqlDbType = NpgsqlDbType.Uuid });
+        insert.Parameters.Add(Text(refund.TenantId));
+        insert.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = refund.Id, NpgsqlDbType = NpgsqlDbType.Uuid });
+        insert.Parameters.Add(new NpgsqlParameter<int> { TypedValue = attempt, NpgsqlDbType = NpgsqlDbType.Integer });
+        insert.Parameters.Add(Timestamp(recordedAt));
+        insert.Parameters.Add(Text(outcome.ToString()));
+        insert.Parameters.Add(NullableText(backendResult is { } result ? RefundBackendResultText.For(result) : null));
+        insert.Parameters.Add(NullableText(failureCode));
+        insert.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = refund.Amount, NpgsqlDbType = NpgsqlDbType.Numeric });
+        insert.Parameters.Add(Text(refund.Currency));
+        await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static void AddIdAndTenant(NpgsqlCommand command, Guid id, string tenantId)
@@ -150,6 +289,12 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
 
     private static NpgsqlParameter<string> Text(string value) => new() { TypedValue = value, NpgsqlDbType = NpgsqlDbType.Text };
 
+    private static NpgsqlParameter NullableText(string? value) =>
+        new() { Value = (object?)value ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text };
+
     private static NpgsqlParameter<DateTimeOffset> Timestamp(DateTimeOffset value) =>
         new() { TypedValue = value.ToUniversalTime(), NpgsqlDbType = NpgsqlDbType.TimestampTz };
+
+    private sealed record LockedRequest(
+        ApprovedRefund Refund, RefundRequestStatus Status, int AttemptCount, DateTimeOffset? NextAttemptAt);
 }

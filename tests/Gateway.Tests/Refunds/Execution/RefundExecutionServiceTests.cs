@@ -16,6 +16,8 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 {
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(10);
 
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-04T10:15:00Z");
+
     private readonly GatewayAppFactory _factory;
 
     public RefundExecutionServiceTests(GatewayAppFactory factory)
@@ -118,10 +120,146 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         var executor = new RefundExecutor(
             store, marketplace, TimeProvider.System, options, LoggerFactory.Create(_ => { }).CreateLogger<RefundExecutor>());
 
-        await RunUntilAsync(store, executor, () => !store.Records.IsEmpty);
+        await RunUntilAsync(store, executor, () => !store.Records.IsEmpty, writer: marketplace);
 
         Assert.Equal(RefundRequestStatus.Executed, store.StatusOf(request.Id));
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Poll_FailingRequest_KeepsAttemptAndDoesNotBlockNewerRequest()
+    {
+        var clock = new FakeTimeProvider(Now);
+        var failing = Approved();
+        var newer = Approved();
+        var store = new FakeRefundExecutionStore().Add(failing).Add(newer);
+        var writer = new SharedWriter { FailingKeys = { failing.Id.ToString("N") } };
+        var executor = RealExecutor(store, writer, clock);
+        var logs = new CapturingLoggerProvider();
+        using var service = Service(store, executor, logs: logs, writer: writer, timeProvider: clock);
+
+        await service.StartAsync(Ct);
+        try
+        {
+            // The first poll tries the older request, which times out, and still executes the newer one.
+            await WaitUntilAsync(() => store.StatusOf(newer.Id) == RefundRequestStatus.Executed);
+            Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(failing.Id));
+            Assert.Equal((1, Now, Now.AddMinutes(1)), store.AttemptsOf(failing.Id));
+
+            // Until its backoff ends it is not listed, claimed or sent to the backend again.
+            var lists = store.ListCalls.Count;
+            await WaitUntilAsync(() => store.ListCalls.Count >= lists + 3);
+            Assert.Single(writer.Calls, call => call.IdempotencyKey == failing.Id.ToString("N"));
+            Assert.Single(store.ClaimCalls, call => call.Id == failing.Id);
+
+            // Once it is due, the next poll tries it again and counts attempt 2.
+            clock.Now = Now.AddMinutes(1);
+            await WaitUntilAsync(() => store.AttemptsOf(failing.Id).AttemptCount == 2);
+        }
+        finally
+        {
+            await service.StopAsync(Ct);
+        }
+
+        Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Equal(2, writer.Calls.Count(call => call.IdempotencyKey == failing.Id.ToString("N")));
+        Assert.Single(writer.Calls, call => call.IdempotencyKey == newer.Id.ToString("N"));
+        Assert.Contains($"Refund request {failing.Id} for tenant acme failed (System.TimeoutException)", logs.AllText);
+    }
+
+    [Fact]
+    public async Task FakeStore_ListDue_NeverAttemptedFirstThenLeastRecentlyAttempted()
+    {
+        var attemptedLater = Approved();
+        var neverFirst = Approved();
+        var attemptedEarlier = Approved();
+        var notDue = Approved();
+        var rejected = Approved();
+        var neverSecond = Approved();
+        var dueExactlyNow = Approved();
+        var store = new FakeRefundExecutionStore()
+            .Add(attemptedLater, attemptCount: 1, lastAttemptAt: Now.AddMinutes(-2), nextAttemptAt: Now.AddMinutes(-1))
+            .Add(neverFirst)
+            .Add(attemptedEarlier, attemptCount: 2, lastAttemptAt: Now.AddMinutes(-5), nextAttemptAt: Now.AddSeconds(-1))
+            .Add(notDue, attemptCount: 1, lastAttemptAt: Now.AddMinutes(-10), nextAttemptAt: Now.AddTicks(1))
+            .Add(rejected, RefundRequestStatus.Rejected)
+            .Add(neverSecond)
+            .Add(dueExactlyNow, attemptCount: 1, lastAttemptAt: Now.AddMinutes(-1), nextAttemptAt: Now);
+
+        Assert.Equal(
+            [neverFirst.Id, neverSecond.Id, attemptedEarlier.Id, attemptedLater.Id, dueExactlyNow.Id],
+            (await store.ListDueAsync(Now, 10, Ct)).Select(key => key.Id));
+        Assert.Equal([neverFirst.Id, neverSecond.Id], (await store.ListDueAsync(Now, 2, Ct)).Select(key => key.Id));
+    }
+
+    [Fact]
+    public async Task Poll_ProcessLocalWriter_HoldsLeaseBeforeEveryList()
+    {
+        var request = Approved();
+        var store = new FakeRefundExecutionStore().Add(request);
+        var lease = new FakeLease(store);
+        var executor = new FakeExecutor();
+
+        await RunUntilAsync(store, executor, () => store.ListCalls.Count >= 3, writer: new ProcessLocalWriter(), lease: lease);
+
+        // The first poll held the lease before it listed anything, and every list came after a hold.
+        Assert.Equal(0, lease.Calls.First());
+        Assert.True(lease.Calls.Count >= store.ListCalls.Count);
+        Assert.Equal(request.Id, executor.Calls.First().Id);
+    }
+
+    [Fact]
+    public async Task Poll_LeaseHeldByAnotherGateway_StopsWithCriticalAndExecutesNothing()
+    {
+        var store = new FakeRefundExecutionStore().Add(Approved());
+        var lease = new FakeLease(store, false);
+        var executor = new FakeExecutor();
+        var logs = new CapturingLoggerProvider();
+        using var service = Service(store, executor, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
+
+        await service.StartAsync(Ct);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!.WaitAsync(WaitLimit, Ct));
+        await service.StopAsync(Ct);
+
+        Assert.Contains("another Gateway instance", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(lease.Calls);
+        Assert.Empty(store.ListCalls);
+        Assert.Empty(store.ClaimCalls);
+        Assert.Empty(executor.Calls);
+        Assert.Contains(
+            "Critical: Another Gateway instance executes refunds against its own in-memory marketplace", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Poll_LeaseCheckThrows_SkipsThatPollAndRunsTheNext()
+    {
+        var request = Approved();
+        var store = new FakeRefundExecutionStore().Add(request);
+        var lease = new FakeLease(store, new InvalidOperationException("secret-detail"));
+        var executor = new FakeExecutor();
+        var logs = new CapturingLoggerProvider();
+
+        await RunUntilAsync(
+            store, executor, () => !executor.Calls.IsEmpty, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
+
+        // The second hold still saw no list call: the poll whose check threw listed nothing.
+        Assert.Equal([0, 0], lease.Calls.Take(2));
+        Assert.Equal(request.Id, executor.Calls.First().Id);
+        Assert.Contains("Error: The refund executor lease could not be checked (System.InvalidOperationException)", logs.AllText);
+        Assert.DoesNotContain("secret-detail", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Poll_SharedWriter_NeverAsksForTheLease()
+    {
+        var store = new FakeRefundExecutionStore().Add(Approved());
+        var lease = new FakeLease(store, false);
+        var executor = new FakeExecutor();
+
+        await RunUntilAsync(store, executor, () => store.ListCalls.Count >= 3, writer: new SharedWriter(), lease: lease);
+
+        Assert.Empty(lease.Calls);
+        Assert.NotEmpty(executor.Calls);
     }
 
     [Fact]
@@ -137,6 +275,10 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         Assert.Same(
             _factory.Services.GetRequiredService<IMarketplaceReader>(),
             _factory.Services.GetRequiredService<IMarketplaceRefundWriter>());
+        Assert.Same(
+            _factory.Services.GetRequiredService<IMarketplaceRefundWriter>(),
+            _factory.Services.GetRequiredService<IProcessLocalRefundWriter>());
+        Assert.IsType<PostgresRefundExecutorLease>(_factory.Services.GetRequiredService<IRefundExecutorLease>());
     }
 
     [Theory]
@@ -161,6 +303,9 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             services.Any(service => service.ServiceType == typeof(IHostedService) && service.ImplementationType == typeof(RefundExecutionService)));
         Assert.Contains(services, service => service.ServiceType == typeof(IRefundExecutor));
         Assert.Contains(services, service => service.ServiceType == typeof(IRefundExecutionStore));
+        Assert.Equal(
+            ServiceLifetime.Singleton,
+            Assert.Single(services, service => service.ServiceType == typeof(IRefundExecutorLease)).Lifetime);
     }
 
     [Fact]
@@ -197,7 +342,13 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     private static RefundExecutionService Service(
-        IRefundExecutionStore store, IRefundExecutor executor, int batchSize = 20, CapturingLoggerProvider? logs = null)
+        IRefundExecutionStore store,
+        IRefundExecutor executor,
+        int batchSize = 20,
+        CapturingLoggerProvider? logs = null,
+        IMarketplaceRefundWriter? writer = null,
+        IRefundExecutorLease? lease = null,
+        TimeProvider? timeProvider = null)
     {
         var loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -207,18 +358,24 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             }
         });
         return new RefundExecutionService(
-            store, executor, TimeProvider.System, Options(TimeSpan.FromMilliseconds(20), batchSize),
-            loggerFactory.CreateLogger<RefundExecutionService>());
+            store, executor, writer ?? new SharedWriter(), lease ?? new FakeLease(), timeProvider ?? TimeProvider.System,
+            Options(TimeSpan.FromMilliseconds(20), batchSize), loggerFactory.CreateLogger<RefundExecutionService>());
     }
+
+    private static RefundExecutor RealExecutor(IRefundExecutionStore store, IMarketplaceRefundWriter writer, TimeProvider clock) =>
+        new(store, writer, clock, Options(TimeSpan.FromMilliseconds(20), 20), LoggerFactory.Create(_ => { }).CreateLogger<RefundExecutor>());
 
     private static async Task RunUntilAsync(
         IRefundExecutionStore store,
         IRefundExecutor executor,
         Func<bool> condition,
         int batchSize = 20,
-        CapturingLoggerProvider? logs = null)
+        CapturingLoggerProvider? logs = null,
+        IMarketplaceRefundWriter? writer = null,
+        IRefundExecutorLease? lease = null,
+        TimeProvider? timeProvider = null)
     {
-        using var service = Service(store, executor, batchSize, logs);
+        using var service = Service(store, executor, batchSize, logs, writer, lease, timeProvider);
         await service.StartAsync(Ct);
         try
         {
@@ -253,7 +410,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 
         public bool ObservedCancellation { get; private set; }
 
-        public async Task<RefundExecutionStoreResult> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+        public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
         {
             Calls.Enqueue((id, tenantId));
             if (WaitUntilCancelled)
@@ -274,7 +431,54 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
                 throw failure;
             }
 
-            return new RefundExecutionStoreResult.Skipped();
+            return new RefundExecutionOutcome(new RefundClaimResult.Skipped());
         }
+    }
+
+    /// <summary>Answers each <see cref="TryHoldAsync"/> with the next queued result (true once they run out), or throws it.</summary>
+    private sealed class FakeLease(FakeRefundExecutionStore? store = null, params object[] results) : IRefundExecutorLease
+    {
+        public ConcurrentQueue<object> Results { get; } = new(results);
+
+        /// <summary>For each call, how many list calls the store had seen before it.</summary>
+        public ConcurrentQueue<int> Calls { get; } = new();
+
+        public Task<bool> TryHoldAsync(CancellationToken cancellationToken)
+        {
+            Calls.Enqueue(store?.ListCalls.Count ?? 0);
+            if (!Results.TryDequeue(out var result))
+            {
+                return Task.FromResult(true);
+            }
+
+            return result is Exception exception ? Task.FromException<bool>(exception) : Task.FromResult((bool)result);
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>A writer whose idempotency records are shared between processes: the lease is not needed.</summary>
+    private class SharedWriter : IMarketplaceRefundWriter
+    {
+        public ConcurrentQueue<PaymentRefund> Calls { get; } = new();
+
+        public HashSet<string> FailingKeys { get; } = new();
+
+        public Task<PaymentRefundResult> RefundPaymentsAsync(PaymentRefund refund, CancellationToken cancellationToken)
+        {
+            Calls.Enqueue(refund);
+            if (FailingKeys.Contains(refund.IdempotencyKey))
+            {
+                throw new TimeoutException("backend timed out");
+            }
+
+            return Task.FromResult<PaymentRefundResult>(
+                new PaymentRefundResult.Refunded(refund.PaymentIds, refund.Amount, refund.Currency, Replayed: false));
+        }
+    }
+
+    /// <summary>A writer whose state lives in this process only, like the in-memory sample marketplace.</summary>
+    private sealed class ProcessLocalWriter : SharedWriter, IProcessLocalRefundWriter
+    {
     }
 }
