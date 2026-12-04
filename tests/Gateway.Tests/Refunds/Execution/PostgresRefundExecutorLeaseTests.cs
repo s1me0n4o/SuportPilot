@@ -32,6 +32,32 @@ public class PostgresRefundExecutorLeaseTests
         Assert.Equal("supportpilot", unpooled.Password);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(";Pooling=true")]
+    [InlineData(";Pooling=true;Maximum Pool Size=5")]
+    public async Task Lease_DataSourceIsUnpooledWhateverTheConnectionString(string suffix)
+    {
+        // The data source is created but never opened: no database is needed.
+        await using var lease = new PostgresRefundExecutorLease(Postgres + suffix);
+
+        AssertUnpooled(lease.DataSourceSettings);
+    }
+
+    [Fact]
+    public async Task AddRefundExecution_PooledConnectionString_LeaseDataSourceIsUnpooled()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = Postgres + ";Pooling=true" })
+            .Build();
+        var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration);
+        services.AddRefundExecution(configuration);
+        await using var provider = services.BuildServiceProvider();
+
+        var lease = Assert.IsType<PostgresRefundExecutorLease>(provider.GetRequiredService<IRefundExecutorLease>());
+        AssertUnpooled(lease.DataSourceSettings);
+    }
+
     [Fact]
     public async Task Dispose_NothingHeld_NeverUnlocksAndLaterHoldsThrow()
     {
@@ -72,5 +98,14 @@ public class PostgresRefundExecutorLeaseTests
 
         var exception = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<IRefundExecutorLease>());
         Assert.Contains("ConnectionStrings:Postgres", exception.Message, StringComparison.Ordinal);
+    }
+
+    private static void AssertUnpooled(NpgsqlConnectionStringBuilder settings)
+    {
+        Assert.False(settings.Pooling);
+        Assert.Equal("localhost", settings.Host);
+        Assert.Equal(5432, settings.Port);
+        Assert.Equal("supportpilot", settings.Database);
+        Assert.Equal("supportpilot", settings.Username);
     }
 }

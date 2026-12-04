@@ -49,6 +49,9 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
         _unlock = unlock;
     }
 
+    /// <summary>For tests: the settings of the data source <see cref="TryHoldAsync"/> opens its connections from.</summary>
+    internal NpgsqlConnectionStringBuilder DataSourceSettings => new(_dataSource.ConnectionString);
+
     /// <summary>The connection string with pooling turned off, whatever it said.</summary>
     internal static string UnpooledConnectionString(string connectionString) =>
         new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
