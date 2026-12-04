@@ -152,9 +152,12 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             Assert.Single(writer.Calls, call => call.IdempotencyKey == failing.Id.ToString("N"));
             Assert.Single(store.ClaimCalls, call => call.Id == failing.Id);
 
-            // Once it is due, the next poll tries it again and counts attempt 2.
+            // Once it is due, the next poll tries it again and counts attempt 2 (wait until that attempt has failed too,
+            // so the stop below does not interrupt it).
             clock.Now = Now.AddMinutes(1);
-            await WaitUntilAsync(() => store.AttemptsOf(failing.Id).AttemptCount == 2);
+            var failed = $"Refund request {failing.Id} for tenant acme failed (System.TimeoutException)";
+            await WaitUntilAsync(() => logs.Lines.Count(line => line.Contains(failed, StringComparison.Ordinal)) >= 2);
+            Assert.Equal(2, store.AttemptsOf(failing.Id).AttemptCount);
         }
         finally
         {
