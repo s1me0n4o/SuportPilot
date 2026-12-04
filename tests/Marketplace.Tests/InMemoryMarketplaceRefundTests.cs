@@ -14,8 +14,9 @@ public class InMemoryMarketplaceRefundTests
         string requesterId = "usr-1001",
         string[]? paymentIds = null,
         decimal amount = 450.00m,
-        string currency = "USD") =>
-        new(tenantId, key, orderId, requesterId, paymentIds ?? ["pay-1001"], amount, currency);
+        string currency = "USD",
+        long? fencingToken = null) =>
+        new(tenantId, key, orderId, requesterId, paymentIds ?? ["pay-1001"], amount, currency, fencingToken);
 
     [Fact]
     public async Task Refund_EligiblePayment_MarksRefunded()
@@ -449,10 +450,238 @@ public class InMemoryMarketplaceRefundTests
     }
 
     [Fact]
+    public async Task RefundPaymentsAsync_OlderFencingToken_IsFencedAndChangesNothing()
+    {
+        // o-two (Delivered): p-a 10 USD and p-b 20 USD.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("r", "k1", "o-two", "c1", ["p-a"], 10m, "USD", FencingToken: 5), Ct));
+        var snapshot = await SnapshotAsync(marketplace, "r", "s");
+        var order = await marketplace.GetOrderAsync("r", "o-two", Ct);
+
+        var result = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-two", "c1", ["p-b"], 20m, "USD", FencingToken: 4), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace, "r", "s"));
+        Assert.Equal(order, await marketplace.GetOrderAsync("r", "o-two", Ct));
+
+        // No idempotency record was kept: the same key with a current token refunds for real, not as a replay.
+        var current = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-two", "c1", ["p-b"], 20m, "USD", FencingToken: 5), Ct);
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(current).Replayed);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("r", "o-two", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_EqualOrNewerFencingToken_IsAccepted()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+
+        // One holder makes many calls with the same token; a newer holder's token is higher.
+        var first = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-two", "c1", ["p-a"], 10m, "USD", FencingToken: 5), Ct);
+        var equal = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-two", "c1", ["p-b"], 20m, "USD", FencingToken: 5), Ct);
+        var newer = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-two", "c1", ["p-a"], 10m, "USD", FencingToken: 6), Ct);
+
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(first).Replayed);
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(equal).Replayed);
+        // The token is not part of the idempotency payload: the newer call replays the first refund.
+        Assert.True(Assert.IsType<PaymentRefundResult.Refunded>(newer).Replayed);
+        Assert.All(await marketplace.GetOrderPaymentsAsync("r", "o-two", Ct), payment => Assert.Equal(PaymentStatus.Refunded, payment.Status));
+
+        // Once 6 was seen, 5 is older.
+        Assert.Equal(
+            new PaymentRefundResult.Fenced(),
+            await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-two", "c1", ["p-a"], 10m, "USD", FencingToken: 5), Ct));
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_OlderFencingToken_DoesNotReplayAnEarlierRefund()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(
+            await marketplace.RefundPaymentsAsync(Acme(fencingToken: 3), Ct)).Replayed);
+        // A newer holder calls (refused: the order is cancelled now), which raises the highest token to 4.
+        Assert.IsType<PaymentRefundResult.Refused>(await marketplace.RefundPaymentsAsync(Acme(key: "key-2", fencingToken: 4), Ct));
+        var snapshot = await SnapshotAsync(marketplace);
+
+        // Same key and payload as the first refund, but the old token: fenced, not replayed.
+        var result = await marketplace.RefundPaymentsAsync(Acme(fencingToken: 3), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        // The idempotency record is intact: a current token still replays it.
+        Assert.True(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(fencingToken: 4), Ct)).Replayed);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_NoTokenAfterATokenWasSeen_IsFenced()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        Assert.Equal(
+            new PaymentRefundResult.Refused(PaymentRefundRefusal.AmountMismatch),
+            await marketplace.RefundPaymentsAsync(Acme(amount: 1m, fencingToken: 1), Ct));
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(PaymentStatus.OnHold, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_NoTokenEverSeen_RefundsWithoutFencing()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(), Ct)).Replayed);
+        Assert.True(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(), Ct)).Replayed);
+        // A first token is accepted after calls without one.
+        Assert.True(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(fencingToken: 1), Ct)).Replayed);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_FencingTokenSpansTenants()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        // globex ord-1002: usr-1002 is the client, pay-1002 is OnHold, 950 USD.
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("globex", "key-1", "ord-1002", "usr-1002", ["pay-1002"], 950m, "USD", FencingToken: 10), Ct));
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(Acme(fencingToken: 9), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(PaymentStatus.OnHold, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_RefusedCallStillRaisesTheFencingToken()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        Assert.Equal(
+            new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotFound),
+            await marketplace.RefundPaymentsAsync(Acme(orderId: "ord-none", fencingToken: 8), Ct));
+        Assert.Equal(new PaymentRefundResult.Fenced(), await marketplace.RefundPaymentsAsync(Acme(fencingToken: 7), Ct));
+
+        Assert.Equal(
+            new PaymentRefundResult.Refused(PaymentRefundRefusal.InvalidRequest),
+            await marketplace.RefundPaymentsAsync(Acme(amount: 0m, fencingToken: 9), Ct));
+        Assert.Equal(new PaymentRefundResult.Fenced(), await marketplace.RefundPaymentsAsync(Acme(fencingToken: 8), Ct));
+
+        Assert.Equal(PaymentStatus.OnHold, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(fencingToken: 9), Ct));
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public async Task RefundPaymentsAsync_NonPositiveFencingToken_Throws(long fencingToken)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => marketplace.RefundPaymentsAsync(Acme(fencingToken: fencingToken), Ct));
+
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        // No highest token was set: a call without a token still refunds, for real.
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(), Ct)).Replayed);
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_NonPositiveFencingToken_DoesNotLowerTheHighestToken()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        Assert.IsType<PaymentRefundResult.Refused>(await marketplace.RefundPaymentsAsync(Acme(amount: 1m, fencingToken: 5), Ct));
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => marketplace.RefundPaymentsAsync(Acme(fencingToken: 0), Ct));
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), await marketplace.RefundPaymentsAsync(Acme(fencingToken: 4), Ct));
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(fencingToken: 5), Ct));
+    }
+
+    [Fact]
+    public async Task RefundPaymentsAsync_ConcurrentCalls_NoOlderTokenSucceedsAfterANewerOne()
+    {
+        const int Calls = 120;
+        const int Tokens = 6;
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(ManyOrdersSeed(Calls)));
+        // Awaited, not blocked on, so no call holds a pool thread while it waits for the start.
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sequence = 0;
+        var started = new int[Calls];
+        var returned = new int[Calls];
+
+        var calls = Enumerable.Range(0, Calls)
+            .Select(index => Task.Run(async () =>
+            {
+                await start.Task.WaitAsync(Ct);
+                var token = (long)(index % Tokens) + 1;
+                started[index] = Interlocked.Increment(ref sequence);
+                var result = await marketplace.RefundPaymentsAsync(
+                    new PaymentRefund("m", $"k-{index}", $"o-{index}", "c1", [$"p-{index}"], 1m, "USD", token), Ct);
+                returned[index] = Interlocked.Increment(ref sequence);
+                return (Index: index, Token: token, Result: result);
+            }, Ct))
+            .ToArray();
+        start.SetResult();
+        var results = await Task.WhenAll(calls);
+
+        // Every order is eligible, so each call either refunded or was fenced.
+        Assert.All(results, call => Assert.True(call.Result is PaymentRefundResult.Refunded or PaymentRefundResult.Fenced));
+        // Nothing is newer than the highest token: those calls all refunded.
+        Assert.All(results.Where(call => call.Token == Tokens), call => Assert.IsType<PaymentRefundResult.Refunded>(call.Result));
+
+        // No call refunded when it started after a call with a newer token had returned.
+        foreach (var refunded in results.Where(call => call.Result is PaymentRefundResult.Refunded))
+        {
+            Assert.DoesNotContain(results, newer => newer.Token > refunded.Token && returned[newer.Index] < started[refunded.Index]);
+        }
+
+        // The payments match the results exactly.
+        foreach (var call in results)
+        {
+            var expected = call.Result is PaymentRefundResult.Refunded ? PaymentStatus.Refunded : PaymentStatus.Pending;
+            Assert.Equal(expected, (await marketplace.GetPaymentAsync("m", $"p-{call.Index}", Ct))?.Status);
+        }
+
+        // Afterwards every older token is fenced.
+        Assert.Equal(
+            new PaymentRefundResult.Fenced(),
+            await marketplace.RefundPaymentsAsync(new PaymentRefund("m", "k-0", "o-0", "c1", ["p-0"], 1m, "USD", Tokens - 1), Ct));
+    }
+
+    [Fact]
     public void Eligibility_MatchesIssueRefundRules()
     {
         Assert.Equal([OrderStatus.InProgress, OrderStatus.Delivered, OrderStatus.Disputed], RefundEligibility.OrderStatuses);
         Assert.Equal([PaymentStatus.Pending, PaymentStatus.OnHold], RefundEligibility.PaymentStatuses);
+    }
+
+    /// <summary>Tenant <c>m</c>: client c1, and <paramref name="orders"/> Delivered orders o-i, each with one Pending 1 USD payment p-i.</summary>
+    private static string ManyOrdersSeed(int orders)
+    {
+        var orderJson = Enumerable.Range(0, orders).Select(index =>
+            $$"""{ "id": "o-{{index}}", "clientId": "c1", "freelancerId": "f1", "title": "Order", "amount": 1, "currency": "USD", "status": "Delivered", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" }""");
+        var paymentJson = Enumerable.Range(0, orders).Select(index =>
+            $$"""{ "id": "p-{{index}}", "orderId": "o-{{index}}", "amount": 1, "currency": "USD", "status": "Pending", "createdAt": "2026-01-10T00:00:00Z" }""");
+        return $$"""
+            {
+              "tenants": [
+                {
+                  "tenantId": "m",
+                  "users": [
+                    { "id": "c1", "displayName": "Client", "role": "Client", "country": "IE", "joinedAt": "2025-01-01T00:00:00Z" },
+                    { "id": "f1", "displayName": "Freelancer", "role": "Freelancer", "country": "FR", "joinedAt": "2025-01-01T00:00:00Z" }
+                  ],
+                  "orders": [{{string.Join(",", orderJson)}}],
+                  "payments": [{{string.Join(",", paymentJson)}}],
+                  "disputes": []
+                }
+              ]
+            }
+            """;
     }
 
     private static readonly IEqualityComparer<PaymentRefundResult> RefundedComparer = EqualityComparer<PaymentRefundResult>.Create(

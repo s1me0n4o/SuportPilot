@@ -13,6 +13,8 @@ namespace SupportPilot.Marketplace;
 /// (<see cref="PaymentRefundResult.Refunded.Replayed"/>), the same key with another payload is refused with
 /// <see cref="PaymentRefundRefusal.IdempotencyConflict"/>. Refusals are not remembered.</item>
 /// <item>A refusal changes nothing.</item>
+/// <item>A <see cref="PaymentRefund.FencingToken"/> of zero or less throws <see cref="ArgumentOutOfRangeException"/> and
+/// nothing changes.</item>
 /// </list>
 /// Idempotency contract: an implementation must store the idempotency record durably, in the same atomic step as the
 /// payment change (and the order status change), so a crash can never leave a refund without its record or a record
@@ -20,6 +22,17 @@ namespace SupportPilot.Marketplace;
 /// only in its process must implement <see cref="IProcessLocalRefundWriter"/> and be registered as one as well, so a host
 /// can refuse to run it in more than one process (the host checks that registration, which a decorator around the
 /// writer does not hide).
+/// <para>
+/// Fencing contract: the refund executor sends the fencing token of its executor lease
+/// (<see cref="PaymentRefund.FencingToken"/>), and a token is strictly greater than any token an earlier lease holder got.
+/// The backend keeps one highest-seen token for the whole backend, across all tenants, because the lease is
+/// database-wide. In the same atomic step as the refund, it checks that token and raises it: a call whose token is lower
+/// than the highest seen, or a call with no token once a token was seen, gets <see cref="PaymentRefundResult.Fenced"/>
+/// and changes nothing (no refund, no replay, no idempotency record). A token equal to the highest is accepted, because
+/// one holder makes many calls, and a call that passes the check raises the highest token even when it is then refused.
+/// The highest token must be stored as durably as the idempotency records. So an executor that lost the lease after its
+/// last check cannot still move money once a newer holder has called.
+/// </para>
 /// </remarks>
 public interface IMarketplaceRefundWriter
 {
@@ -34,7 +47,10 @@ public interface IProcessLocalRefundWriter : IMarketplaceRefundWriter
 {
 }
 
-/// <summary>A full refund of the listed payments of one order, asked for by the order's client.</summary>
+/// <summary>
+/// A full refund of the listed payments of one order, asked for by the order's client. <see cref="FencingToken"/> is the
+/// caller's executor lease token (null when it holds none); it is not part of the idempotency payload.
+/// </summary>
 public sealed record PaymentRefund(
     string TenantId,
     string IdempotencyKey,
@@ -42,7 +58,8 @@ public sealed record PaymentRefund(
     string RequesterId,
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
-    string Currency);
+    string Currency,
+    long? FencingToken = null);
 
 /// <summary>The outcome of <see cref="IMarketplaceRefundWriter.RefundPaymentsAsync"/>.</summary>
 public abstract record PaymentRefundResult
@@ -59,6 +76,12 @@ public abstract record PaymentRefundResult
 
     /// <summary>The refund was not made and nothing changed.</summary>
     public sealed record Refused(PaymentRefundRefusal Reason) : PaymentRefundResult;
+
+    /// <summary>
+    /// The call carried a fencing token older than one the backend has already seen (or none after one was seen).
+    /// Nothing changed. Not a verdict on the refund: deliberately not a <see cref="PaymentRefundRefusal"/>.
+    /// </summary>
+    public sealed record Fenced : PaymentRefundResult;
 }
 
 public enum PaymentRefundRefusal
