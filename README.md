@@ -310,7 +310,7 @@ FROM refund_decisions WHERE refund_request_id = '<id>' ORDER BY decided_at;
 
 - `Executed`: "Your refund of 450.00 USD for order ord-1001 has been issued."
 - `Failed`: "Your refund for order ord-1001 could not be issued. A human support agent will follow up."
-- `Failed` with `order_not_found` or `invalid_request`: "Your refund could not be issued. A human support agent will follow up." The stored order id is not echoed back when the backend could not match it.
+- `Failed` with `order_not_found`, `not_client` or `invalid_request`: "Your refund could not be issued. A human support agent will follow up." The stored order id is not echoed back when the backend could not match it or the requester is not its client, so the answer does not confirm the order exists to someone who does not own it.
 - `DeadLettered`: "We could not confirm your refund yet. A human support agent will check it and follow up."
 
 When no ticket row matches (the update changes nothing), the outcome is still recorded and the executor logs a warning with the request id, the tenant and the ticket id.

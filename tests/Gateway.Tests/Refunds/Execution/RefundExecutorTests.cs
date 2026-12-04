@@ -117,7 +117,7 @@ public class RefundExecutorTests
     [Theory]
     [InlineData(PaymentRefundRefusal.InvalidRequest, "invalid_request", true)]
     [InlineData(PaymentRefundRefusal.OrderNotFound, "order_not_found", true)]
-    [InlineData(PaymentRefundRefusal.NotClient, "not_client", false)]
+    [InlineData(PaymentRefundRefusal.NotClient, "not_client", true)]
     [InlineData(PaymentRefundRefusal.OrderNotRefundable, "order_not_refundable", false)]
     [InlineData(PaymentRefundRefusal.PaymentNotRefundable, "payment_not_refundable", false)]
     [InlineData(PaymentRefundRefusal.AmountMismatch, "amount_mismatch", false)]
