@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SupportPilot.Gateway.Authentication;
 
 /// <summary>
@@ -24,4 +26,12 @@ public sealed class ApiKeyEntry
 
     /// <summary>What the key may do. Defaults to <see cref="ApiKeyRole.Tickets"/>, so older entries keep working.</summary>
     public ApiKeyRole Role { get; set; } = ApiKeyRole.Tickets;
+
+    /// <summary>
+    /// The one person who holds the key (see <see cref="ApproverName"/>). Required for a
+    /// <see cref="ApiKeyRole.RefundApprover"/> key and recorded as the decider; not allowed on a
+    /// <see cref="ApiKeyRole.Tickets"/> key. Approver keys are never shared: one key per person and tenant.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Approver { get; set; }
 }

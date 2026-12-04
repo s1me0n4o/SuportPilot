@@ -11,11 +11,14 @@ public class TenantClaimsTests
         var user = Principal(
             new(TenantClaims.TenantIdClaimType, "acme"),
             new(TenantClaims.RoleClaimType, "RefundApprover"),
-            new(TenantClaims.KeyNameClaimType, "acme-approver"));
+            new(TenantClaims.KeyNameClaimType, "acme-approver"),
+            new(TenantClaims.ApproverClaimType, "jane.doe"));
 
         Assert.Equal("acme", TenantClaims.GetTenantId(user));
         Assert.Equal(ApiKeyRole.RefundApprover, TenantClaims.GetRole(user));
         Assert.Equal("acme-approver", TenantClaims.GetKeyName(user));
+        Assert.Equal("jane.doe", TenantClaims.GetApprover(user));
+        Assert.Equal("supportpilot:approver", TenantClaims.ApproverClaimType);
     }
 
     [Theory]
@@ -34,6 +37,12 @@ public class TenantClaimsTests
     public void GetKeyName_Missing_Throws()
     {
         Assert.Throws<InvalidOperationException>(() => TenantClaims.GetKeyName(Principal()));
+    }
+
+    [Fact]
+    public void GetApprover_Missing_Throws()
+    {
+        Assert.Throws<InvalidOperationException>(() => TenantClaims.GetApprover(Principal(new Claim(TenantClaims.KeyNameClaimType, "acme-approver"))));
     }
 
     private static ClaimsPrincipal Principal(params Claim[] claims) =>

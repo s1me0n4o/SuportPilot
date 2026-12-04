@@ -6,6 +6,7 @@ public class ApiKeyOptionsValidatorTests
 {
     private static readonly string HashA = ApiKeyHasher.Hash("sp_validator-test-a");
     private static readonly string HashB = ApiKeyHasher.Hash("sp_validator-test-b");
+    private static readonly string HashC = ApiKeyHasher.Hash("sp_validator-test-c");
 
     [Fact]
     public void ValidKeys_Succeed()
@@ -40,6 +41,17 @@ public class ApiKeyOptionsValidatorTests
         ["duplicate hash, other tenant"] = ([Entry("a", "acme", HashA), Entry("b", "other-tenant", HashA)], "Sha256 is used by another key"),
         ["undefined role"] = ([Entry("main", "acme", HashA, (ApiKeyRole)7)], "ApiKeys:Keys:0 ('main'): Role must be one of Tickets, RefundApprover."),
         ["negative role"] = ([Entry("main", "acme", HashA, (ApiKeyRole)(-1))], "Role must be one of Tickets, RefundApprover."),
+        ["approver key without approver"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover)], "ApiKeys:Keys:0 ('appr'): Approver is required for a RefundApprover key"),
+        ["approver key with empty approver"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover, "")], "ApiKeys:Keys:0 ('appr'): Approver is required"),
+        ["uppercase approver"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover, "Jane")], "Approver is required"),
+        ["approver with space"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover, "jane doe")], "Approver is required"),
+        ["65-char approver"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover, new string('a', 65))], "Approver is required"),
+        ["approver with trailing newline"] = ([Entry("appr", "acme", HashA, ApiKeyRole.RefundApprover, "jane\n")], "Approver is required"),
+        ["tickets key with approver"] = ([Entry("main", "acme", HashA, ApiKeyRole.Tickets, "jane")], "ApiKeys:Keys:0 ('main'): Approver is only allowed on a RefundApprover key"),
+        ["tickets key with empty approver"] = ([Entry("main", "acme", HashA, ApiKeyRole.Tickets, "")], "Approver is only allowed on a RefundApprover key"),
+        ["two approver keys, same tenant and approver"] = (
+            [Entry("appr-1", "acme", HashA, ApiKeyRole.RefundApprover, "jane"), Entry("appr-2", "acme", HashB, ApiKeyRole.RefundApprover, "jane")],
+            "ApiKeys:Keys:1 ('appr-2'): Approver is used by another RefundApprover key of the same tenant (one key per human approver)"),
     };
 
     public static TheoryData<string> InvalidConfigNames => new(InvalidConfigs.Keys);
@@ -69,7 +81,28 @@ public class ApiKeyOptionsValidatorTests
     [Fact]
     public void BothRoles_Succeed()
     {
-        var result = Validate(Entry("acme-main", "acme", HashA), Entry("acme-approver", "acme", HashB, ApiKeyRole.RefundApprover));
+        var result = Validate(Entry("acme-main", "acme", HashA), Entry("acme-approver", "acme", HashB, ApiKeyRole.RefundApprover, "jane.doe"));
+
+        Assert.True(result.Succeeded, result.FailureMessage);
+    }
+
+    [Fact]
+    public void SameApprover_InTwoTenants_Succeeds()
+    {
+        var result = Validate(
+            Entry("acme-approver", "acme", HashA, ApiKeyRole.RefundApprover, "jane.doe@example.com"),
+            Entry("other-approver", "other-tenant", HashB, ApiKeyRole.RefundApprover, "jane.doe@example.com"));
+
+        Assert.True(result.Succeeded, result.FailureMessage);
+    }
+
+    [Fact]
+    public void TwoApprovers_InOneTenant_Succeed()
+    {
+        var result = Validate(
+            Entry("acme-approver-1", "acme", HashA, ApiKeyRole.RefundApprover, "jane"),
+            Entry("acme-approver-2", "acme", HashB, ApiKeyRole.RefundApprover, "john"),
+            Entry("acme-main", "acme", HashC));
 
         Assert.True(result.Succeeded, result.FailureMessage);
     }
@@ -85,6 +118,6 @@ public class ApiKeyOptionsValidatorTests
     private static Microsoft.Extensions.Options.ValidateOptionsResult Validate(params ApiKeyEntry[] entries) =>
         new ApiKeyOptionsValidator().Validate(null, new ApiKeyOptions { Keys = [.. entries] });
 
-    private static ApiKeyEntry Entry(string name, string tenantId, string sha256, ApiKeyRole role = ApiKeyRole.Tickets) =>
-        new() { Name = name, TenantId = tenantId, Sha256 = sha256, Role = role };
+    private static ApiKeyEntry Entry(string name, string tenantId, string sha256, ApiKeyRole role = ApiKeyRole.Tickets, string? approver = null) =>
+        new() { Name = name, TenantId = tenantId, Sha256 = sha256, Role = role, Approver = approver };
 }

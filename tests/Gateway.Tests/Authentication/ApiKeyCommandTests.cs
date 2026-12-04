@@ -21,6 +21,14 @@ public class ApiKeyCommandTests
         Assert.True(ApiKeyCommand.IsRequested(["new-api-key", "acme", "--role", role]));
     }
 
+    [Fact]
+    public void IsRequested_NewApiKeyWithRoleAndApprover_ReturnsTrue()
+    {
+        Assert.True(ApiKeyCommand.IsRequested(["new-api-key", "acme", "--role", "RefundApprover", "--approver", "jane.doe"]));
+        // Invalid combinations are still the command, so Run prints the usage instead of the host starting.
+        Assert.True(ApiKeyCommand.IsRequested(["new-api-key", "acme", "--role", "Tickets", "--approver", "Jane"]));
+    }
+
     public static TheoryData<string[]> NotRequestedArgs => new(
         [],
         ["new-api-key"],
@@ -29,7 +37,11 @@ public class ApiKeyCommandTests
         ["acme", "new-api-key"],
         ["NEW-API-KEY", "acme"],
         ["new-api-key", "acme", "--role"],
-        ["new-api-key", "acme", "--other", "RefundApprover"]);
+        ["new-api-key", "acme", "--other", "RefundApprover"],
+        ["new-api-key", "acme", "--approver", "jane.doe"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver"],
+        ["new-api-key", "acme", "--approver", "jane.doe", "--role", "RefundApprover"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--other", "jane.doe"]);
 
     [Theory]
     [MemberData(nameof(NotRequestedArgs))]
@@ -62,15 +74,21 @@ public class ApiKeyCommandTests
         Assert.Equal(string.Empty, error.ToString());
     }
 
-    [Theory]
-    [InlineData("RefundApprover", ApiKeyRole.RefundApprover)]
-    [InlineData("Tickets", ApiKeyRole.Tickets)]
-    public void Run_WithRole_WritesEntryWithThatRole(string roleText, ApiKeyRole expected)
+    public static TheoryData<string[], ApiKeyRole> RoleArgs => new()
     {
+        { ["new-api-key", "acme", "--role", "RefundApprover", "--approver", "jane.doe"], ApiKeyRole.RefundApprover },
+        { ["new-api-key", "acme", "--role", "Tickets"], ApiKeyRole.Tickets },
+    };
+
+    [Theory]
+    [MemberData(nameof(RoleArgs))]
+    public void Run_WithRole_WritesEntryWithThatRole(string[] args, ApiKeyRole expected)
+    {
+        var roleText = args[3];
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var exitCode = ApiKeyCommand.Run(["new-api-key", "acme", "--role", roleText], output, error);
+        var exitCode = ApiKeyCommand.Run(args, output, error);
 
         Assert.Equal(0, exitCode);
         var text = output.ToString();
@@ -94,7 +112,18 @@ public class ApiKeyCommandTests
         ["new-api-key", "acme", "--other", "RefundApprover"],
         ["new-api-key", "acme", "extra"],
         ["new-api-key", "acme", "--role", "RefundApprover", "extra"],
-        ["new-api-key", "ACME", "--role", "RefundApprover"]);
+        ["new-api-key", "ACME", "--role", "RefundApprover"],
+        ["new-api-key", "ACME", "--role", "RefundApprover", "--approver", "jane.doe"],
+        ["new-api-key", "acme", "--role", "Admin", "--approver", "jane.doe"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver", "jane.doe", "extra"],
+        // A RefundApprover key needs a valid --approver; a Tickets key must not have one.
+        ["new-api-key", "acme", "--role", "RefundApprover"],
+        ["new-api-key", "acme", "--role", "Tickets", "--approver", "jane.doe"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver", "Jane.Doe"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver", "jane doe"],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver", ""],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--approver", new string('a', 65)],
+        ["new-api-key", "acme", "--role", "RefundApprover", "--other", "jane.doe"]);
 
     [Theory]
     [MemberData(nameof(InvalidRoleArgs))]
@@ -108,6 +137,34 @@ public class ApiKeyCommandTests
         Assert.Equal(1, exitCode);
         Assert.Equal(string.Empty, output.ToString());
         Assert.StartsWith("Usage: new-api-key <tenant> [--role Tickets|RefundApprover]", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("[--approver <name>]", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Run_RefundApproverWithApprover_WritesEntryWithApprover()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var exitCode = ApiKeyCommand.Run(["new-api-key", "acme", "--role", "RefundApprover", "--approver", "jane.doe"], output, error);
+
+        Assert.Equal(0, exitCode);
+        var text = output.ToString();
+        Assert.Contains("\"Approver\": \"jane.doe\"", text, StringComparison.Ordinal);
+        var entry = JsonSerializer.Deserialize<ApiKeyEntry>(text[(text.IndexOf('\n') + 1)..])!;
+        Assert.Equal("jane.doe", entry.Approver);
+        Assert.Equal(ApiKeyRole.RefundApprover, entry.Role);
+        Assert.Equal(string.Empty, error.ToString());
+    }
+
+    [Fact]
+    public void Run_TicketsKey_WritesNoApprover()
+    {
+        using var output = new StringWriter();
+
+        ApiKeyCommand.Run(["new-api-key", "acme"], output, TextWriter.Null);
+
+        Assert.DoesNotContain("Approver", output.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
