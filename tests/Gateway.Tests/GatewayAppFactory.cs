@@ -31,6 +31,10 @@ public class GatewayAppFactory : WebApplicationFactory<Program>
                 builder.UseSetting(prefix + nameof(ApiKeyEntry.TenantId), entry.TenantId);
                 builder.UseSetting(prefix + nameof(ApiKeyEntry.Sha256), entry.Sha256);
                 builder.UseSetting(prefix + nameof(ApiKeyEntry.Role), entry.Role.ToString());
+                if (entry.Approver is not null)
+                {
+                    builder.UseSetting(prefix + nameof(ApiKeyEntry.Approver), entry.Approver);
+                }
             }
         }
 

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
 using SupportPilot.Database;
@@ -42,8 +43,7 @@ public class RefundRequestStoreIntegrationTests
         await InsertAsync(schema.DataSource, "globex", otherTicket, "ord-1001", "Pending", Utc());
 
         // Once the first is decided, a new Pending request for the order is allowed.
-        var decided = await new PostgresRefundRequestStore(schema.DataSource)
-            .DecideAsync(first, "acme", RefundRequestStatus.Rejected, "acme-approver", Utc(), Ct);
+        var decided = await Store(schema.DataSource).DecideAsync(Command(first, "acme", RefundAction.Reject, "jane"), Ct);
         Assert.IsType<RefundDecisionResult.Decided>(decided);
         await InsertAsync(schema.DataSource, "acme", ticket, "ord-1001", "Pending", Utc());
 
@@ -85,7 +85,7 @@ public class RefundRequestStoreIntegrationTests
         var newest = await InsertAsync(schema.DataSource, "acme", ticket, "ord-3", "Pending", start.AddMinutes(3));
         await InsertAsync(schema.DataSource, "acme", ticket, "ord-4", "Approved", start, decidedAt: start, decidedBy: "someone");
         await InsertAsync(schema.DataSource, "globex", otherTicket, "ord-1", "Pending", start);
-        var store = new PostgresRefundRequestStore(schema.DataSource);
+        var store = Store(schema.DataSource);
 
         var all = await store.ListPendingAsync("acme", 100, Ct);
         var limited = await store.ListPendingAsync("acme", 2, Ct);
@@ -104,6 +104,28 @@ public class RefundRequestStoreIntegrationTests
         Assert.Equal(start.AddMinutes(1), first.CreatedAt);
         Assert.Null(first.DecidedAt);
         Assert.Null(first.DecidedBy);
+        Assert.Empty(first.ApprovedBy);
+    }
+
+    [Fact]
+    public async Task ListPending_IncludesApproversInOrder()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var untouched = await InsertAsync(schema.DataSource, "acme", ticket, "ord-2", "Pending", Utc().AddMinutes(1));
+        // Above the threshold, one approval leaves the request Pending with its approver listed.
+        var store = Store(schema.DataSource, threshold: 100m);
+        var start = Utc();
+
+        Assert.IsType<RefundDecisionResult.Decided>(await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", at: start), Ct));
+
+        var pending = await store.ListPendingAsync("acme", 100, Ct);
+        Assert.Equal([id, untouched], pending.Select(request => request.Id));
+        Assert.Equal(["jane"], pending[0].ApprovedBy);
+        Assert.Empty(pending[1].ApprovedBy);
     }
 
     [Fact]
@@ -114,20 +136,233 @@ public class RefundRequestStoreIntegrationTests
         await MigrateAsync(schema.DataSource);
         var ticket = await AddTicketAsync(schema.DataSource, "acme");
         var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
-        var store = new PostgresRefundRequestStore(schema.DataSource);
+        var store = Store(schema.DataSource);
         var decidedAt = Utc();
 
-        var otherTenant = await store.DecideAsync(id, "globex", RefundRequestStatus.Approved, "globex-approver", decidedAt, Ct);
-        var unknown = await store.DecideAsync(Guid.CreateVersion7(), "acme", RefundRequestStatus.Approved, "acme-approver", decidedAt, Ct);
-        var approved = await store.DecideAsync(id, "acme", RefundRequestStatus.Approved, "acme-approver", decidedAt, Ct);
-        var again = await store.DecideAsync(id, "acme", RefundRequestStatus.Rejected, "acme-other", decidedAt.AddMinutes(1), Ct);
+        var otherTenant = await store.DecideAsync(Command(id, "globex", RefundAction.Approve, "greta", "globex-approver", decidedAt), Ct);
+        var unknown = await store.DecideAsync(Command(Guid.CreateVersion7(), "acme", RefundAction.Approve, "jane", at: decidedAt), Ct);
+        var approved = await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "acme-approver-key", decidedAt), Ct);
+        var again = await store.DecideAsync(Command(id, "acme", RefundAction.Reject, "john", "acme-other-key", decidedAt.AddMinutes(1)), Ct);
 
         Assert.IsType<RefundDecisionResult.NotFound>(otherTenant);
         Assert.IsType<RefundDecisionResult.NotFound>(unknown);
         var decided = Assert.IsType<RefundDecisionResult.Decided>(approved).Request;
-        Assert.Equal((id, RefundRequestStatus.Approved, decidedAt, "acme-approver"), (decided.Id, decided.Status, decided.DecidedAt, decided.DecidedBy));
+        // decided_by names the person who holds the key, not the key.
+        Assert.Equal((id, RefundRequestStatus.Approved, decidedAt, "jane"), (decided.Id, decided.Status, decided.DecidedAt, decided.DecidedBy));
+        Assert.Equal(["jane"], decided.ApprovedBy);
+        Assert.Equal(("Approved", "jane"), await ReadRequestAsync(schema.DataSource, id));
         Assert.Equal(RefundRequestStatus.Approved, Assert.IsType<RefundDecisionResult.AlreadyDecided>(again).Current);
         Assert.Empty(await store.ListPendingAsync("acme", 100, Ct));
+
+        // Only the applied approval is audited: not the 404s and not the 409.
+        var decision = Assert.Single(await ReadDecisionsAsync(schema.DataSource));
+        Assert.Equal(
+            new Decision("acme", id, "Approve", "jane", "acme-approver-key", decidedAt, 450.00m, "USD", "Approved"),
+            decision);
+    }
+
+    [Theory]
+    [InlineData(RefundAction.Approve, "Approved")]
+    [InlineData(RefundAction.Reject, "Rejected")]
+    public async Task Decide_SingleApproval_WritesStatusAndOneAuditRow(RefundAction action, string expectedStatus)
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var at = Utc();
+
+        var result = await Store(schema.DataSource).DecideAsync(Command(id, "acme", action, "jane.doe@acme.test", "acme-key-1", at), Ct);
+
+        var decided = Assert.IsType<RefundDecisionResult.Decided>(result).Request;
+        Assert.Equal((expectedStatus, "jane.doe@acme.test"), (decided.Status.ToString(), decided.DecidedBy));
+        Assert.Equal((expectedStatus, "jane.doe@acme.test"), await ReadRequestAsync(schema.DataSource, id));
+        Assert.Equal(
+            new Decision("acme", id, action.ToString(), "jane.doe@acme.test", "acme-key-1", at, 450.00m, "USD", expectedStatus),
+            Assert.Single(await ReadDecisionsAsync(schema.DataSource)));
+    }
+
+    [Fact]
+    public async Task Decide_TwoApprovals_AuditsEveryAppliedDecisionOnly()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var small = await InsertAsync(schema.DataSource, "acme", ticket, "ord-2", "Pending", Utc(), amount: 50m);
+        var store = Store(schema.DataSource, threshold: 100m);
+        var start = Utc();
+
+        var first = await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct);
+        var same = await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane", start.AddMinutes(1)), Ct);
+        var notFound = await store.DecideAsync(Command(id, "globex", RefundAction.Approve, "greta", "key-greta", start.AddMinutes(2)), Ct);
+        var second = await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(3)), Ct);
+        var late = await store.DecideAsync(Command(id, "acme", RefundAction.Reject, "jane", "key-jane", start.AddMinutes(4)), Ct);
+        var smallApproved = await store.DecideAsync(Command(small, "acme", RefundAction.Approve, "jane", "key-jane", start.AddMinutes(5)), Ct);
+
+        var pending = Assert.IsType<RefundDecisionResult.Decided>(first).Request;
+        Assert.Equal((RefundRequestStatus.Pending, null, null), (pending.Status, pending.DecidedBy, pending.DecidedAt));
+        Assert.Equal(["jane"], pending.ApprovedBy);
+        Assert.IsType<RefundDecisionResult.SameApprover>(same);
+        Assert.IsType<RefundDecisionResult.NotFound>(notFound);
+        var approved = Assert.IsType<RefundDecisionResult.Decided>(second).Request;
+        Assert.Equal((RefundRequestStatus.Approved, "john", start.AddMinutes(3)), (approved.Status, approved.DecidedBy, approved.DecidedAt));
+        Assert.Equal(["jane", "john"], approved.ApprovedBy);
+        Assert.Equal(RefundRequestStatus.Approved, Assert.IsType<RefundDecisionResult.AlreadyDecided>(late).Current);
+        Assert.Equal(RefundRequestStatus.Approved, Assert.IsType<RefundDecisionResult.Decided>(smallApproved).Request.Status);
+        Assert.Equal(("Approved", "john"), await ReadRequestAsync(schema.DataSource, id));
+
+        Assert.Equal(
+            [
+                new Decision("acme", id, "Approve", "jane", "key-jane", start, 450.00m, "USD", "Pending"),
+                new Decision("acme", id, "Approve", "john", "key-john", start.AddMinutes(3), 450.00m, "USD", "Approved"),
+                new Decision("acme", small, "Approve", "jane", "key-jane", start.AddMinutes(5), 50.00m, "USD", "Approved"),
+            ],
+            await ReadDecisionsAsync(schema.DataSource));
+    }
+
+    [Fact]
+    public async Task Decide_RejectAfterFirstApproval_Rejects()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var store = Store(schema.DataSource, threshold: 100m);
+        var start = Utc();
+
+        await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct);
+        var rejected = await store.DecideAsync(Command(id, "acme", RefundAction.Reject, "jane", "key-jane", start.AddMinutes(1)), Ct);
+        var approve = await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(2)), Ct);
+
+        var request = Assert.IsType<RefundDecisionResult.Decided>(rejected).Request;
+        Assert.Equal((RefundRequestStatus.Rejected, "jane"), (request.Status, request.DecidedBy));
+        Assert.Equal(RefundRequestStatus.Rejected, Assert.IsType<RefundDecisionResult.AlreadyDecided>(approve).Current);
+        Assert.Equal(["Pending", "Rejected"], (await ReadDecisionsAsync(schema.DataSource)).Select(decision => decision.ResultingStatus));
+    }
+
+    [Fact]
+    public async Task AuditLog_IsAppendOnly()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        await Store(schema.DataSource).DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct);
+        var before = await ReadDecisionsAsync(schema.DataSource);
+
+        foreach (var sql in new[]
+        {
+            "UPDATE refund_decisions SET approver = 'mallory'",
+            "UPDATE refund_decisions SET resulting_status = 'Rejected' WHERE approver = 'jane'",
+            "DELETE FROM refund_decisions",
+            "TRUNCATE refund_decisions",
+        })
+        {
+            await using var command = schema.DataSource.CreateCommand(sql);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync(Ct));
+            Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, error.SqlState);
+            Assert.Contains("append-only", error.MessageText, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(before, await ReadDecisionsAsync(schema.DataSource));
+        Assert.Single(before);
+    }
+
+    [Fact]
+    public async Task Decide_ConcurrentFinalApprovals_ExactlyOneApproves()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var store = Store(schema.DataSource, threshold: 100m);
+
+        for (var round = 0; round < 5; round++)
+        {
+            var id = await InsertAsync(schema.DataSource, "acme", ticket, $"ord-final-{round}", "Pending", Utc());
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane"), Ct);
+
+            var results = await Task.WhenAll(new[] { "john", "jill" }.Select(approver =>
+                Task.Run(() => store.DecideAsync(Command(id, "acme", RefundAction.Approve, approver, $"key-{approver}"), Ct), Ct)));
+
+            Assert.Single(results, result => result is RefundDecisionResult.Decided { Request.Status: RefundRequestStatus.Approved });
+            Assert.Single(results, result => result is RefundDecisionResult.AlreadyDecided { Current: RefundRequestStatus.Approved });
+            var decisions = (await ReadDecisionsAsync(schema.DataSource)).Where(decision => decision.RequestId == id).ToArray();
+            Assert.Equal(["Pending", "Approved"], decisions.Select(decision => decision.ResultingStatus));
+        }
+    }
+
+    [Fact]
+    public async Task Decide_ConcurrentFirstApprovals_OneFirstAndOneFinal()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var store = Store(schema.DataSource, threshold: 100m);
+
+        for (var round = 0; round < 5; round++)
+        {
+            var id = await InsertAsync(schema.DataSource, "acme", ticket, $"ord-first-{round}", "Pending", Utc());
+
+            var results = await Task.WhenAll(new[] { "jane", "john" }.Select(approver =>
+                Task.Run(() => store.DecideAsync(Command(id, "acme", RefundAction.Approve, approver, $"key-{approver}"), Ct), Ct)));
+
+            Assert.Single(results, result => result is RefundDecisionResult.Decided { Request.Status: RefundRequestStatus.Pending });
+            Assert.Single(results, result => result is RefundDecisionResult.Decided { Request.Status: RefundRequestStatus.Approved });
+            // Each task took its timestamp before it got the row lock, so decided_at order need not match apply order.
+            var decisions = (await ReadDecisionsAsync(schema.DataSource)).Where(decision => decision.RequestId == id).ToArray();
+            Assert.Equal(["Approved", "Pending"], decisions.Select(decision => decision.ResultingStatus).Order());
+            Assert.Equal(["jane", "john"], decisions.Select(decision => decision.Approver).Order());
+        }
+
+        // The same approver twice at once: one approval, one SameApprover, never two rows from one approver.
+        var sameId = await InsertAsync(schema.DataSource, "acme", ticket, "ord-same", "Pending", Utc());
+        var same = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
+            Task.Run(() => store.DecideAsync(Command(sameId, "acme", RefundAction.Approve, "jane", "key-jane"), Ct), Ct)));
+        Assert.Single(same, result => result is RefundDecisionResult.Decided { Request.Status: RefundRequestStatus.Pending });
+        Assert.Single(same, result => result is RefundDecisionResult.SameApprover);
+        Assert.Single(await ReadDecisionsAsync(schema.DataSource), decision => decision.RequestId == sameId);
+    }
+
+    [Fact]
+    public async Task Decide_CancelledBeforeCommit_WritesNothing()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var store = Store(schema.DataSource);
+
+        // Another transaction blocks inserts into the audit table, so the decision stalls after its UPDATE.
+        await using (var blocker = await schema.DataSource.OpenConnectionAsync(Ct))
+        await using (var blockerTransaction = await blocker.BeginTransactionAsync(Ct))
+        {
+            await using (var lockTable = new NpgsqlCommand("LOCK TABLE refund_decisions IN EXCLUSIVE MODE", blocker, blockerTransaction))
+            {
+                await lockTable.ExecuteNonQueryAsync(Ct);
+            }
+
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                store.DecideAsync(Command(id, "acme", RefundAction.Reject, "jane"), cancel.Token));
+
+            await blockerTransaction.RollbackAsync(Ct);
+        }
+
+        Assert.Equal(("Pending", (string?)null), await ReadRequestAsync(schema.DataSource, id));
+        Assert.Empty(await ReadDecisionsAsync(schema.DataSource));
+
+        // Once the lock is gone the same decision goes through.
+        Assert.IsType<RefundDecisionResult.Decided>(await store.DecideAsync(Command(id, "acme", RefundAction.Reject, "jane"), Ct));
+        Assert.Single(await ReadDecisionsAsync(schema.DataSource));
     }
 
     [Fact]
@@ -138,26 +373,70 @@ public class RefundRequestStoreIntegrationTests
         await MigrateAsync(schema.DataSource);
         var ticket = await AddTicketAsync(schema.DataSource, "acme");
         var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
-        var store = new PostgresRefundRequestStore(schema.DataSource);
+        var store = Store(schema.DataSource);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
-            Task.Run(() => store.DecideAsync(id, "acme", RefundRequestStatus.Approved, $"approver-{i}", Utc(), Ct), Ct)));
+            Task.Run(() => store.DecideAsync(Command(id, "acme", RefundAction.Approve, $"approver-{i}", $"key-{i}"), Ct), Ct)));
 
         Assert.Single(results, result => result is RefundDecisionResult.Decided);
         Assert.Equal(7, results.Count(result => result is RefundDecisionResult.AlreadyDecided { Current: RefundRequestStatus.Approved }));
+        Assert.Single(await ReadDecisionsAsync(schema.DataSource));
     }
 
     [Fact]
-    public async Task Decide_Pending_ThrowsArgumentException()
+    public async Task Decide_InvalidCommand_ThrowsArgumentException()
     {
-        // No database needed: the decision is checked before any command runs.
+        // No database needed: the command is checked before any connection opens.
         await using var dataSource = NpgsqlDataSource.Create(DefaultPostgres);
-        var store = new PostgresRefundRequestStore(dataSource);
+        var store = Store(dataSource);
+        var id = Guid.CreateVersion7();
 
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            store.DecideAsync(Guid.CreateVersion7(), "acme", RefundRequestStatus.Pending, "acme-approver", DateTimeOffset.UtcNow, Ct));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            store.DecideAsync(Guid.CreateVersion7(), "acme", (RefundRequestStatus)42, "acme-approver", DateTimeOffset.UtcNow, Ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DecideAsync(Command(id, "acme", (RefundAction)42, "jane"), Ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DecideAsync(Command(id, "acme", RefundAction.Approve, " "), Ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", ""), Ct));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => store.DecideAsync(null!, Ct));
+    }
+
+    private static PostgresRefundRequestStore Store(NpgsqlDataSource dataSource, decimal? threshold = null) =>
+        new(dataSource, new RefundApprovalPolicy(Options.Create(new RefundOptions
+        {
+            SecondApprovalThresholds = threshold is { } amount ? new() { ["acme"] = new() { ["USD"] = amount } } : new(),
+        })));
+
+    private static RefundDecisionCommand Command(
+        Guid id, string tenantId, RefundAction action, string approver, string keyName = "approver-key", DateTimeOffset? at = null) =>
+        new(id, tenantId, action, approver, keyName, at ?? Utc());
+
+    private sealed record Decision(
+        string TenantId, Guid RequestId, string Action, string Approver, string KeyName, DateTimeOffset DecidedAt,
+        decimal Amount, string Currency, string ResultingStatus);
+
+    private static async Task<List<Decision>> ReadDecisionsAsync(NpgsqlDataSource dataSource)
+    {
+        await using var command = dataSource.CreateCommand("""
+            SELECT tenant_id, refund_request_id, action, approver, key_name, decided_at, amount, currency, resulting_status
+            FROM refund_decisions
+            ORDER BY decided_at, id
+            """);
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var decisions = new List<Decision>();
+        while (await reader.ReadAsync(Ct))
+        {
+            decisions.Add(new Decision(
+                reader.GetString(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                reader.GetFieldValue<DateTimeOffset>(5), reader.GetDecimal(6), reader.GetString(7), reader.GetString(8)));
+        }
+
+        return decisions;
+    }
+
+    private static async Task<(string Status, string? DecidedBy)> ReadRequestAsync(NpgsqlDataSource dataSource, Guid id)
+    {
+        await using var command = dataSource.CreateCommand("SELECT status, decided_by FROM refund_requests WHERE id = $1");
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        Assert.True(await reader.ReadAsync(Ct));
+        return (reader.GetString(0), await reader.IsDBNullAsync(1, Ct) ? null : reader.GetString(1));
     }
 
     private static Task<IReadOnlyList<Migration>> MigrateAsync(NpgsqlDataSource dataSource) =>

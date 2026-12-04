@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -112,6 +112,32 @@ public class MigrationCatalogTests
                 CREATE UNIQUE INDEX IF NOT EXISTS ux_refund_requests_pending_order ON refund_requests (tenant_id, order_id) WHERE status = 'Pending';
                 """),
             Normalize(fourth.Sql));
+    }
+
+    [Fact]
+    public void Embedded_FifthMigrationCreatesAppendOnlyRefundDecisions()
+    {
+        var fifth = MigrationCatalog.Embedded[4];
+
+        Assert.Equal(5, fifth.Version);
+        Assert.Equal("create_refund_decisions", fifth.Name);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS refund_decisions (", fifth.Sql);
+        Assert.Contains("refund_request_id uuid          NOT NULL REFERENCES refund_requests (id)", fifth.Sql);
+        Assert.Contains("action            text          NOT NULL CHECK (action IN ('Approve', 'Reject'))", fifth.Sql);
+        Assert.Contains("resulting_status  text          NOT NULL CHECK (resulting_status IN ('Pending', 'Approved', 'Rejected'))", fifth.Sql);
+        Assert.Contains("CREATE INDEX IF NOT EXISTS ix_refund_decisions_request ON refund_decisions (refund_request_id, decided_at);", fifth.Sql);
+
+        // Idempotent and unqualified, so it reruns safely and follows the connection's search_path.
+        Assert.Contains("CREATE OR REPLACE FUNCTION refund_decisions_append_only()", fifth.Sql);
+        Assert.Contains("DROP TRIGGER IF EXISTS refund_decisions_no_update_delete ON refund_decisions;", fifth.Sql);
+        Assert.Contains("BEFORE UPDATE OR DELETE ON refund_decisions", fifth.Sql);
+        Assert.Contains("FOR EACH ROW EXECUTE FUNCTION refund_decisions_append_only();", fifth.Sql);
+        Assert.Contains("DROP TRIGGER IF EXISTS refund_decisions_no_truncate ON refund_decisions;", fifth.Sql);
+        Assert.Contains("BEFORE TRUNCATE ON refund_decisions", fifth.Sql);
+        Assert.Contains("FOR EACH STATEMENT EXECUTE FUNCTION refund_decisions_append_only();", fifth.Sql);
+        Assert.DoesNotContain("public.", fifth.Sql);
+        Assert.Equal(2, fifth.Sql.Split("CREATE TRIGGER ").Length - 1);
+        Assert.Equal(2, fifth.Sql.Split("DROP TRIGGER IF EXISTS ").Length - 1);
     }
 
     [Fact]

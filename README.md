@@ -71,7 +71,9 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - ASP.NET Core API that accepts tickets.
 - Per-tenant API keys (`X-Api-Key`): the tenant of every request comes from its key, and a key only creates and reads its own tenant's tickets.
 - Key roles: a `Tickets` key submits and reads tickets; a `RefundApprover` key lists and approves or rejects its tenant's refund requests (`/refund-requests`). A key has one role, so it cannot do both.
-- Rate limiting per tenant.
+- Named approvers: every `RefundApprover` key names the one person who holds it (`Approver`), and that person, not the key, is recorded as `decidedBy`. One key per person and tenant; approver keys are never shared.
+- Two approvers above a threshold: per tenant and currency, a refund above `Refunds:SecondApprovalThresholds` needs two different approvers. Every applied decision is written to the append-only `refund_decisions` audit table.
+- Rate limiting per tenant (planned for `/tickets`); `/refund-requests` already has a fixed-window limit per API key (`429` over the limit).
 - Publishes tickets to RabbitMQ and returns immediately (async processing).
 
 ### `.NET` — Agent Worker (`src/AgentWorker`)
@@ -259,28 +261,50 @@ export ApiKeys__Keys__0__Name="acme-20261201120000" ApiKeys__Keys__0__TenantId="
 
 A tenant may have several keys (for rotation). The Gateway refuses to start when an entry has an empty or duplicate name, an invalid tenant, an unknown role, or a hash that is not 64 lowercase hex characters or is used twice. With no keys configured it starts, and every ticket request gets `401`. To revoke a key, remove its entry and restart.
 
-Each entry also has a `Role`: `Tickets` (the default, so entries without a role keep working) or `RefundApprover`, spelt exactly. A `Tickets` key gets `403` on `/refund-requests`, and a `RefundApprover` key gets `403` on `/tickets`. Generate an approver key for a human who decides refunds:
+Each entry also has a `Role`: `Tickets` (the default, so entries without a role keep working) or `RefundApprover`, spelt exactly. A `Tickets` key gets `403` on `/refund-requests`, and a `RefundApprover` key gets `403` on `/tickets`. Generate an approver key for the human who decides refunds, named with `--approver` (a lowercase handle or email address, 1-64 characters of `a-z`, `0-9`, `.`, `_`, `@`, `-`):
 
 ```bash
-dotnet run --project src/Gateway -- new-api-key acme --role RefundApprover
+dotnet run --project src/Gateway -- new-api-key acme --role RefundApprover --approver jane.doe
 # sp_...
-# { "Name": "acme-20261201120000", "TenantId": "acme", "Sha256": "<64 hex>", "Role": "RefundApprover" }
+# { "Name": "acme-20261201120000", "TenantId": "acme", "Sha256": "<64 hex>", "Role": "RefundApprover", "Approver": "jane.doe" }
 dotnet user-secrets set "ApiKeys:Keys:1:Role" "RefundApprover" --project src/Gateway   # plus Name, TenantId, Sha256 as above
+dotnet user-secrets set "ApiKeys:Keys:1:Approver" "jane.doe" --project src/Gateway
 ```
 
-An approver works only on the key's own tenant's refund requests (table `refund_requests`, at most one Pending request per order). The entry's `Name` is recorded as the decider:
+**One key per person; approver keys are never shared: each human gets their own key, and a key is revoked when its holder leaves.** The `Approver` must be the person's one canonical identity, for example their company email address (`jane.doe@example.com`), and the same person must never be configured under two names (say `jane.doe` and `jdoe`): the two-approver check compares names, so one person under two names could approve a refund twice. The Gateway refuses to start when a `RefundApprover` entry has no valid `Approver`, when a `Tickets` entry has one, or when two `RefundApprover` entries of the same tenant name the same `Approver` (the same person may hold a key in another tenant). To rotate an approver's key, replace the entry and restart. Approver entries made before `Approver` existed stop the Gateway from starting until you add it.
+
+An approver works only on the key's own tenant's refund requests (table `refund_requests`, at most one Pending request per order). The key's `Approver`, the person, is recorded as `decidedBy`:
 
 ```bash
 curl -s http://localhost:5270/refund-requests -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
 # 200 { "items": [ { "id": "<id>", "ticketId": "<ticket id>", "orderId": "ord-1001", "paymentIds": ["pay-1001"],
-#       "amount": 450.00, "currency": "USD", "reason": "...", "status": "Pending", "createdAt": "...", ... } ] }
+#       "amount": 450.00, "currency": "USD", "reason": "...", "status": "Pending", "createdAt": "...", ...,
+#       "approvedBy": [], "requiredApprovals": 1 } ] }
 
 curl -s -X POST http://localhost:5270/refund-requests/<id>/approve -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
-# 200 { ..., "status": "Approved", "decidedAt": "...", "decidedBy": "acme-20261201120000" }
+# 200 { ..., "status": "Approved", "decidedAt": "...", "decidedBy": "jane.doe", "approvedBy": ["jane.doe"], "requiredApprovals": 1 }
 curl -s -X POST http://localhost:5270/refund-requests/<id>/reject -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
 ```
 
-The list returns up to 100 Pending requests, oldest first. A decision is one atomic Pending → Approved/Rejected change, so two approvers cannot both decide the same request: the second gets `409`. An unknown id and another tenant's id both get the same empty `404`. **Approval records the decision only**: the sample marketplace is read-only, so no money moves and the requester is not told yet. The Agent Worker creates the requests: each valid `issue_refund` proposal becomes a Pending request, and a second proposal for an order that already has one adds no row.
+The list returns up to 100 Pending requests, oldest first. Each decision runs in one transaction that locks the request, so two approvers cannot both decide it: once it is Approved or Rejected, any later decision gets `409`. An unknown id and another tenant's id both get the same empty `404`.
+
+**Second approval above a threshold.** Per tenant and currency, a request whose amount is strictly above the configured threshold needs two approvals from two different approvers:
+
+```bash
+dotnet user-secrets set "Refunds:SecondApprovalThresholds:acme:USD" "500" --project src/Gateway
+# or: export Refunds__SecondApprovalThresholds__acme__USD=500
+```
+
+A tenant with no thresholds keeps single approval. A tenant with thresholds that has none for a request's currency needs two approvals for any amount in that currency (fail closed). The Gateway refuses to start on an invalid tenant, a currency that is not three uppercase letters or an amount of zero or less. The Gateway reads the thresholds once, at startup: a changed threshold applies only after a restart, and then also to requests that already have their first approval. Above the threshold, the first approval returns `200` with `"status": "Pending"`, `"approvedBy": ["jane.doe"]` and `"requiredApprovals": 2`; the same approver approving again gets `409` ("A second, different approver must approve this refund request."); a key held by a different approver then gets `200` with `"status": "Approved"` and `"decidedBy"` set to that second approver. A single rejection, by any approver at any point (also after the first approval), rejects the request.
+
+**Audit log.** Every applied decision (a first approval, a final approval, a rejection) adds one row to `refund_decisions`, in the same transaction as the status change: the tenant, the request id, the action, the approver, the key name, `decided_at`, the amount and currency, and the resulting status. A `404`, a `409` or a `429` writes no row (they stay in the logs). The table is append-only: triggers make every `UPDATE`, `DELETE` and `TRUNCATE` on it fail. The table owner can still drop those triggers, until the Gateway connects with a separate role that does not own the schema. For now the log is read in SQL:
+
+```sql
+SELECT decided_at, action, approver, key_name, amount, currency, resulting_status
+FROM refund_decisions WHERE refund_request_id = '<id>' ORDER BY decided_at;
+```
+
+**Rate limit.** Every `/refund-requests` endpoint shares one fixed window per API key: `Refunds:RateLimit:PermitLimit` requests (default `60`, 1-10000) per `Refunds:RateLimit:Window` (default `00:01:00`, at most one hour). Over the limit the Gateway answers `429` without touching the database. A request with no key, an invalid key or the wrong role gets `401` or `403` first and uses up no key's budget. An authenticated request without a key name, which the Gateway never produces, always gets `429` (fail closed) instead of sharing an unnamed budget. The windows are kept in memory per Gateway instance. **Approval records the decision only**: the sample marketplace is read-only, so no money moves and the requester is not told yet. The Agent Worker creates the requests: each valid `issue_refund` proposal becomes a Pending request, and a second proposal for an order that already has one adds no row.
 
 Submit a ticket, then poll it until it is answered:
 

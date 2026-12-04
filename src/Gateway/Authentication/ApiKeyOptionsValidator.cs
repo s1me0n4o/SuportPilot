@@ -5,7 +5,9 @@ namespace SupportPilot.Gateway.Authentication;
 
 /// <summary>
 /// Rejects key entries with an empty or duplicate name, an invalid tenant, an undefined role, or a hash
-/// that is not 64 lowercase hex characters or is used twice. Messages name the entry, never its hash.
+/// that is not 64 lowercase hex characters or is used twice. A <see cref="ApiKeyRole.RefundApprover"/> entry needs a
+/// valid <see cref="ApiKeyEntry.Approver"/> that no other approver entry of its tenant uses (one key per human
+/// approver); a <see cref="ApiKeyRole.Tickets"/> entry must not have one. Messages name the entry, never its hash.
 /// </summary>
 public sealed partial class ApiKeyOptionsValidator : IValidateOptions<ApiKeyOptions>
 {
@@ -14,6 +16,7 @@ public sealed partial class ApiKeyOptionsValidator : IValidateOptions<ApiKeyOpti
         var failures = new List<string>();
         var names = new HashSet<string>(StringComparer.Ordinal);
         var hashes = new HashSet<string>(StringComparer.Ordinal);
+        var approvers = new HashSet<(string TenantId, string Approver)>();
 
         var keys = options.Keys ?? [];
         for (var i = 0; i < keys.Count; i++)
@@ -43,6 +46,24 @@ public sealed partial class ApiKeyOptionsValidator : IValidateOptions<ApiKeyOpti
             if (!Enum.IsDefined(entry.Role))
             {
                 failures.Add($"{label}: Role must be one of {string.Join(", ", Enum.GetNames<ApiKeyRole>())}.");
+            }
+
+            if (entry.Role == ApiKeyRole.RefundApprover)
+            {
+                if (!ApproverName.IsValid(entry.Approver))
+                {
+                    failures.Add(
+                        $"{label}: Approver is required for a {nameof(ApiKeyRole.RefundApprover)} key and must be a lowercase " +
+                        $"handle or email address of 1-{ApproverName.MaxLength} characters (a-z, 0-9, '.', '_', '@', '-').");
+                }
+                else if (!approvers.Add((entry.TenantId ?? string.Empty, entry.Approver!)))
+                {
+                    failures.Add($"{label}: Approver is used by another {nameof(ApiKeyRole.RefundApprover)} key of the same tenant (one key per human approver).");
+                }
+            }
+            else if (entry.Approver is not null)
+            {
+                failures.Add($"{label}: Approver is only allowed on a {nameof(ApiKeyRole.RefundApprover)} key.");
             }
 
             if (entry.Sha256 is null || !Sha256Pattern().IsMatch(entry.Sha256))

@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
@@ -265,6 +267,7 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
                 new($"{ApiKeyOptions.SectionName}:Keys:1:TenantId", "acme"),
                 new($"{ApiKeyOptions.SectionName}:Keys:1:Sha256", ApiKeyHasher.Hash("sp_role-test-b")),
                 new($"{ApiKeyOptions.SectionName}:Keys:1:Role", "RefundApprover"),
+                new($"{ApiKeyOptions.SectionName}:Keys:1:Approver", "jane.doe"),
             ])
             .Build();
         var services = new ServiceCollection();
@@ -273,6 +276,95 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
 
         var keys = provider.GetRequiredService<IOptions<ApiKeyOptions>>().Value.Keys;
         Assert.Equal([ApiKeyRole.Tickets, ApiKeyRole.RefundApprover], keys.Select(key => key.Role));
+        Assert.Equal([null, "jane.doe"], keys.Select(key => key.Approver));
+    }
+
+    // Index 0 is the acme Tickets key, 2 the first acme approver key, 3 the other tenant's approver key and 4 the
+    // second acme approver key (see TestApiKeys.Entries).
+    [Theory]
+    [InlineData(2, "", "Approver is required")]
+    [InlineData(2, "Jane.Doe", "Approver is required")]
+    [InlineData(2, "jane doe", "Approver is required")]
+    [InlineData(2, "a12345678901234567890123456789012345678901234567890123456789012345", "Approver is required")]
+    [InlineData(0, "jane.doe", "Approver is only allowed on a RefundApprover key")]
+    [InlineData(4, TestApiKeys.AcmeApproverPerson, "one key per human approver")]
+    public void Startup_InvalidApproverConfig_Fails(int index, string approver, string expectedMessage)
+    {
+        var setting = $"{ApiKeyOptions.SectionName}:Keys:{index}:Approver";
+        using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(setting, approver));
+
+        StartupAssert.Fails(factory);
+
+        var exception = StartupAssert.OptionsValidationFails<ApiKeyOptions>(
+            (services, configuration) => services.AddApiKeyAuthentication(configuration),
+            KeySettings(new KeyValuePair<string, string?>(setting, approver)));
+        Assert.Contains($"ApiKeys:Keys:{index} ('{TestApiKeys.Entries[index].Name}')", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(TestApiKeys.Entries[index].Sha256, exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SameApproverInAnotherTenant_Starts()
+    {
+        // Key 3 is the other tenant's approver key: the acme approver may hold a key there too.
+        var setting = $"{ApiKeyOptions.SectionName}:Keys:3:Approver";
+        using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(setting, TestApiKeys.AcmeApproverPerson));
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync(HealthEndpoints.Path, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(TestApiKeys.AcmeApproverPerson, factory.Services.GetRequiredService<IOptions<ApiKeyOptions>>().Value.Keys[3].Approver);
+    }
+
+    [Theory]
+    [InlineData(TestApiKeys.AcmeApprover, TestApiKeys.AcmeApproverPerson)]
+    [InlineData(TestApiKeys.AcmeSecondApprover, TestApiKeys.AcmeSecondApproverPerson)]
+    [InlineData(TestApiKeys.OtherApprover, TestApiKeys.OtherApproverPerson)]
+    [InlineData(TestApiKeys.Acme, null)]
+    [InlineData(TestApiKeys.Other, null)]
+    public async Task AuthenticatedKey_CarriesApproverClaimOnlyForApproverKeys(string key, string? expectedApprover)
+    {
+        var principals = new System.Collections.Concurrent.ConcurrentQueue<System.Security.Claims.ClaimsPrincipal>();
+        using var factory = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.AddSingleton<IStartupFilter>(new CapturePrincipalStartupFilter(principals))));
+        using var client = factory.CreateClient();
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, HealthEndpoints.Path);
+        request.Headers.Add(HeaderName, key);
+        using var response = await client.SendAsync(request, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var principal = Assert.Single(principals);
+        Assert.Equal(expectedApprover, principal.FindFirst(TenantClaims.ApproverClaimType)?.Value);
+        if (expectedApprover is null)
+        {
+            Assert.Throws<InvalidOperationException>(() => TenantClaims.GetApprover(principal));
+        }
+        else
+        {
+            Assert.Equal(expectedApprover, TenantClaims.GetApprover(principal));
+        }
+    }
+
+    /// <summary>Authenticates each request with the API key scheme and keeps the resulting principal.</summary>
+    private sealed class CapturePrincipalStartupFilter(
+        System.Collections.Concurrent.ConcurrentQueue<System.Security.Claims.ClaimsPrincipal> principals) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, nextMiddleware) =>
+            {
+                var result = await context.AuthenticateAsync(ApiKeyAuthenticationHandler.SchemeName);
+                if (result.Principal is not null)
+                {
+                    principals.Enqueue(result.Principal);
+                }
+
+                await nextMiddleware(context);
+            });
+            next(app);
+        };
     }
 
     [Fact]
@@ -300,6 +392,10 @@ public class ApiKeyAuthenticationTests : IClassFixture<GatewayAppFactory>
             settings[prefix + nameof(ApiKeyEntry.TenantId)] = entry.TenantId;
             settings[prefix + nameof(ApiKeyEntry.Sha256)] = entry.Sha256;
             settings[prefix + nameof(ApiKeyEntry.Role)] = entry.Role.ToString();
+            if (entry.Approver is not null)
+            {
+                settings[prefix + nameof(ApiKeyEntry.Approver)] = entry.Approver;
+            }
         }
 
         foreach (var (key, value) in overrides)
