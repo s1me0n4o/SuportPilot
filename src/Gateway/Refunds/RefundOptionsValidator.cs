@@ -1,12 +1,13 @@
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using SupportPilot.Gateway.Authentication;
+using SupportPilot.Gateway.Refunds.Execution;
 
 namespace SupportPilot.Gateway.Refunds;
 
 /// <summary>
 /// Rejects a threshold under an invalid tenant or a currency that is not three uppercase letters, an amount of zero or
-/// less, and rate-limit settings out of range. Messages name the configuration path.
+/// less, and rate-limit and execution settings out of range. Messages name the configuration path.
 /// </summary>
 public sealed partial class RefundOptionsValidator : IValidateOptions<RefundOptions>
 {
@@ -55,6 +56,29 @@ public sealed partial class RefundOptionsValidator : IValidateOptions<RefundOpti
             if (rateLimit.Window <= TimeSpan.Zero || rateLimit.Window > RefundRateLimitOptions.MaxWindow)
             {
                 failures.Add($"{RateLimitPath}:{nameof(RefundRateLimitOptions.Window)} must be more than zero and at most {RefundRateLimitOptions.MaxWindow}.");
+            }
+        }
+
+        var execution = options.Execution;
+        if (execution is null)
+        {
+            failures.Add($"{RefundExecutionOptions.SectionName} is required.");
+        }
+        else
+        {
+            if (execution.PollInterval < RefundExecutionOptions.MinPollInterval || execution.PollInterval > RefundExecutionOptions.MaxPollInterval)
+            {
+                failures.Add($"{RefundExecutionOptions.SectionName}:{nameof(RefundExecutionOptions.PollInterval)} must be between {RefundExecutionOptions.MinPollInterval} and {RefundExecutionOptions.MaxPollInterval}.");
+            }
+
+            if (execution.BatchSize is < 1 or > RefundExecutionOptions.MaxBatchSize)
+            {
+                failures.Add($"{RefundExecutionOptions.SectionName}:{nameof(RefundExecutionOptions.BatchSize)} must be between 1 and {RefundExecutionOptions.MaxBatchSize}.");
+            }
+
+            if (execution.RequestTimeout <= TimeSpan.Zero || execution.RequestTimeout > RefundExecutionOptions.MaxRequestTimeout)
+            {
+                failures.Add($"{RefundExecutionOptions.SectionName}:{nameof(RefundExecutionOptions.RequestTimeout)} must be more than zero and at most {RefundExecutionOptions.MaxRequestTimeout}.");
             }
         }
 

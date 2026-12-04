@@ -136,7 +136,7 @@ public class PostgresMigrationRunnerIntegrationTests
         stopwatch.Stop();
 
         Assert.Equal([1, 2, 3, 4, 5, 6], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 

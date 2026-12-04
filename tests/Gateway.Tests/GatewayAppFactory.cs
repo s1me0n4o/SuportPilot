@@ -11,7 +11,8 @@ namespace SupportPilot.Gateway.Tests;
 /// <summary>
 /// The Gateway under test, with the migration runner replaced by a fake so no test touches
 /// PostgreSQL (the factory runs in Development, where migrations run on startup), and the
-/// <see cref="TestApiKeys"/> configured unless <see cref="ConfigureApiKeys"/> is false.
+/// <see cref="TestApiKeys"/> configured unless <see cref="ConfigureApiKeys"/> is false. Refund execution is off, so
+/// no background poller touches PostgreSQL or the marketplace.
 /// </summary>
 public class GatewayAppFactory : WebApplicationFactory<Program>
 {
@@ -21,6 +22,8 @@ public class GatewayAppFactory : WebApplicationFactory<Program>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.UseSetting("Refunds:Execution:Enabled", "false");
+
         if (ConfigureApiKeys)
         {
             for (var i = 0; i < TestApiKeys.Entries.Count; i++)

@@ -1,4 +1,5 @@
 using SupportPilot.Gateway.Refunds;
+using SupportPilot.Gateway.Refunds.Execution;
 
 namespace SupportPilot.Gateway.Tests.Refunds;
 
@@ -38,6 +39,29 @@ public class RefundOptionsValidatorTests
         Assert.True(new RefundOptionsValidator().Validate(null, options).Succeeded);
     }
 
+    [Fact]
+    public void ExecutionDefaults_AreOffEvery10sBatch20Timeout30s()
+    {
+        var execution = new RefundOptions().Execution;
+
+        Assert.False(execution.Enabled);
+        Assert.Equal(TimeSpan.FromSeconds(10), execution.PollInterval);
+        Assert.Equal(20, execution.BatchSize);
+        Assert.Equal(TimeSpan.FromSeconds(30), execution.RequestTimeout);
+    }
+
+    [Theory]
+    [InlineData("00:00:01", 1, "00:00:00.0000001")]
+    [InlineData("01:00:00", 100, "00:05:00")]
+    public void ExecutionBounds_Succeed(string pollInterval, int batchSize, string requestTimeout)
+    {
+        var options = Execution(TimeSpan.Parse(pollInterval), batchSize, TimeSpan.Parse(requestTimeout));
+
+        var result = new RefundOptionsValidator().Validate(null, options);
+
+        Assert.True(result.Succeeded, result.FailureMessage);
+    }
+
     // Keyed by description so the theory data stays serializable.
     private static readonly Dictionary<string, (RefundOptions Options, string ExpectedMessage)> InvalidConfigs = new()
     {
@@ -57,6 +81,16 @@ public class RefundOptionsValidatorTests
         ["negative window"] = (RateLimit(60, TimeSpan.FromSeconds(-1)), "Refunds:RateLimit:Window"),
         ["window over an hour"] = (RateLimit(60, TimeSpan.FromHours(1).Add(TimeSpan.FromTicks(1))), "Refunds:RateLimit:Window"),
         ["no rate limit"] = (new RefundOptions { RateLimit = null! }, "Refunds:RateLimit is required"),
+        ["poll interval under 1s"] = (Execution(pollInterval: TimeSpan.FromMilliseconds(999)), "Refunds:Execution:PollInterval must be between 00:00:01 and 01:00:00"),
+        ["zero poll interval"] = (Execution(pollInterval: TimeSpan.Zero), "Refunds:Execution:PollInterval"),
+        ["poll interval over an hour"] = (Execution(pollInterval: TimeSpan.FromHours(1).Add(TimeSpan.FromTicks(1))), "Refunds:Execution:PollInterval"),
+        ["batch size 0"] = (Execution(batchSize: 0), "Refunds:Execution:BatchSize must be between 1 and 100"),
+        ["negative batch size"] = (Execution(batchSize: -1), "Refunds:Execution:BatchSize"),
+        ["batch size 101"] = (Execution(batchSize: 101), "Refunds:Execution:BatchSize must be between 1 and 100"),
+        ["zero request timeout"] = (Execution(requestTimeout: TimeSpan.Zero), "Refunds:Execution:RequestTimeout must be more than zero and at most 00:05:00"),
+        ["negative request timeout"] = (Execution(requestTimeout: TimeSpan.FromSeconds(-1)), "Refunds:Execution:RequestTimeout"),
+        ["request timeout over 5 min"] = (Execution(requestTimeout: TimeSpan.FromMinutes(5).Add(TimeSpan.FromTicks(1))), "Refunds:Execution:RequestTimeout"),
+        ["no execution"] = (new RefundOptions { Execution = null! }, "Refunds:Execution is required"),
     };
 
     public static TheoryData<string> InvalidConfigNames => new(InvalidConfigs.Keys);
@@ -82,8 +116,26 @@ public class RefundOptionsValidatorTests
         Assert.Equal(4, new RefundOptionsValidator().Validate(null, options).Failures!.Count());
     }
 
+    [Fact]
+    public void SeveralExecutionErrors_AreAllReported()
+    {
+        var options = Execution(TimeSpan.Zero, 0, TimeSpan.Zero);
+
+        Assert.Equal(3, new RefundOptionsValidator().Validate(null, options).Failures!.Count());
+    }
+
     private static RefundOptions Thresholds(string tenantId, string currency, decimal amount) =>
         new() { SecondApprovalThresholds = new() { [tenantId] = new() { [currency] = amount } } };
+
+    private static RefundOptions Execution(TimeSpan? pollInterval = null, int batchSize = 20, TimeSpan? requestTimeout = null) => new()
+    {
+        Execution = new RefundExecutionOptions
+        {
+            PollInterval = pollInterval ?? TimeSpan.FromSeconds(10),
+            BatchSize = batchSize,
+            RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(30),
+        },
+    };
 
     private static RefundOptions RateLimit(int permitLimit, TimeSpan window) =>
         new() { RateLimit = new RefundRateLimitOptions { PermitLimit = permitLimit, Window = window } };

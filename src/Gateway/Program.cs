@@ -2,7 +2,9 @@ using SupportPilot.Database;
 using SupportPilot.Gateway;
 using SupportPilot.Gateway.Authentication;
 using SupportPilot.Gateway.Refunds;
+using SupportPilot.Gateway.Refunds.Execution;
 using SupportPilot.Gateway.Tickets;
+using SupportPilot.Marketplace;
 
 if (ApiKeyCommand.IsRequested(args))
 {
@@ -16,6 +18,8 @@ builder.Services.AddHealthChecks();
 builder.Services.AddApiKeyAuthentication(builder.Configuration);
 builder.Services.AddTickets(builder.Configuration);
 builder.Services.AddRefundRequests(builder.Configuration);
+builder.Services.AddSampleMarketplaceWithRefunds();
+builder.Services.AddRefundExecution(builder.Configuration);
 builder.Services.AddDatabaseMigrations(builder.Configuration);
 
 var app = builder.Build();
