@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -227,6 +227,20 @@ public class MigrationCatalogTests
         Assert.Equal(2, seventh.Sql.Split("CREATE TRIGGER ").Length - 1);
         Assert.Equal(2, seventh.Sql.Split("DROP TRIGGER IF EXISTS ").Length - 1);
         Assert.DoesNotContain("public.", seventh.Sql);
+    }
+
+    [Fact]
+    public void Embedded_EighthMigrationCreatesFencingTokenSequenceIdempotently()
+    {
+        var eighth = MigrationCatalog.Embedded[7];
+
+        Assert.Equal(8, eighth.Version);
+        Assert.Equal("create_refund_executor_fencing_tokens", eighth.Name);
+        Assert.Contains(
+            "CREATE SEQUENCE IF NOT EXISTS refund_executor_fencing_tokens AS bigint START WITH 1 INCREMENT BY 1 NO CYCLE;",
+            eighth.Sql);
+        Assert.Equal(1, eighth.Sql.Split("CREATE SEQUENCE").Length - 1);
+        Assert.DoesNotContain("public.", eighth.Sql);
     }
 
     [Fact]

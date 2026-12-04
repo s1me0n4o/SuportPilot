@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -65,6 +65,7 @@ public class PostgresMigrationRunnerIntegrationTests
         Assert.True(await ColumnExistsAsync(schema.DataSource, "next_attempt_at", "refund_requests"));
         Assert.Equal(["refund_decisions_no_truncate", "refund_decisions_no_update_delete"], await TriggersAsync(schema.DataSource));
         Assert.Equal(["refund_executions_no_truncate", "refund_executions_no_update_delete"], await TriggersAsync(schema.DataSource, "refund_executions"));
+        Assert.True(await SequenceExistsAsync(schema.DataSource, "refund_executor_fencing_tokens"));
 
         // The audit migration's SQL itself is idempotent: running it again keeps one copy of each trigger.
         await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[4].Sql);
@@ -74,6 +75,19 @@ public class PostgresMigrationRunnerIntegrationTests
         await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[5].Sql);
         await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[6].Sql);
         Assert.Equal(["refund_executions_no_truncate", "refund_executions_no_update_delete"], await TriggersAsync(schema.DataSource, "refund_executions"));
+
+        // And the fencing token migration's: the sequence is kept, and with it the tokens already handed out.
+        await using (var next = schema.DataSource.CreateCommand("SELECT nextval('refund_executor_fencing_tokens')"))
+        {
+            Assert.Equal(1L, await next.ExecuteScalarAsync(Ct));
+        }
+
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[7].Sql);
+        Assert.True(await SequenceExistsAsync(schema.DataSource, "refund_executor_fencing_tokens"));
+        await using (var next = schema.DataSource.CreateCommand("SELECT nextval('refund_executor_fencing_tokens')"))
+        {
+            Assert.Equal(2L, await next.ExecuteScalarAsync(Ct));
+        }
     }
 
     [Fact]
@@ -92,9 +106,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -144,8 +158,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 
@@ -189,6 +203,15 @@ public class PostgresMigrationRunnerIntegrationTests
     {
         await using var command = dataSource.CreateCommand("SELECT to_regclass($1) IS NOT NULL");
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = relation });
+        return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    // Looks in the test's schema only.
+    private static async Task<bool> SequenceExistsAsync(NpgsqlDataSource dataSource, string sequence)
+    {
+        await using var command = dataSource.CreateCommand(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.sequences WHERE sequence_schema = current_schema() AND sequence_name = $1)");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = sequence });
         return (bool)(await command.ExecuteScalarAsync(Ct))!;
     }
 

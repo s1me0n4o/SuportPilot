@@ -103,7 +103,7 @@ public class RefundExecutionStoreIntegrationTests
             await InsertAsync(schema.DataSource, "acme", ticket, "Failed", Utc(), executedAt: Utc(), failureReason: "not_client", legacy: true),
         };
 
-        Assert.Equal([7], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
+        Assert.Equal([7, 8], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
 
         foreach (var id in ids)
         {
