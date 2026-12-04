@@ -55,7 +55,17 @@ public class McpServerServiceCollectionExtensionsTests
 
         Assert.Equal(new TicketContext("acme", "usr-1001"), host.Services.GetRequiredService<TicketContext>());
         Assert.Same(host.Services.GetRequiredService<TicketContext>(), host.Services.GetRequiredService<TicketContext>());
-        Assert.IsType<InMemoryMarketplaceReader>(host.Services.GetRequiredService<IMarketplaceReader>());
+        Assert.IsType<InMemoryMarketplace>(host.Services.GetRequiredService<IMarketplaceReader>());
+    }
+
+    [Fact]
+    public void Resolve_McpServerHost_HasNoRefundWriter()
+    {
+        // The MCP server only proposes refunds: it can never move money.
+        using var host = BuildHost(
+            new Dictionary<string, string?> { ["Ticket:TenantId"] = "acme", ["Ticket:RequesterId"] = "usr-1001" }, stdio: true);
+
+        Assert.Null(host.Services.GetService<IMarketplaceRefundWriter>());
     }
 
     [Fact]
