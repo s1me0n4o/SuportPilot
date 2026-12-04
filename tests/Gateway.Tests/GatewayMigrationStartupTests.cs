@@ -47,9 +47,11 @@ public class GatewayMigrationStartupTests
     [Fact]
     public void Gateway_RegistersPostgresRunnerAndStartupService()
     {
-        // A plain factory (no fake runner): resolving the runner must not connect.
-        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-            builder.UseSetting("Database:MigrateOnStartup", "false"));
+        // A plain factory (no fake runner): resolving the runner must not connect. Refund execution is off too, or its
+        // poller would take the real refund executor lease while the opt-in lease tests run.
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
+            .UseSetting("Database:MigrateOnStartup", "false")
+            .UseSetting("Refunds:Execution:Enabled", "false"));
 
         Assert.IsType<PostgresMigrationRunner>(factory.Services.GetRequiredService<IMigrationRunner>());
         Assert.Contains(

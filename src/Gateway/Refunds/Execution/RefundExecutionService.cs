@@ -13,7 +13,10 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 /// <remarks>
 /// When an <see cref="IProcessLocalRefundWriter"/> is registered (a refund writer whose idempotency records live in this
 /// process only), the service holds the <see cref="IRefundExecutorLease"/> before every list and again before every
-/// request, so an instance that lost the lease mid-batch stops before its next backend call. The registration decides,
+/// request, so an instance that lost the lease mid-batch stops before its next backend call. The fencing token from the
+/// check just before a request goes with that request to the marketplace, which refuses (fences) a call whose token is
+/// older than one it has seen; a fenced Gateway logs Critical and throws, which stops the host, just as when it finds the
+/// lease held elsewhere. Without a process-local writer the lease is never asked and the token is null. The registration decides,
 /// not the type of the resolved <see cref="IMarketplaceRefundWriter"/>, so a decorator around the writer cannot turn the
 /// guard off. When another Gateway holds the lease, the service logs Critical and throws, which stops the host: two
 /// processes would each refund once with the same key. When the lease cannot be checked (for example the database is
@@ -68,7 +71,7 @@ public sealed partial class RefundExecutionService : BackgroundService
 
     private async Task PollAsync(CancellationToken stoppingToken)
     {
-        if (_processLocalWriter && !await HoldLeaseAsync(stoppingToken))
+        if (_processLocalWriter && await HoldLeaseAsync(stoppingToken) is null)
         {
             return;
         }
@@ -89,14 +92,26 @@ public sealed partial class RefundExecutionService : BackgroundService
         foreach (var key in due)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            if (_processLocalWriter && !await HoldLeaseAsync(stoppingToken))
+            long? fencingToken = null;
+            if (_processLocalWriter)
             {
-                return;
+                fencingToken = await HoldLeaseAsync(stoppingToken);
+                if (fencingToken is null)
+                {
+                    return;
+                }
             }
 
             try
             {
-                await _executor.ExecuteAsync(key.Id, key.TenantId, stoppingToken);
+                await _executor.ExecuteAsync(key.Id, key.TenantId, fencingToken, stoppingToken);
+            }
+            catch (RefundFencedException)
+            {
+                // A newer lease holder has called the marketplace: this Gateway must not execute refunds any more.
+                LogFenced(_logger, key.Id, key.TenantId);
+                throw new InvalidOperationException(
+                    "The marketplace fenced this Gateway's refund call: a newer refund executor lease holder exists; refund execution stops.");
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
@@ -106,30 +121,32 @@ public sealed partial class RefundExecutionService : BackgroundService
         }
     }
 
-    /// <summary>True when this Gateway holds the lease; false to skip the rest of this poll. Throws when another Gateway holds it.</summary>
-    private async Task<bool> HoldLeaseAsync(CancellationToken stoppingToken)
+    /// <summary>
+    /// The fencing token of this Gateway's hold; null to skip the rest of this poll. Throws when another Gateway holds it.
+    /// </summary>
+    private async Task<long?> HoldLeaseAsync(CancellationToken stoppingToken)
     {
-        bool held;
+        long? token;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             timeout.CancelAfter(_options.RequestTimeout);
-            held = await _lease.TryHoldAsync(timeout.Token);
+            token = await _lease.TryHoldAsync(timeout.Token);
         }
         catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
         {
             LogLeaseUnavailable(_logger, exception.GetType().FullName);
-            return false;
+            return null;
         }
 
-        if (!held)
+        if (token is null)
         {
             LogLeaseHeldElsewhere(_logger);
             throw new InvalidOperationException(
                 "Another Gateway instance executes refunds against its own in-memory marketplace; refund execution stops.");
         }
 
-        return true;
+        return token;
     }
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Approved refund requests could not be listed ({ErrorType}); retrying on the next poll.")]
@@ -143,4 +160,7 @@ public sealed partial class RefundExecutionService : BackgroundService
 
     [LoggerMessage(Level = LogLevel.Critical, Message = "Another Gateway instance executes refunds against its own in-memory marketplace; this instance stops executing refunds. Run refund execution in one Gateway only.")]
     private static partial void LogLeaseHeldElsewhere(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Refund request {RequestId} for tenant {TenantId}: the marketplace fenced the call, a newer refund executor lease holder exists; this instance stops executing refunds. It stays Approved.")]
+    private static partial void LogFenced(ILogger logger, Guid requestId, string tenantId);
 }

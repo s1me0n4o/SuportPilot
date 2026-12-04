@@ -6,8 +6,11 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 
 public interface IRefundExecutor
 {
-    /// <summary>Claims and executes one Approved refund request once; see <see cref="RefundExecutor"/>.</summary>
-    Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken);
+    /// <summary>
+    /// Claims and executes one Approved refund request once, sending <paramref name="fencingToken"/> (the executor lease's
+    /// token, or null without a lease) to the marketplace; see <see cref="RefundExecutor"/>.
+    /// </summary>
+    Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, long? fencingToken, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -25,7 +28,9 @@ public sealed record RefundExecutionOutcome(RefundClaimResult Claim, RefundExecu
 /// The stored amount and payment ids are only a snapshot: the marketplace re-checks them against the live records. When
 /// the backend call throws or the request runs past <see cref="RefundExecutionOptions.RequestTimeout"/>, nothing is
 /// recorded, the request stays Approved with its attempt counted and the exception propagates; a later attempt, after
-/// the backoff, replays the backend's result through the same key.
+/// the backoff, replays the backend's result through the same key. When the backend fences the call
+/// (<see cref="PaymentRefundResult.Fenced"/>: the lease token is older than one it has seen), nothing is recorded either,
+/// and <see cref="RefundFencedException"/> propagates: this Gateway no longer holds the lease.
 /// </summary>
 public sealed partial class RefundExecutor : IRefundExecutor
 {
@@ -56,7 +61,7 @@ public sealed partial class RefundExecutor : IRefundExecutor
 
     public static string FailedAnswer(string orderId) => RefundExecutionAnswers.Failed(orderId);
 
-    public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+    public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, long? fencingToken, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
 
@@ -74,7 +79,7 @@ public sealed partial class RefundExecutor : IRefundExecutor
             {
                 execution = await _store.ExecuteAsync(id, tenantId, claimed.Attempt, async (refund, token) =>
                 {
-                    var record = await RefundAsync(refund, token);
+                    var record = await RefundAsync(refund, fencingToken, token);
                     failureCode = record.FailureCode;
                     return record;
                 }, timeout.Token);
@@ -139,7 +144,7 @@ public sealed partial class RefundExecutor : IRefundExecutor
         }
     }
 
-    private async Task<RefundExecutionRecord> RefundAsync(ApprovedRefund refund, CancellationToken cancellationToken)
+    private async Task<RefundExecutionRecord> RefundAsync(ApprovedRefund refund, long? fencingToken, CancellationToken cancellationToken)
     {
         // Every field comes from the stored request; the key makes a retry replay the first result.
         var result = await _writer.RefundPaymentsAsync(
@@ -150,7 +155,8 @@ public sealed partial class RefundExecutor : IRefundExecutor
                 refund.RequesterId,
                 refund.PaymentIds,
                 refund.Amount,
-                refund.Currency),
+                refund.Currency,
+                fencingToken),
             cancellationToken);
         var executedAt = _timeProvider.GetUtcNow();
 
@@ -168,6 +174,8 @@ public sealed partial class RefundExecutor : IRefundExecutor
                 RefundFailureCodes.For(refused.Reason),
                 executedAt,
                 RefundExecutionAnswers.ForRefusal(refused.Reason, refund.OrderId)),
+            // Not a verdict on the request: throwing rolls back the store's transaction, so nothing is recorded.
+            PaymentRefundResult.Fenced => throw new RefundFencedException(),
             _ => throw new InvalidOperationException("The marketplace returned an unknown refund result."),
         };
     }

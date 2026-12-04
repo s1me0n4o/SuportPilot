@@ -9,7 +9,9 @@ namespace SupportPilot.Marketplace;
 /// frozen; payments change only through <see cref="RefundPaymentsAsync"/>, and orders change only through a full refund
 /// (every payment of the order <see cref="PaymentStatus.Refunded"/> makes the order <see cref="OrderStatus.Cancelled"/>).
 /// The state, the idempotency records included, lives in this instance only: it is not shared between processes and a
-/// restart resets it to the seed, so it is an <see cref="IProcessLocalRefundWriter"/>.
+/// restart resets it to the seed, so it is an <see cref="IProcessLocalRefundWriter"/>. It implements the fencing contract
+/// of <see cref="IMarketplaceRefundWriter"/> with a highest-seen token that also lives in this instance only, so it
+/// fences only the lease re-takes of its own process.
 /// </summary>
 /// <remarks>
 /// Payments and orders are one immutable snapshot per tenant, swapped under a lock together with the idempotency record
@@ -28,6 +30,9 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
 
     // The successful refunds by tenant and idempotency key. Guarded by _refundLock.
     private readonly Dictionary<(string TenantId, string IdempotencyKey), PaymentRefund> _refunds = new();
+
+    // The highest fencing token seen, across all tenants. Guarded by _refundLock.
+    private long? _highestFencingToken;
 
     public InMemoryMarketplace(MarketplaceData data)
     {
@@ -136,14 +141,14 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         ArgumentException.ThrowIfNullOrWhiteSpace(refund.IdempotencyKey, nameof(refund));
         ArgumentException.ThrowIfNullOrWhiteSpace(refund.OrderId, nameof(refund));
         ArgumentException.ThrowIfNullOrWhiteSpace(refund.RequesterId, nameof(refund));
+        if (refund.FencingToken is { } fencingToken)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fencingToken, nameof(refund));
+        }
+
         if (cancellationToken.IsCancellationRequested)
         {
             return Task.FromCanceled<PaymentRefundResult>(cancellationToken);
-        }
-
-        if (!IsWellFormed(refund))
-        {
-            return Task.FromResult(Refused(PaymentRefundRefusal.InvalidRequest));
         }
 
         lock (_refundLock)
@@ -154,6 +159,23 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
 
     private PaymentRefundResult RefundLocked(PaymentRefund refund)
     {
+        // The fencing check comes first: a fenced call never replays, never refunds and leaves the records unchanged.
+        if (_highestFencingToken is { } highest && (refund.FencingToken is not { } token || token < highest))
+        {
+            return new PaymentRefundResult.Fenced();
+        }
+
+        if (refund.FencingToken is { } current)
+        {
+            // Raised even when the call is refused below.
+            _highestFencingToken = Math.Max(_highestFencingToken ?? current, current);
+        }
+
+        if (!IsWellFormed(refund))
+        {
+            return Refused(PaymentRefundRefusal.InvalidRequest);
+        }
+
         var key = (refund.TenantId, refund.IdempotencyKey);
         if (_refunds.TryGetValue(key, out var earlier))
         {
