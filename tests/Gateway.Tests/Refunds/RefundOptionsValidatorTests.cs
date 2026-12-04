@@ -50,6 +50,38 @@ public class RefundOptionsValidatorTests
         Assert.Equal(TimeSpan.FromSeconds(30), execution.RequestTimeout);
     }
 
+    [Fact]
+    public void RetryPolicyDefaults_Are5AttemptsFrom1MinuteUpTo1Hour()
+    {
+        var retry = new RefundOptions().Execution.RetryPolicy;
+
+        Assert.Equal(5, retry.MaxAttempts);
+        Assert.Equal(TimeSpan.FromMinutes(1), retry.RetryBaseDelay);
+        Assert.Equal(TimeSpan.FromHours(1), retry.RetryMaxDelay);
+        Assert.Equal("Refunds:Execution:RetryPolicy", RefundRetryOptions.SectionName);
+    }
+
+    [Theory]
+    [InlineData(1, "00:00:01", "00:00:01")]
+    [InlineData(20, "01:00:00", "1.00:00:00")]
+    [InlineData(5, "00:01:00", "00:01:00")]
+    public void RetryPolicyBounds_Succeed(int maxAttempts, string baseDelay, string maxDelay)
+    {
+        var options = Retry(maxAttempts, TimeSpan.Parse(baseDelay), TimeSpan.Parse(maxDelay));
+
+        var result = new RefundOptionsValidator().Validate(null, options);
+
+        Assert.True(result.Succeeded, result.FailureMessage);
+    }
+
+    [Fact]
+    public void SeveralRetryPolicyErrors_AreAllReported()
+    {
+        var options = Retry(0, TimeSpan.Zero, TimeSpan.FromDays(2));
+
+        Assert.Equal(3, new RefundOptionsValidator().Validate(null, options).Failures!.Count());
+    }
+
     [Theory]
     [InlineData("00:00:01", 1, "00:00:00.0000001")]
     [InlineData("01:00:00", 100, "00:05:00")]
@@ -91,6 +123,15 @@ public class RefundOptionsValidatorTests
         ["negative request timeout"] = (Execution(requestTimeout: TimeSpan.FromSeconds(-1)), "Refunds:Execution:RequestTimeout"),
         ["request timeout over 5 min"] = (Execution(requestTimeout: TimeSpan.FromMinutes(5).Add(TimeSpan.FromTicks(1))), "Refunds:Execution:RequestTimeout"),
         ["no execution"] = (new RefundOptions { Execution = null! }, "Refunds:Execution is required"),
+        ["max attempts 0"] = (Retry(maxAttempts: 0), "Refunds:Execution:RetryPolicy:MaxAttempts must be between 1 and 20"),
+        ["negative max attempts"] = (Retry(maxAttempts: -1), "Refunds:Execution:RetryPolicy:MaxAttempts"),
+        ["max attempts 21"] = (Retry(maxAttempts: 21), "Refunds:Execution:RetryPolicy:MaxAttempts must be between 1 and 20"),
+        ["base delay under 1s"] = (Retry(baseDelay: TimeSpan.FromMilliseconds(999)), "Refunds:Execution:RetryPolicy:RetryBaseDelay must be between 00:00:01 and 01:00:00"),
+        ["zero base delay"] = (Retry(baseDelay: TimeSpan.Zero), "Refunds:Execution:RetryPolicy:RetryBaseDelay"),
+        ["base delay over an hour"] = (Retry(baseDelay: TimeSpan.FromHours(1).Add(TimeSpan.FromTicks(1)), maxDelay: TimeSpan.FromHours(2)), "Refunds:Execution:RetryPolicy:RetryBaseDelay must be between"),
+        ["max delay below base"] = (Retry(baseDelay: TimeSpan.FromMinutes(2), maxDelay: TimeSpan.FromMinutes(2).Subtract(TimeSpan.FromTicks(1))), "Refunds:Execution:RetryPolicy:RetryMaxDelay must be at least RetryBaseDelay and at most 1.00:00:00"),
+        ["max delay over 24 h"] = (Retry(maxDelay: TimeSpan.FromHours(24).Add(TimeSpan.FromTicks(1))), "Refunds:Execution:RetryPolicy:RetryMaxDelay"),
+        ["no retry policy"] = (Retry(retry: null), "Refunds:Execution:RetryPolicy is required"),
     };
 
     public static TheoryData<string> InvalidConfigNames => new(InvalidConfigs.Keys);
@@ -136,6 +177,17 @@ public class RefundOptionsValidatorTests
             RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(30),
         },
     };
+
+    private static RefundOptions Retry(
+        int maxAttempts = 5, TimeSpan? baseDelay = null, TimeSpan? maxDelay = null) => Retry(new RefundRetryOptions
+    {
+        MaxAttempts = maxAttempts,
+        RetryBaseDelay = baseDelay ?? TimeSpan.FromMinutes(1),
+        RetryMaxDelay = maxDelay ?? TimeSpan.FromHours(1),
+    });
+
+    private static RefundOptions Retry(RefundRetryOptions? retry) =>
+        new() { Execution = new RefundExecutionOptions { RetryPolicy = retry! } };
 
     private static RefundOptions RateLimit(int permitLimit, TimeSpan window) =>
         new() { RateLimit = new RefundRateLimitOptions { PermitLimit = permitLimit, Window = window } };

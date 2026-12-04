@@ -12,6 +12,8 @@ namespace SupportPilot.Gateway.Tests.Refunds.Execution;
 public class RefundExecutorTests
 {
     private const string SecretDetail = "secret-detail";
+    private const string ExecutedText = "Your refund of 450.00 USD for order ord-1001 has been issued.";
+    private const string FailedText = "Your refund for order ord-1001 could not be issued. A human support agent will follow up.";
 
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-04T10:15:00Z");
 
@@ -27,8 +29,11 @@ public class RefundExecutorTests
         string currency = "USD") =>
         new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), requesterId, orderId, paymentIds ?? ["pay-1001"], amount, currency);
 
+    private static RefundExecutionOutcome Recorded(ApprovedRefund refund, RefundRequestStatus status, int attempt = 1, bool ticketUpdated = true) =>
+        new(new RefundClaimResult.Claimed(attempt), new RefundExecutionStoreResult.Recorded(status, refund.TicketId, ticketUpdated));
+
     [Fact]
-    public async Task Execute_Refunded_RecordsExecutedAndTicketAnswer()
+    public async Task Execute_Refunded_RecordsExecutedTicketAnswerAndAuditRow()
     {
         var refund = Refund();
         var store = new FakeRefundExecutionStore().Add(refund);
@@ -37,7 +42,7 @@ public class RefundExecutorTests
 
         var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Executed), result);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
         var call = Assert.Single(writer.Calls);
         Assert.Equal(
             ("acme", refund.Id.ToString("N"), "ord-1001", "usr-1001", "450.00", "USD"),
@@ -47,25 +52,45 @@ public class RefundExecutorTests
         var (id, record) = Assert.Single(store.Records);
         Assert.Equal(refund.Id, id);
         Assert.Equal(
-            new RefundExecutionRecord(RefundRequestStatus.Executed, null, Now, "Your refund of 450.00 USD for order ord-1001 has been issued."),
+            new RefundExecutionRecord(RefundRequestStatus.Executed, RefundBackendResult.Refunded, null, Now, ExecutedText),
             record);
-        Assert.Equal(("Your refund of 450.00 USD for order ord-1001 has been issued.", Now), store.TicketAnswers[refund.TicketId]);
+        Assert.Equal((ExecutedText, Now), store.TicketAnswers[refund.TicketId]);
         Assert.Equal(RefundRequestStatus.Executed, store.StatusOf(refund.Id));
+        Assert.Equal(
+            new FakeRefundExecutionStore.ExecutionRow(refund.Id, "acme", 1, Now, RefundRequestStatus.Executed, "refunded", null, 450.00m, "USD"),
+            Assert.Single(store.Executions));
         Assert.Contains($"Refund request {refund.Id} for tenant acme: executed, now Executed", logs.AllText);
         Assert.DoesNotContain("450.00", logs.AllText);
+        Assert.DoesNotContain("Warning:", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_Replayed_RecordsReplayedBackendResult()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refunded(["pay-1001"], 450.00m, "USD", Replayed: true));
+
+        var result = await Executor(store, writer).ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
+        Assert.Equal(RefundBackendResult.Replayed, Assert.Single(store.Records).Record.BackendResult);
+        var row = Assert.Single(store.Executions);
+        Assert.Equal((RefundRequestStatus.Executed, "replayed", (string?)null), (row.Outcome, row.BackendResult, row.FailureCode));
+        Assert.Equal(ExecutedText, store.TicketAnswers[refund.TicketId].Answer);
     }
 
     [Fact]
     public void Execute_Refunded_AnswerUsesInvariantTwoDecimals()
     {
         Assert.Equal("Your refund of 1200.50 GBP for order ord-1 has been issued.", RefundExecutor.ExecutedAnswer(1200.5m, "GBP", "ord-1"));
-        Assert.Equal("Your refund of 7.00 EUR for order ord-2 has been issued.", RefundExecutor.ExecutedAnswer(7m, "EUR", "ord-2"));
+        Assert.Equal("Your refund of 7.00 EUR for order ord-2 has been issued.", RefundExecutionAnswers.Executed(7m, "EUR", "ord-2"));
 
         var previous = Thread.CurrentThread.CurrentCulture;
         try
         {
             Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
-            Assert.Equal("Your refund of 1200.50 GBP for order ord-1 has been issued.", RefundExecutor.ExecutedAnswer(1200.5m, "GBP", "ord-1"));
+            Assert.Equal("Your refund of 1200.50 GBP for order ord-1 has been issued.", RefundExecutionAnswers.Executed(1200.5m, "GBP", "ord-1"));
         }
         finally
         {
@@ -73,33 +98,53 @@ public class RefundExecutorTests
         }
     }
 
-    [Theory]
-    [InlineData(PaymentRefundRefusal.InvalidRequest, "invalid_request")]
-    [InlineData(PaymentRefundRefusal.OrderNotFound, "order_not_found")]
-    [InlineData(PaymentRefundRefusal.NotClient, "not_client")]
-    [InlineData(PaymentRefundRefusal.OrderNotRefundable, "order_not_refundable")]
-    [InlineData(PaymentRefundRefusal.PaymentNotRefundable, "payment_not_refundable")]
-    [InlineData(PaymentRefundRefusal.AmountMismatch, "amount_mismatch")]
-    [InlineData(PaymentRefundRefusal.CurrencyMismatch, "currency_mismatch")]
-    [InlineData(PaymentRefundRefusal.IdempotencyConflict, "idempotency_conflict")]
-    public async Task Execute_Refused_RecordsFailedWithCode(PaymentRefundRefusal reason, string code)
+    [Fact]
+    public void Answers_GenericAndDeadLetteredNameNoOrderOrAmount()
     {
-        var refund = Refund();
+        Assert.Equal("Your refund could not be issued. A human support agent will follow up.", RefundExecutionAnswers.GenericFailed);
+        Assert.Equal(
+            "We could not confirm your refund yet. A human support agent will check it and follow up.", RefundExecutionAnswers.DeadLettered);
+        Assert.Equal(FailedText, RefundExecutor.FailedAnswer("ord-1001"));
+        Assert.Equal(FailedText, RefundExecutionAnswers.Failed("ord-1001"));
+        foreach (var answer in new[] { RefundExecutionAnswers.GenericFailed, RefundExecutionAnswers.DeadLettered })
+        {
+            Assert.DoesNotContain("order ", answer);
+            Assert.DoesNotContain("ord-", answer);
+            Assert.DoesNotMatch(@"\d", answer);
+        }
+    }
+
+    [Theory]
+    [InlineData(PaymentRefundRefusal.InvalidRequest, "invalid_request", true)]
+    [InlineData(PaymentRefundRefusal.OrderNotFound, "order_not_found", true)]
+    [InlineData(PaymentRefundRefusal.NotClient, "not_client", true)]
+    [InlineData(PaymentRefundRefusal.OrderNotRefundable, "order_not_refundable", false)]
+    [InlineData(PaymentRefundRefusal.PaymentNotRefundable, "payment_not_refundable", false)]
+    [InlineData(PaymentRefundRefusal.AmountMismatch, "amount_mismatch", false)]
+    [InlineData(PaymentRefundRefusal.CurrencyMismatch, "currency_mismatch", false)]
+    [InlineData(PaymentRefundRefusal.IdempotencyConflict, "idempotency_conflict", false)]
+    public async Task Execute_Refused_RecordsFailedWithCodeAndAnswer(PaymentRefundRefusal reason, string code, bool generic)
+    {
+        // A stored order id the backend does not know is never echoed back to the customer.
+        var refund = Refund(orderId: "ord-attacker-chosen");
         var store = new FakeRefundExecutionStore().Add(refund);
         var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refused(reason));
         var logs = new CapturingLoggerProvider();
 
         var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Failed), result);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Failed), result);
         Assert.Single(writer.Calls);
+        var expectedAnswer = generic
+            ? RefundExecutionAnswers.GenericFailed
+            : "Your refund for order ord-attacker-chosen could not be issued. A human support agent will follow up.";
         var (_, record) = Assert.Single(store.Records);
+        Assert.Equal(new RefundExecutionRecord(RefundRequestStatus.Failed, RefundBackendResult.Refused, code, Now, expectedAnswer), record);
+        Assert.Equal(expectedAnswer, store.TicketAnswers[refund.TicketId].Answer);
+        Assert.Equal(generic, !store.TicketAnswers[refund.TicketId].Answer.Contains("ord-attacker-chosen", StringComparison.Ordinal));
         Assert.Equal(
-            new RefundExecutionRecord(
-                RefundRequestStatus.Failed, code, Now,
-                "Your refund for order ord-1001 could not be issued. A human support agent will follow up."),
-            record);
-        Assert.Equal(record.TicketAnswer, store.TicketAnswers[refund.TicketId].Answer);
+            new FakeRefundExecutionStore.ExecutionRow(refund.Id, "acme", 1, Now, RefundRequestStatus.Failed, "refused", code, 450.00m, "USD"),
+            Assert.Single(store.Executions));
         Assert.Contains($"now Failed (failure code {code})", logs.AllText);
     }
 
@@ -111,9 +156,19 @@ public class RefundExecutorTests
     }
 
     [Fact]
+    public void BackendResultText_IsSnakeCase()
+    {
+        Assert.Equal(
+            ["refunded", "replayed", "refused"],
+            Enum.GetValues<RefundBackendResult>().Select(RefundBackendResultText.For));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RefundBackendResultText.For((RefundBackendResult)99));
+    }
+
+    [Fact]
     public async Task Execute_StaleSnapshot_RecordsFailedWithoutRefunding()
     {
-        // The payment was refunded through another key after the proposal: the live re-check refuses it.
+        // The payment was refunded through another key after the proposal: the live re-check refuses it (the full
+        // refund also cancelled the order, so the order check refuses first).
         var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
         await marketplace.RefundPaymentsAsync(new PaymentRefund("acme", "other", "ord-1001", "usr-1001", ["pay-1001"], 450.00m, "USD"), Ct);
         var refund = Refund();
@@ -121,8 +176,8 @@ public class RefundExecutorTests
 
         var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Failed), result);
-        Assert.Equal("payment_not_refundable", Assert.Single(store.Records).Record.FailureCode);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Failed), result);
+        Assert.Equal("order_not_refundable", Assert.Single(store.Records).Record.FailureCode);
     }
 
     [Fact]
@@ -134,12 +189,13 @@ public class RefundExecutorTests
 
         var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Executed), result);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("acme", "ord-1001", Ct))?.Status);
     }
 
     [Fact]
-    public async Task Execute_WriterThrows_LeavesApproved()
+    public async Task Execute_WriterThrows_LeavesApprovedWithAttemptCounted()
     {
         var refund = Refund();
         var store = new FakeRefundExecutionStore().Add(refund);
@@ -150,14 +206,17 @@ public class RefundExecutorTests
 
         Assert.Single(writer.Calls);
         Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
         Assert.Empty(store.TicketAnswers);
         Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
+        // Counted before the backend call, with the default 1-minute backoff.
+        Assert.Equal((1, Now, Now.AddMinutes(1)), store.AttemptsOf(refund.Id));
         Assert.Contains($"Refund request {refund.Id} for tenant acme: not executed (System.InvalidOperationException)", logs.AllText);
         AssertNoSensitiveLogs(logs);
     }
 
     [Fact]
-    public async Task Execute_WriterTimesOut_LeavesApproved()
+    public async Task Execute_WriterTimesOut_LeavesApprovedWithAttemptCounted()
     {
         var refund = Refund();
         var store = new FakeRefundExecutionStore().Add(refund);
@@ -169,7 +228,9 @@ public class RefundExecutorTests
 
         Assert.True(writer.ObservedCancellation);
         Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
         Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
+        Assert.Equal((1, Now, Now.AddMinutes(1)), store.AttemptsOf(refund.Id));
         Assert.Contains($"Refund request {refund.Id} for tenant acme: not executed within 00:00:00.1000000 (timeout)", logs.AllText);
         AssertNoSensitiveLogs(logs);
     }
@@ -196,24 +257,34 @@ public class RefundExecutorTests
         var refund = Refund();
         var store = new FakeRefundExecutionStore { FailNextCommit = true }.Add(refund);
         var logs = new CapturingLoggerProvider();
-        var executor = Executor(store, writer, logs);
+        var clock = new FakeTimeProvider(Now);
+        var executor = Executor(store, writer, logs, clock: clock);
 
-        // The backend refunds, then the commit fails: nothing is recorded and the request stays Approved.
+        // The backend refunds, then the commit fails: nothing is recorded, no audit row, the attempt still counts.
         await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync(refund.Id, "acme", Ct));
         Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
         Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
+        Assert.Equal(1, store.AttemptsOf(refund.Id).AttemptCount);
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
         Assert.DoesNotContain(FakeRefundExecutionStore.CommitFailureDetail, logs.AllText);
 
-        // The retry replays the backend's result through the same key and records Executed.
+        // Before its backoff ends, the request is not due and the backend is not called.
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.NotDue()), await executor.ExecuteAsync(refund.Id, "acme", Ct));
+        Assert.Single(writer.Results);
+
+        // After it, the retry replays the backend's result through the same key and records Executed.
+        clock.Now = Now.AddMinutes(1);
         var result = await executor.ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Executed), result);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed, attempt: 2), result);
         Assert.Equal(
             [false, true],
             writer.Results.Select(outcome => Assert.IsType<PaymentRefundResult.Refunded>(outcome).Replayed));
         Assert.Equal(RefundRequestStatus.Executed, Assert.Single(store.Records).Record.Status);
-        Assert.Equal("Your refund of 450.00 USD for order ord-1001 has been issued.", store.TicketAnswers[refund.TicketId].Answer);
+        var row = Assert.Single(store.Executions);
+        Assert.Equal((2, "replayed"), (row.Attempt, row.BackendResult));
+        Assert.Equal(ExecutedText, store.TicketAnswers[refund.TicketId].Answer);
     }
 
     [Theory]
@@ -221,6 +292,7 @@ public class RefundExecutorTests
     [InlineData(RefundRequestStatus.Rejected)]
     [InlineData(RefundRequestStatus.Executed)]
     [InlineData(RefundRequestStatus.Failed)]
+    [InlineData(RefundRequestStatus.DeadLettered)]
     public async Task Execute_NotApproved_DoesNotCallWriter(RefundRequestStatus status)
     {
         var refund = Refund();
@@ -230,11 +302,117 @@ public class RefundExecutorTests
 
         var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
 
-        Assert.Equal(new RefundExecutionStoreResult.NotApproved(status), result);
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.NotApproved(status)), result);
         Assert.Empty(writer.Calls);
         Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
         Assert.Equal(status, store.StatusOf(refund.Id));
+        Assert.Equal(0, store.AttemptsOf(refund.Id).AttemptCount);
         Assert.Contains($"it is {status} (not_approved)", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_NotDue_DoesNotCallWriterOrCount()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund, attemptCount: 2, lastAttemptAt: Now.AddMinutes(-1), nextAttemptAt: Now.AddTicks(1));
+        var writer = new FakeRefundWriter(_ => throw new InvalidOperationException("must not be called"));
+        var logs = new CapturingLoggerProvider();
+
+        var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.NotDue()), result);
+        Assert.Empty(writer.Calls);
+        Assert.Equal((2, Now.AddMinutes(-1), Now.AddTicks(1)), store.AttemptsOf(refund.Id));
+        Assert.Contains("(not_due)", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_MaxAttemptsReached_DeadLettersWithoutCallingWriter()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund, attemptCount: 5, lastAttemptAt: Now.AddHours(-1), nextAttemptAt: Now);
+        var writer = new FakeRefundWriter(_ => throw new InvalidOperationException("must not be called"));
+        var logs = new CapturingLoggerProvider();
+
+        var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.DeadLettered(refund.TicketId, true, 5)), result);
+        Assert.Empty(writer.Calls);
+        Assert.Equal(RefundRequestStatus.DeadLettered, store.StatusOf(refund.Id));
+        Assert.Equal((RefundExecutionAnswers.DeadLettered, Now), store.TicketAnswers[refund.TicketId]);
+        Assert.Equal(
+            new FakeRefundExecutionStore.ExecutionRow(refund.Id, "acme", 5, Now, RefundRequestStatus.DeadLettered, null, null, 450.00m, "USD"),
+            Assert.Single(store.Executions));
+        Assert.Contains($"Warning: Refund request {refund.Id} for tenant acme: dead-lettered after 5 attempts", logs.AllText);
+        Assert.DoesNotContain(RefundExecutionAnswers.DeadLettered, logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_FailingBackend_DeadLettersAfterMaxAttempts()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => throw new TimeoutException());
+        var clock = new FakeTimeProvider(Now);
+        var executor = Executor(store, writer, clock: clock, maxAttempts: 2);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(refund.Id, "acme", Ct));
+        Assert.Equal((1, Now, Now.AddMinutes(1)), store.AttemptsOf(refund.Id));
+
+        clock.Now = Now.AddMinutes(1);
+        await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(refund.Id, "acme", Ct));
+        // The backoff doubles: 2 minutes after the second attempt.
+        Assert.Equal((2, Now.AddMinutes(1), Now.AddMinutes(3)), store.AttemptsOf(refund.Id));
+
+        clock.Now = Now.AddMinutes(3);
+        var result = await executor.ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.DeadLettered(refund.TicketId, true, 2)), result);
+        Assert.Equal(2, writer.Calls.Count);
+        Assert.Equal(RefundRequestStatus.DeadLettered, store.StatusOf(refund.Id));
+        Assert.Equal(2, Assert.Single(store.Executions).Attempt);
+        Assert.Empty(store.Records);
+    }
+
+    [Fact]
+    public async Task Execute_TicketMissing_RecordsOutcomeAndWarns()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund);
+        store.MissingTickets[refund.TicketId] = true;
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refunded(["pay-1001"], 450.00m, "USD", Replayed: false));
+        var logs = new CapturingLoggerProvider();
+
+        var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed, ticketUpdated: false), result);
+        Assert.Equal(RefundRequestStatus.Executed, store.StatusOf(refund.Id));
+        Assert.Single(store.Executions);
+        Assert.Single(logs.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
+        Assert.Contains(
+            $"Warning: Refund request {refund.Id} for tenant acme: the outcome is recorded but ticket {refund.TicketId} was not updated",
+            logs.AllText);
+        Assert.DoesNotContain(ExecutedText, logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_TicketMissingOnDeadLetter_DeadLettersAndWarns()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund, attemptCount: 5);
+        store.MissingTickets[refund.TicketId] = true;
+        var logs = new CapturingLoggerProvider();
+
+        var result = await Executor(store, new FakeRefundWriter(_ => null), logs).ExecuteAsync(refund.Id, "acme", Ct);
+
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.DeadLettered(refund.TicketId, false, 5)), result);
+        Assert.Equal(RefundRequestStatus.DeadLettered, store.StatusOf(refund.Id));
+        Assert.Single(store.Executions);
+        Assert.Contains(
+            $"Warning: Refund request {refund.Id} for tenant acme: the outcome is recorded but ticket {refund.TicketId} was not updated",
+            logs.AllText);
+        Assert.DoesNotContain(RefundExecutionAnswers.DeadLettered, logs.AllText);
     }
 
     [Fact]
@@ -245,15 +423,37 @@ public class RefundExecutorTests
         var store = new FakeRefundExecutionStore().Add(locked).Add(otherTenant).Lock(locked.Id);
         var writer = new FakeRefundWriter(_ => throw new InvalidOperationException("must not be called"));
         var executor = Executor(store, writer);
+        var skipped = new RefundExecutionOutcome(new RefundClaimResult.Skipped());
 
         // Locked by another executor, another tenant's id, and an unknown id.
-        Assert.Equal(new RefundExecutionStoreResult.Skipped(), await executor.ExecuteAsync(locked.Id, "acme", Ct));
-        Assert.Equal(new RefundExecutionStoreResult.Skipped(), await executor.ExecuteAsync(otherTenant.Id, "acme", Ct));
-        Assert.Equal(new RefundExecutionStoreResult.Skipped(), await executor.ExecuteAsync(Guid.CreateVersion7(), "acme", Ct));
+        Assert.Equal(skipped, await executor.ExecuteAsync(locked.Id, "acme", Ct));
+        Assert.Equal(skipped, await executor.ExecuteAsync(otherTenant.Id, "acme", Ct));
+        Assert.Equal(skipped, await executor.ExecuteAsync(Guid.CreateVersion7(), "acme", Ct));
 
         Assert.Empty(writer.Calls);
         Assert.Empty(store.Records);
+        Assert.Empty(store.ExecuteCalls);
         Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(otherTenant.Id));
+        Assert.Equal(0, store.AttemptsOf(otherTenant.Id).AttemptCount);
+    }
+
+    [Fact]
+    public async Task Store_StaleAttempt_SkipsWithoutCallingBack()
+    {
+        var refund = Refund();
+        var store = new FakeRefundExecutionStore().Add(refund, attemptCount: 2);
+        var called = false;
+
+        var result = await store.ExecuteAsync(refund.Id, "acme", 1, (_, _) =>
+        {
+            called = true;
+            return Task.FromResult(new RefundExecutionRecord(RefundRequestStatus.Executed, RefundBackendResult.Refunded, null, Now, ExecutedText));
+        }, Ct);
+
+        Assert.Equal(new RefundExecutionStoreResult.Skipped(), result);
+        Assert.False(called);
+        Assert.Empty(store.Executions);
+        Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
     }
 
     [Fact]
@@ -270,9 +470,10 @@ public class RefundExecutorTests
         var second = await executor.ExecuteAsync(refund.Id, "acme", Ct);
         release.Release();
 
-        Assert.Equal(new RefundExecutionStoreResult.Skipped(), second);
-        Assert.Equal(new RefundExecutionStoreResult.Recorded(RefundRequestStatus.Executed), await first);
+        Assert.Equal(new RefundExecutionOutcome(new RefundClaimResult.Skipped()), second);
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), await first);
         Assert.Single(writer.Calls);
+        Assert.Single(store.Executions);
     }
 
     [Theory]
@@ -285,26 +486,41 @@ public class RefundExecutorTests
 
         await Assert.ThrowsAnyAsync<ArgumentException>(() =>
             Executor(store, new FakeRefundWriter(_ => null)).ExecuteAsync(Guid.CreateVersion7(), tenantId!, Ct));
+        Assert.Empty(store.ClaimCalls);
         Assert.Empty(store.ExecuteCalls);
     }
 
     [Theory]
-    [InlineData(RefundRequestStatus.Executed, "payment_not_refundable")]
-    [InlineData(RefundRequestStatus.Failed, null)]
-    [InlineData(RefundRequestStatus.Failed, "something_else")]
-    [InlineData(RefundRequestStatus.Approved, null)]
-    [InlineData(RefundRequestStatus.Pending, null)]
-    public void Record_Invalid_Throws(RefundRequestStatus status, string? failureCode)
+    [InlineData(RefundRequestStatus.Executed, RefundBackendResult.Refunded, "payment_not_refundable")]
+    [InlineData(RefundRequestStatus.Executed, RefundBackendResult.Refused, null)]
+    [InlineData(RefundRequestStatus.Failed, RefundBackendResult.Refused, null)]
+    [InlineData(RefundRequestStatus.Failed, RefundBackendResult.Refused, "something_else")]
+    [InlineData(RefundRequestStatus.Failed, RefundBackendResult.Refunded, "payment_not_refundable")]
+    [InlineData(RefundRequestStatus.Failed, RefundBackendResult.Replayed, "payment_not_refundable")]
+    [InlineData(RefundRequestStatus.Approved, RefundBackendResult.Refunded, null)]
+    [InlineData(RefundRequestStatus.Pending, RefundBackendResult.Refunded, null)]
+    [InlineData(RefundRequestStatus.DeadLettered, RefundBackendResult.Refunded, null)]
+    [InlineData(RefundRequestStatus.Executed, (RefundBackendResult)99, null)]
+    public void Record_Invalid_Throws(RefundRequestStatus status, RefundBackendResult backendResult, string? failureCode)
     {
-        var record = new RefundExecutionRecord(status, failureCode, Now, "answer");
+        var record = new RefundExecutionRecord(status, backendResult, failureCode, Now, "answer");
 
         Assert.Throws<ArgumentException>(record.Validate);
+    }
+
+    [Theory]
+    [InlineData(RefundRequestStatus.Executed, RefundBackendResult.Refunded, null)]
+    [InlineData(RefundRequestStatus.Executed, RefundBackendResult.Replayed, null)]
+    [InlineData(RefundRequestStatus.Failed, RefundBackendResult.Refused, "payment_not_refundable")]
+    public void Record_Valid_DoesNotThrow(RefundRequestStatus status, RefundBackendResult backendResult, string? failureCode)
+    {
+        new RefundExecutionRecord(status, backendResult, failureCode, Now, "answer").Validate();
     }
 
     [Fact]
     public void Record_BlankAnswer_Throws()
     {
-        Assert.Throws<ArgumentException>(new RefundExecutionRecord(RefundRequestStatus.Executed, null, Now, " ").Validate);
+        Assert.Throws<ArgumentException>(new RefundExecutionRecord(RefundRequestStatus.Executed, RefundBackendResult.Refunded, null, Now, " ").Validate);
     }
 
     private static void AssertNoSensitiveLogs(CapturingLoggerProvider logs)
@@ -318,10 +534,13 @@ public class RefundExecutorTests
         IRefundExecutionStore store,
         IMarketplaceRefundWriter writer,
         CapturingLoggerProvider? logs = null,
-        TimeSpan? requestTimeout = null)
+        TimeSpan? requestTimeout = null,
+        FakeTimeProvider? clock = null,
+        int? maxAttempts = null)
     {
         var options = new RefundOptions();
         options.Execution.RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(30);
+        options.Execution.RetryPolicy.MaxAttempts = maxAttempts ?? options.Execution.RetryPolicy.MaxAttempts;
         var loggerFactory = LoggerFactory.Create(builder =>
         {
             if (logs is not null)
@@ -330,7 +549,7 @@ public class RefundExecutorTests
             }
         });
         return new RefundExecutor(
-            store, writer, new FakeTimeProvider(Now), Options.Create(options), loggerFactory.CreateLogger<RefundExecutor>());
+            store, writer, clock ?? new FakeTimeProvider(Now), Options.Create(options), loggerFactory.CreateLogger<RefundExecutor>());
     }
 
     /// <summary>Records each call, then returns what <c>respond</c> gives, optionally after waiting for a gate or cancellation.</summary>
@@ -385,8 +604,16 @@ public class RefundExecutorTests
     }
 }
 
-/// <summary>A clock fixed at one instant; timers are the system's.</summary>
+/// <summary>A clock that stays at <see cref="Now"/> until a test moves it; timers are the system's.</summary>
 internal sealed class FakeTimeProvider(DateTimeOffset now) : TimeProvider
 {
-    public override DateTimeOffset GetUtcNow() => now;
+    private long _ticks = now.UtcTicks;
+
+    public DateTimeOffset Now
+    {
+        get => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+        set => Interlocked.Exchange(ref _ticks, value.UtcTicks);
+    }
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }

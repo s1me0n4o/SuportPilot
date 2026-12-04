@@ -4,7 +4,7 @@ namespace SupportPilot.Shared.Refunds;
 /// Status of a refund request. Stored in the database as the enum name. A request starts
 /// <see cref="Pending"/> and a human approver moves it once to <see cref="Approved"/> or <see cref="Rejected"/>. The
 /// refund executor then moves an Approved request once to <see cref="Executed"/> (the payments were refunded) or
-/// <see cref="Failed"/> (the backend refused the refund).
+/// <see cref="Failed"/> (the backend refused the refund), or gives up on it as <see cref="DeadLettered"/>.
 /// </summary>
 public enum RefundRequestStatus
 {
@@ -13,6 +13,12 @@ public enum RefundRequestStatus
     Rejected,
     Executed,
     Failed,
+
+    /// <summary>
+    /// The executor gave up after <c>MaxAttempts</c> attempts without a recorded backend result: the outcome is
+    /// unknown (the backend may have refunded before a timeout), so a human must check the backend.
+    /// </summary>
+    DeadLettered,
 }
 
 public static class RefundRequestStatusText

@@ -80,9 +80,35 @@ public sealed partial class RefundOptionsValidator : IValidateOptions<RefundOpti
             {
                 failures.Add($"{RefundExecutionOptions.SectionName}:{nameof(RefundExecutionOptions.RequestTimeout)} must be more than zero and at most {RefundExecutionOptions.MaxRequestTimeout}.");
             }
+
+            ValidateRetryPolicy(execution.RetryPolicy, failures);
         }
 
         return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);
+    }
+
+    private static void ValidateRetryPolicy(RefundRetryOptions? retry, List<string> failures)
+    {
+        if (retry is null)
+        {
+            failures.Add($"{RefundRetryOptions.SectionName} is required.");
+            return;
+        }
+
+        if (retry.MaxAttempts is < 1 or > RefundRetryOptions.MaxMaxAttempts)
+        {
+            failures.Add($"{RefundRetryOptions.SectionName}:{nameof(RefundRetryOptions.MaxAttempts)} must be between 1 and {RefundRetryOptions.MaxMaxAttempts}.");
+        }
+
+        if (retry.RetryBaseDelay < RefundRetryOptions.MinRetryBaseDelay || retry.RetryBaseDelay > RefundRetryOptions.MaxRetryBaseDelay)
+        {
+            failures.Add($"{RefundRetryOptions.SectionName}:{nameof(RefundRetryOptions.RetryBaseDelay)} must be between {RefundRetryOptions.MinRetryBaseDelay} and {RefundRetryOptions.MaxRetryBaseDelay}.");
+        }
+
+        if (retry.RetryMaxDelay < retry.RetryBaseDelay || retry.RetryMaxDelay > RefundRetryOptions.MaxRetryMaxDelay)
+        {
+            failures.Add($"{RefundRetryOptions.SectionName}:{nameof(RefundRetryOptions.RetryMaxDelay)} must be at least {nameof(RefundRetryOptions.RetryBaseDelay)} and at most {RefundRetryOptions.MaxRetryMaxDelay}.");
+        }
     }
 
     // \z rather than $: $ also matches before a trailing newline.

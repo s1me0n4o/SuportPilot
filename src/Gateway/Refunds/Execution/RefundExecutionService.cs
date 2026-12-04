@@ -1,17 +1,29 @@
 using Microsoft.Extensions.Options;
+using SupportPilot.Marketplace;
 
 namespace SupportPilot.Gateway.Refunds.Execution;
 
 /// <summary>
 /// Every <see cref="RefundExecutionOptions.PollInterval"/>, lists up to <see cref="RefundExecutionOptions.BatchSize"/>
-/// Approved refund requests and executes them one at a time. A request that fails (an exception or a timeout) is
-/// logged and the batch goes on; it stays Approved, so a later poll retries it. A failed list call is logged and the
-/// next poll still runs. Registered only when <see cref="RefundExecutionOptions.Enabled"/> is set.
+/// due Approved refund requests and executes them one at a time. A request that fails (an exception or a timeout) is
+/// logged and the batch goes on; it stays Approved with its attempt counted, so a later poll retries it after its
+/// backoff, behind newer requests. A failed list call is logged and the next poll still runs. Registered only when
+/// <see cref="RefundExecutionOptions.Enabled"/> is set.
 /// </summary>
+/// <remarks>
+/// When an <see cref="IProcessLocalRefundWriter"/> is registered (a refund writer whose idempotency records live in this
+/// process only), every poll first holds the <see cref="IRefundExecutorLease"/>. The registration decides, not the type
+/// of the resolved <see cref="IMarketplaceRefundWriter"/>, so a decorator around the writer cannot turn the guard off.
+/// When another Gateway holds the lease, the service logs Critical and throws, which stops the host: two processes would
+/// each refund once with the same key. When the lease cannot be checked (for example the database is down), that poll
+/// is skipped.
+/// </remarks>
 public sealed partial class RefundExecutionService : BackgroundService
 {
     private readonly IRefundExecutionStore _store;
     private readonly IRefundExecutor _executor;
+    private readonly IRefundExecutorLease _lease;
+    private readonly bool _processLocalWriter;
     private readonly TimeProvider _timeProvider;
     private readonly RefundExecutionOptions _options;
     private readonly ILogger<RefundExecutionService> _logger;
@@ -19,12 +31,16 @@ public sealed partial class RefundExecutionService : BackgroundService
     public RefundExecutionService(
         IRefundExecutionStore store,
         IRefundExecutor executor,
+        IEnumerable<IProcessLocalRefundWriter> processLocalWriters,
+        IRefundExecutorLease lease,
         TimeProvider timeProvider,
         IOptions<RefundOptions> options,
         ILogger<RefundExecutionService> logger)
     {
         _store = store;
         _executor = executor;
+        _lease = lease;
+        _processLocalWriter = processLocalWriters.Any();
         _timeProvider = timeProvider;
         _options = options.Value.Execution;
         _logger = logger;
@@ -51,12 +67,17 @@ public sealed partial class RefundExecutionService : BackgroundService
 
     private async Task PollAsync(CancellationToken stoppingToken)
     {
-        IReadOnlyList<ApprovedRefundKey> approved;
+        if (_processLocalWriter && !await HoldLeaseAsync(stoppingToken))
+        {
+            return;
+        }
+
+        IReadOnlyList<ApprovedRefundKey> due;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             timeout.CancelAfter(_options.RequestTimeout);
-            approved = await _store.ListApprovedAsync(_options.BatchSize, timeout.Token);
+            due = await _store.ListDueAsync(_timeProvider.GetUtcNow(), _options.BatchSize, timeout.Token);
         }
         catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
         {
@@ -64,7 +85,7 @@ public sealed partial class RefundExecutionService : BackgroundService
             return;
         }
 
-        foreach (var key in approved)
+        foreach (var key in due)
         {
             stoppingToken.ThrowIfCancellationRequested();
             try
@@ -73,15 +94,47 @@ public sealed partial class RefundExecutionService : BackgroundService
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
-                // The executor has logged the details; the request stays Approved and the next poll retries it.
+                // The executor has logged the details; the request stays Approved and a later poll retries it.
                 LogFailed(_logger, key.Id, key.TenantId, exception.GetType().FullName);
             }
         }
     }
 
+    /// <summary>True when this Gateway holds the lease; false to skip this poll. Throws when another Gateway holds it.</summary>
+    private async Task<bool> HoldLeaseAsync(CancellationToken stoppingToken)
+    {
+        bool held;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            timeout.CancelAfter(_options.RequestTimeout);
+            held = await _lease.TryHoldAsync(timeout.Token);
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            LogLeaseUnavailable(_logger, exception.GetType().FullName);
+            return false;
+        }
+
+        if (!held)
+        {
+            LogLeaseHeldElsewhere(_logger);
+            throw new InvalidOperationException(
+                "Another Gateway instance executes refunds against its own in-memory marketplace; refund execution stops.");
+        }
+
+        return true;
+    }
+
     [LoggerMessage(Level = LogLevel.Error, Message = "Approved refund requests could not be listed ({ErrorType}); retrying on the next poll.")]
     private static partial void LogNotListed(ILogger logger, string? errorType);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId} failed ({ErrorType}); retrying on the next poll.")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId} failed ({ErrorType}); retrying after its backoff.")]
     private static partial void LogFailed(ILogger logger, Guid requestId, string tenantId, string? errorType);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "The refund executor lease could not be checked ({ErrorType}); skipping this poll.")]
+    private static partial void LogLeaseUnavailable(ILogger logger, string? errorType);
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Another Gateway instance executes refunds against its own in-memory marketplace; this instance stops executing refunds. Run refund execution in one Gateway only.")]
+    private static partial void LogLeaseHeldElsewhere(ILogger logger);
 }

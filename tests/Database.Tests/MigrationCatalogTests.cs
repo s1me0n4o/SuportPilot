@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -173,6 +173,60 @@ public class MigrationCatalogTests
         }
 
         Assert.DoesNotContain("public.", sixth.Sql);
+    }
+
+    [Fact]
+    public void Embedded_SeventhMigrationHardensRefundExecution()
+    {
+        var seventh = MigrationCatalog.Embedded[6];
+
+        Assert.Equal(7, seventh.Version);
+        Assert.Equal("harden_refund_execution", seventh.Name);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS attempt_count   integer     NOT NULL DEFAULT 0", seventh.Sql);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS last_attempt_at timestamptz NULL", seventh.Sql);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz NULL", seventh.Sql);
+        Assert.Contains("CHECK (attempt_count >= 0)", seventh.Sql);
+        Assert.Contains("CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Executed', 'Failed', 'DeadLettered'))", seventh.Sql);
+        Assert.Contains("CHECK ((status IN ('Executed', 'Failed', 'DeadLettered')) = (executed_at IS NOT NULL))", seventh.Sql);
+
+        // The 0006 failure check is unchanged: a DeadLettered request keeps a null failure_reason.
+        Assert.DoesNotContain("refund_requests_failure_check", seventh.Sql);
+
+        Assert.Contains("DROP INDEX IF EXISTS ix_refund_requests_approved;", seventh.Sql);
+        Assert.Contains(
+            "ON refund_requests (last_attempt_at NULLS FIRST, decided_at, id) WHERE status = 'Approved';", seventh.Sql);
+
+        // Safe to re-run: every constraint is dropped before it is added again.
+        foreach (var constraint in new[] { "refund_requests_attempt_count_check", "refund_requests_status_check", "refund_requests_execution_check" })
+        {
+            Assert.Contains($"DROP CONSTRAINT IF EXISTS {constraint};", seventh.Sql);
+            Assert.Contains($"ADD CONSTRAINT {constraint}", seventh.Sql);
+        }
+
+        Assert.Contains("CREATE TABLE IF NOT EXISTS refund_executions (", seventh.Sql);
+        Assert.Contains("refund_request_id uuid          NOT NULL REFERENCES refund_requests (id)", seventh.Sql);
+        Assert.Contains("actor             text          NOT NULL CHECK (actor = 'executor')", seventh.Sql);
+        Assert.Contains("attempt           integer       NOT NULL CHECK (attempt >= 1)", seventh.Sql);
+        Assert.Contains("outcome           text          NOT NULL CHECK (outcome IN ('Executed', 'Failed', 'DeadLettered'))", seventh.Sql);
+        Assert.Contains("backend_result    text          NULL CHECK (backend_result IN ('refunded', 'replayed', 'refused'))", seventh.Sql);
+        foreach (var code in new[]
+        {
+            "invalid_request", "order_not_found", "not_client", "order_not_refundable",
+            "payment_not_refundable", "amount_mismatch", "currency_mismatch", "idempotency_conflict",
+        })
+        {
+            Assert.Contains($"'{code}'", seventh.Sql);
+        }
+
+        Assert.Contains("CREATE INDEX IF NOT EXISTS ix_refund_executions_request ON refund_executions (refund_request_id, recorded_at);", seventh.Sql);
+        Assert.Contains("CREATE OR REPLACE FUNCTION refund_executions_append_only()", seventh.Sql);
+        Assert.Contains("BEFORE UPDATE OR DELETE ON refund_executions", seventh.Sql);
+        Assert.Contains("BEFORE TRUNCATE ON refund_executions", seventh.Sql);
+        Assert.Contains("FOR EACH ROW EXECUTE FUNCTION refund_executions_append_only();", seventh.Sql);
+        Assert.Contains("FOR EACH STATEMENT EXECUTE FUNCTION refund_executions_append_only();", seventh.Sql);
+        Assert.Equal(2, seventh.Sql.Split("CREATE TRIGGER ").Length - 1);
+        Assert.Equal(2, seventh.Sql.Split("DROP TRIGGER IF EXISTS ").Length - 1);
+        Assert.DoesNotContain("public.", seventh.Sql);
     }
 
     [Fact]
