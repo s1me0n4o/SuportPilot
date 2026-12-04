@@ -253,6 +253,43 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
+    public async Task Poll_DecoratedProcessLocalWriter_StillHoldsTheLeaseAndStopsWhenHeldElsewhere()
+    {
+        var store = new FakeRefundExecutionStore().Add(Approved());
+        var lease = new FakeLease(store, false);
+        var executor = new FakeExecutor();
+        var logs = new CapturingLoggerProvider();
+        var services = new ServiceCollection();
+        services.AddLogging(builder => builder.AddProvider(logs));
+        services.AddSampleMarketplaceWithRefunds();
+        // A decorator (logging, metrics, retry) replaces the in-memory writer's registration and hides the marker.
+        var registered = Assert.Single(services, service => service.ServiceType == typeof(IMarketplaceRefundWriter));
+        services.Remove(registered);
+        services.AddSingleton<IMarketplaceRefundWriter>(
+            new DecoratingWriter((IMarketplaceRefundWriter)registered.ImplementationInstance!));
+        services.AddSingleton<IRefundExecutionStore>(store);
+        services.AddSingleton<IRefundExecutor>(executor);
+        services.AddSingleton<IRefundExecutorLease>(lease);
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton(Options(TimeSpan.FromMilliseconds(20), 20));
+        services.AddSingleton<RefundExecutionService>();
+        await using var provider = services.BuildServiceProvider();
+        Assert.IsNotAssignableFrom<IProcessLocalRefundWriter>(provider.GetRequiredService<IMarketplaceRefundWriter>());
+        var service = provider.GetRequiredService<RefundExecutionService>();
+
+        await service.StartAsync(Ct);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!.WaitAsync(WaitLimit, Ct));
+        await service.StopAsync(Ct);
+
+        Assert.Contains("another Gateway instance", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(lease.Calls);
+        Assert.Empty(store.ListCalls);
+        Assert.Empty(executor.Calls);
+        Assert.Contains(
+            "Critical: Another Gateway instance executes refunds against its own in-memory marketplace", logs.AllText);
+    }
+
+    [Fact]
     public async Task Poll_SharedWriter_NeverAsksForTheLease()
     {
         var store = new FakeRefundExecutionStore().Add(Approved());
@@ -361,7 +398,8 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             }
         });
         return new RefundExecutionService(
-            store, executor, writer ?? new SharedWriter(), lease ?? new FakeLease(), timeProvider ?? TimeProvider.System,
+            store, executor, writer is IProcessLocalRefundWriter processLocal ? [processLocal] : [], lease ?? new FakeLease(),
+            timeProvider ?? TimeProvider.System,
             Options(TimeSpan.FromMilliseconds(20), batchSize), loggerFactory.CreateLogger<RefundExecutionService>());
     }
 
@@ -478,6 +516,13 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             return Task.FromResult<PaymentRefundResult>(
                 new PaymentRefundResult.Refunded(refund.PaymentIds, refund.Amount, refund.Currency, Replayed: false));
         }
+    }
+
+    /// <summary>Wraps another writer, the way a logging, metrics or retry decorator would; it is no marker itself.</summary>
+    private sealed class DecoratingWriter(IMarketplaceRefundWriter inner) : IMarketplaceRefundWriter
+    {
+        public Task<PaymentRefundResult> RefundPaymentsAsync(PaymentRefund refund, CancellationToken cancellationToken) =>
+            inner.RefundPaymentsAsync(refund, cancellationToken);
     }
 
     /// <summary>A writer whose state lives in this process only, like the in-memory sample marketplace.</summary>

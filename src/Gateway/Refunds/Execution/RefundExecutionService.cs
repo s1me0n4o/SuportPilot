@@ -11,10 +11,12 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 /// <see cref="RefundExecutionOptions.Enabled"/> is set.
 /// </summary>
 /// <remarks>
-/// When the refund writer is an <see cref="IProcessLocalRefundWriter"/> (its idempotency records live in this process
-/// only), every poll first holds the <see cref="IRefundExecutorLease"/>. When another Gateway holds it, the service logs
-/// Critical and throws, which stops the host: two processes would each refund once with the same key. When the lease
-/// cannot be checked (for example the database is down), that poll is skipped.
+/// When an <see cref="IProcessLocalRefundWriter"/> is registered (a refund writer whose idempotency records live in this
+/// process only), every poll first holds the <see cref="IRefundExecutorLease"/>. The registration decides, not the type
+/// of the resolved <see cref="IMarketplaceRefundWriter"/>, so a decorator around the writer cannot turn the guard off.
+/// When another Gateway holds the lease, the service logs Critical and throws, which stops the host: two processes would
+/// each refund once with the same key. When the lease cannot be checked (for example the database is down), that poll
+/// is skipped.
 /// </remarks>
 public sealed partial class RefundExecutionService : BackgroundService
 {
@@ -29,7 +31,7 @@ public sealed partial class RefundExecutionService : BackgroundService
     public RefundExecutionService(
         IRefundExecutionStore store,
         IRefundExecutor executor,
-        IMarketplaceRefundWriter writer,
+        IEnumerable<IProcessLocalRefundWriter> processLocalWriters,
         IRefundExecutorLease lease,
         TimeProvider timeProvider,
         IOptions<RefundOptions> options,
@@ -38,7 +40,7 @@ public sealed partial class RefundExecutionService : BackgroundService
         _store = store;
         _executor = executor;
         _lease = lease;
-        _processLocalWriter = writer is IProcessLocalRefundWriter;
+        _processLocalWriter = processLocalWriters.Any();
         _timeProvider = timeProvider;
         _options = options.Value.Execution;
         _logger = logger;

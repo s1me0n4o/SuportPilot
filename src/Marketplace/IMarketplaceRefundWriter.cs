@@ -17,8 +17,9 @@ namespace SupportPilot.Marketplace;
 /// Idempotency contract: an implementation must store the idempotency record durably, in the same atomic step as the
 /// payment change (and the order status change), so a crash can never leave a refund without its record or a record
 /// without its refund. Every caller that can use the same key must share that store. An implementation whose state lives
-/// only in its process must implement <see cref="IProcessLocalRefundWriter"/>, so a host can refuse to run it in more
-/// than one process.
+/// only in its process must implement <see cref="IProcessLocalRefundWriter"/> and be registered as one as well, so a host
+/// can refuse to run it in more than one process (the host checks that registration, which a decorator around the
+/// writer does not hide).
 /// </remarks>
 public interface IMarketplaceRefundWriter
 {
