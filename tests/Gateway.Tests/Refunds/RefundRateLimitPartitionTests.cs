@@ -32,7 +32,7 @@ public class RefundRateLimitPartitionTests
         Assert.Equal(string.Empty, partition.PartitionKey);
         using var limiter = partition.Factory(partition.PartitionKey);
         Assert.False(limiter.AttemptAcquire().IsAcquired);
-        using var lease = await limiter.AcquireAsync();
+        using var lease = await limiter.AcquireAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.False(lease.IsAcquired);
     }
 
