@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -138,6 +138,41 @@ public class MigrationCatalogTests
         Assert.DoesNotContain("public.", fifth.Sql);
         Assert.Equal(2, fifth.Sql.Split("CREATE TRIGGER ").Length - 1);
         Assert.Equal(2, fifth.Sql.Split("DROP TRIGGER IF EXISTS ").Length - 1);
+    }
+
+    [Fact]
+    public void Embedded_SixthMigrationAddsRefundExecution()
+    {
+        var sixth = MigrationCatalog.Embedded[5];
+
+        Assert.Equal(6, sixth.Version);
+        Assert.Equal("add_refund_execution", sixth.Name);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS executed_at    timestamptz NULL", sixth.Sql);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS failure_reason text        NULL", sixth.Sql);
+        Assert.Contains("CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Executed', 'Failed'))", sixth.Sql);
+        Assert.Contains("CHECK ((status IN ('Executed', 'Failed')) = (executed_at IS NOT NULL))", sixth.Sql);
+        Assert.Contains("CHECK ((status = 'Failed') = (failure_reason IS NOT NULL)", sixth.Sql);
+        foreach (var code in new[]
+        {
+            "invalid_request", "order_not_found", "not_client", "order_not_refundable",
+            "payment_not_refundable", "amount_mismatch", "currency_mismatch", "idempotency_conflict",
+        })
+        {
+            Assert.Contains($"'{code}'", sixth.Sql);
+        }
+
+        Assert.Contains(
+            "CREATE INDEX IF NOT EXISTS ix_refund_requests_approved ON refund_requests (decided_at, id) WHERE status = 'Approved';",
+            sixth.Sql);
+
+        // Safe to re-run: every constraint is dropped before it is added again.
+        foreach (var constraint in new[] { "refund_requests_status_check", "refund_requests_execution_check", "refund_requests_failure_check" })
+        {
+            Assert.Contains($"DROP CONSTRAINT IF EXISTS {constraint};", sixth.Sql);
+            Assert.Contains($"ADD CONSTRAINT {constraint}", sixth.Sql);
+        }
+
+        Assert.DoesNotContain("public.", sixth.Sql);
     }
 
     [Fact]

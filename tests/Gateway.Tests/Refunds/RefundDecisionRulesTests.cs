@@ -10,6 +10,10 @@ public class RefundDecisionRulesTests
     [InlineData(RefundRequestStatus.Approved, RefundAction.Reject)]
     [InlineData(RefundRequestStatus.Rejected, RefundAction.Approve)]
     [InlineData(RefundRequestStatus.Rejected, RefundAction.Reject)]
+    [InlineData(RefundRequestStatus.Executed, RefundAction.Approve)]
+    [InlineData(RefundRequestStatus.Executed, RefundAction.Reject)]
+    [InlineData(RefundRequestStatus.Failed, RefundAction.Approve)]
+    [InlineData(RefundRequestStatus.Failed, RefundAction.Reject)]
     public void NotPending_IsAlreadyDecided(RefundRequestStatus current, RefundAction action)
     {
         Assert.Equal(RefundDecisionOutcome.AlreadyDecided, RefundDecisionRules.Decide(current, [], 1, action, "jane"));
