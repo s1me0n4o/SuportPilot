@@ -38,8 +38,8 @@ public class InMemoryMarketplaceRefundTests
             after);
         Assert.Equal(PaymentStatus.Refunded, Assert.Single(await marketplace.GetOrderPaymentsAsync("acme", "ord-1001", Ct)).Status);
 
-        // The order record does not change, and the other tenant's pay-1001 is untouched.
-        Assert.Equal(orderBefore, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+        // pay-1001 is the order's only payment, so the full refund cancels the order; the other tenant's pay-1001 is untouched.
+        Assert.Equal(orderBefore! with { Status = OrderStatus.Cancelled }, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
         Assert.Equal(PaymentStatus.Released, (await marketplace.GetPaymentAsync("globex", "pay-1001", Ct))?.Status);
     }
 
@@ -130,13 +130,27 @@ public class InMemoryMarketplaceRefundTests
     [Fact]
     public async Task Refund_AlreadyRefunded_Refused()
     {
+        // A partial refund of o-two keeps the order refundable, so the payment check is what refuses p-a again.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "first", "o-two", "c1", ["p-a"], 10m, "USD"), Ct);
+        var snapshot = await SnapshotAsync(marketplace, "r", "s");
+
+        var second = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "second", "o-two", "c1", ["p-a"], 10m, "USD"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), second);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace, "r", "s"));
+    }
+
+    [Fact]
+    public async Task Refund_AlreadyFullyRefunded_OrderNotRefundable()
+    {
         var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
         await marketplace.RefundPaymentsAsync(Acme(key: "first"), Ct);
         var snapshot = await SnapshotAsync(marketplace);
 
         var second = await marketplace.RefundPaymentsAsync(Acme(key: "second"), Ct);
 
-        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), second);
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), second);
         Assert.Equal(snapshot, await SnapshotAsync(marketplace));
     }
 
@@ -326,7 +340,8 @@ public class InMemoryMarketplaceRefundTests
         var results = await Task.WhenAll(calls);
 
         Assert.Single(results, result => result is PaymentRefundResult.Refunded);
-        Assert.Equal(49, results.Count(result => result == new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable)));
+        // The winner refunds the order's only payment, which cancels the order: every later key finds it not refundable.
+        Assert.Equal(49, results.Count(result => result == new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable)));
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
     }
 
@@ -340,6 +355,97 @@ public class InMemoryMarketplaceRefundTests
 
         var refunded = results.Select(result => Assert.IsType<PaymentRefundResult.Refunded>(result)).ToArray();
         Assert.Single(refunded, result => !result.Replayed);
+    }
+
+    [Fact]
+    public async Task Refund_FullRefund_CancelsOrderInReadsAndHistory()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var before = await marketplace.GetOrderAsync("acme", "ord-1001", Ct);
+
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+
+        Assert.Equal(before! with { Status = OrderStatus.Cancelled }, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+        var history = await marketplace.GetUserHistoryAsync("acme", "usr-1001", Ct);
+        Assert.Equal(OrderStatus.Cancelled, Assert.Single(history!.Orders, order => order.Id == "ord-1001").Status);
+        // The other tenant's ord-1001 is untouched.
+        Assert.NotEqual(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("globex", "ord-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_PartialThenRest_CancelsOrderOnlyWhenEveryPaymentIsRefunded()
+    {
+        // o-two (Delivered): p-a 10 USD and p-b 20 USD.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+
+        var first = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-two", "c1", ["p-a"], 10m, "USD"), Ct);
+
+        Assert.IsType<PaymentRefundResult.Refunded>(first);
+        Assert.Equal(OrderStatus.Delivered, (await marketplace.GetOrderAsync("r", "o-two", Ct))?.Status);
+
+        var second = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-two", "c1", ["p-b"], 20m, "USD"), Ct);
+
+        Assert.IsType<PaymentRefundResult.Refunded>(second);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("r", "o-two", Ct))?.Status);
+        var history = await marketplace.GetUserHistoryAsync("r", "c1", Ct);
+        Assert.Equal(OrderStatus.Cancelled, Assert.Single(history!.Orders, order => order.Id == "o-two").Status);
+        Assert.Equal(2, (await marketplace.GetOrderPaymentsAsync("r", "o-two", Ct)).Count);
+        // Tenant s has the same order id; its order is untouched.
+        Assert.Equal(OrderStatus.Delivered, (await marketplace.GetOrderAsync("s", "o-two", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_ReplayAndRefusal_LeaveOrderUnchanged()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var untouched = await marketplace.GetOrderAsync("acme", "ord-1001", Ct);
+
+        // A refusal changes neither the payments nor the order.
+        Assert.IsType<PaymentRefundResult.Refused>(await marketplace.RefundPaymentsAsync(Acme(amount: 1m), Ct));
+        Assert.Equal(untouched, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+        var cancelled = await marketplace.GetOrderAsync("acme", "ord-1001", Ct);
+        var snapshot = await SnapshotAsync(marketplace);
+
+        // A replay changes nothing.
+        Assert.True(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(), Ct)).Replayed);
+        Assert.Equal(cancelled, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    [Fact]
+    public async Task Refund_AfterFullRefund_OrderNotRefundable()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+        await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k1", "o-two", "c1", ["p-a", "p-b"], 30m, "USD"), Ct);
+
+        // The cancelled order refuses any new refund before its payments are looked at.
+        var again = await marketplace.RefundPaymentsAsync(new PaymentRefund("r", "k2", "o-two", "c1", ["p-a"], 10m, "USD"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), again);
+    }
+
+    [Fact]
+    public async Task Refund_ConcurrentSameKey_ChangesPaymentsAndOrderOnce()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var before = await marketplace.GetOrderAsync("acme", "ord-1001", Ct);
+        using var start = new ManualResetEventSlim();
+
+        var calls = Enumerable.Range(0, 2)
+            .Select(_ => Task.Run(() =>
+            {
+                start.Wait(Ct);
+                return marketplace.RefundPaymentsAsync(Acme(), Ct);
+            }, Ct))
+            .ToArray();
+        start.Set();
+        var results = (await Task.WhenAll(calls)).Select(result => Assert.IsType<PaymentRefundResult.Refunded>(result)).ToArray();
+
+        Assert.Equal([false, true], results.Select(result => result.Replayed).Order());
+        Assert.Equal(before! with { Status = OrderStatus.Cancelled }, await marketplace.GetOrderAsync("acme", "ord-1001", Ct));
+        Assert.Equal(PaymentStatus.Refunded, Assert.Single(await marketplace.GetOrderPaymentsAsync("acme", "ord-1001", Ct)).Status);
     }
 
     [Fact]

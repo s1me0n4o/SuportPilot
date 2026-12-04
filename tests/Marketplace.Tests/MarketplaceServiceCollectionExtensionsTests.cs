@@ -23,6 +23,7 @@ public class MarketplaceServiceCollectionExtensionsTests
         Assert.IsType<InMemoryMarketplace>(first);
         // Least privilege: no writer, and the reader cannot be resolved as one.
         Assert.DoesNotContain(services, service => service.ServiceType == typeof(IMarketplaceRefundWriter));
+        Assert.DoesNotContain(services, service => service.ServiceType == typeof(IProcessLocalRefundWriter));
         Assert.Null(provider.GetService<IMarketplaceRefundWriter>());
 
         Assert.Equal("Logo redesign", (await first.GetOrderAsync("acme", "ord-1001", Ct))?.Title);
@@ -52,11 +53,21 @@ public class MarketplaceServiceCollectionExtensionsTests
         Assert.Same(reader, writer);
         Assert.Same(writer, provider.GetRequiredService<IMarketplaceRefundWriter>());
 
+        // The same instance is registered as process-local, so the Gateway can guard against a second executor.
+        Assert.Equal(ServiceLifetime.Singleton, Assert.Single(services, service => service.ServiceType == typeof(IProcessLocalRefundWriter)).Lifetime);
+        Assert.Same(writer, provider.GetRequiredService<IProcessLocalRefundWriter>());
+
         // A refund made through the writer is visible through the reader.
         var result = await writer.RefundPaymentsAsync(
             new PaymentRefund("acme", "key", "ord-1001", "usr-1001", ["pay-1001"], 450.00m, "USD"), Ct);
         Assert.IsType<PaymentRefundResult.Refunded>(result);
         Assert.Equal(PaymentStatus.Refunded, (await reader.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+    }
+
+    [Fact]
+    public void InMemoryMarketplace_IsAProcessLocalRefundWriter()
+    {
+        Assert.IsAssignableFrom<IProcessLocalRefundWriter>(new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded()));
     }
 
     [Fact]

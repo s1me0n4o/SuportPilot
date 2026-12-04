@@ -14,10 +14,23 @@ namespace SupportPilot.Marketplace;
 /// <see cref="PaymentRefundRefusal.IdempotencyConflict"/>. Refusals are not remembered.</item>
 /// <item>A refusal changes nothing.</item>
 /// </list>
+/// Idempotency contract: an implementation must store the idempotency record durably, in the same atomic step as the
+/// payment change (and the order status change), so a crash can never leave a refund without its record or a record
+/// without its refund. Every caller that can use the same key must share that store. An implementation whose state lives
+/// only in its process must implement <see cref="IProcessLocalRefundWriter"/>, so a host can refuse to run it in more
+/// than one process.
 /// </remarks>
 public interface IMarketplaceRefundWriter
 {
     Task<PaymentRefundResult> RefundPaymentsAsync(PaymentRefund refund, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Marks an <see cref="IMarketplaceRefundWriter"/> whose payments and idempotency records live only in its process:
+/// two processes would each refund once with the same key. Only one process may execute refunds through it.
+/// </summary>
+public interface IProcessLocalRefundWriter : IMarketplaceRefundWriter
+{
 }
 
 /// <summary>A full refund of the listed payments of one order, asked for by the order's client.</summary>

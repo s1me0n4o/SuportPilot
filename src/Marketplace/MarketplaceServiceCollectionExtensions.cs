@@ -20,8 +20,9 @@ public static class MarketplaceServiceCollectionExtensions
 
     /// <summary>
     /// Registers one <see cref="InMemoryMarketplace"/> over the embedded sample seed as both
-    /// <see cref="IMarketplaceReader"/> and <see cref="IMarketplaceRefundWriter"/>, so reads see the refunds it makes.
-    /// Its state lives in this process only and is reset on restart.
+    /// <see cref="IMarketplaceReader"/>, <see cref="IMarketplaceRefundWriter"/> and
+    /// <see cref="IProcessLocalRefundWriter"/>, so reads see the refunds it makes. Its state lives in this process only and
+    /// is reset on restart.
     /// </summary>
     /// <exception cref="InvalidOperationException">The embedded seed is invalid.</exception>
     public static IServiceCollection AddSampleMarketplaceWithRefunds(this IServiceCollection services)
@@ -31,6 +32,7 @@ public static class MarketplaceServiceCollectionExtensions
         var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
         services.AddSingleton<IMarketplaceReader>(marketplace);
         services.AddSingleton<IMarketplaceRefundWriter>(marketplace);
+        services.AddSingleton<IProcessLocalRefundWriter>(marketplace);
 
         return services;
     }

@@ -5,15 +5,18 @@ namespace SupportPilot.Marketplace;
 
 /// <summary>
 /// The sample marketplace backend in memory, over a <see cref="MarketplaceData"/> seed. Every lookup and every refund
-/// first selects the requested tenant, so only that tenant's records are ever read or changed. Users, orders and
-/// disputes are frozen; payments change only through <see cref="RefundPaymentsAsync"/>. The state lives in this
-/// instance only: it is not shared between processes and a restart resets it to the seed.
+/// first selects the requested tenant, so only that tenant's records are ever read or changed. Users and disputes are
+/// frozen; payments change only through <see cref="RefundPaymentsAsync"/>, and orders change only through a full refund
+/// (every payment of the order <see cref="PaymentStatus.Refunded"/> makes the order <see cref="OrderStatus.Cancelled"/>).
+/// The state, the idempotency records included, lives in this instance only: it is not shared between processes and a
+/// restart resets it to the seed, so it is an <see cref="IProcessLocalRefundWriter"/>.
 /// </summary>
 /// <remarks>
-/// Payments are an immutable snapshot per tenant, swapped under a lock after a refund's checks pass. A read takes the
-/// current snapshot without the lock, so it sees every completed refund and never a half-applied one.
+/// Payments and orders are one immutable snapshot per tenant, swapped under a lock together with the idempotency record
+/// after a refund's checks pass. A read takes the current snapshot without the lock, so it sees every completed refund
+/// and never a half-applied one.
 /// </remarks>
-public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketplaceRefundWriter
+public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLocalRefundWriter
 {
     private static readonly IReadOnlyList<Payment> NoPayments = Array.AsReadOnly(Array.Empty<Payment>());
 
@@ -21,7 +24,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
     private readonly Lock _refundLock = new();
 
     // Written only under _refundLock; read without it.
-    private volatile ImmutableDictionary<string, ImmutableDictionary<string, Payment>> _payments;
+    private volatile LiveState _state;
 
     // The successful refunds by tenant and idempotency key. Guarded by _refundLock.
     private readonly Dictionary<(string TenantId, string IdempotencyKey), PaymentRefund> _refunds = new();
@@ -30,10 +33,15 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
     {
         ArgumentNullException.ThrowIfNull(data);
         _data = data;
-        _payments = data.Tenants.ToImmutableDictionary(
-            tenant => tenant.Key,
-            tenant => tenant.Value.Payments.ToImmutableDictionary(StringComparer.Ordinal),
-            StringComparer.Ordinal);
+        _state = new LiveState(
+            data.Tenants.ToImmutableDictionary(
+                tenant => tenant.Key,
+                tenant => tenant.Value.Payments.ToImmutableDictionary(StringComparer.Ordinal),
+                StringComparer.Ordinal),
+            data.Tenants.ToImmutableDictionary(
+                tenant => tenant.Key,
+                tenant => tenant.Value.Orders.ToImmutableDictionary(StringComparer.Ordinal),
+                StringComparer.Ordinal));
     }
 
     public Task<MarketplaceUser?> GetUserAsync(string tenantId, string userId, CancellationToken cancellationToken)
@@ -55,7 +63,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
             return Task.FromCanceled<Order?>(cancellationToken);
         }
 
-        return Task.FromResult(FindTenant(tenantId)?.Orders.GetValueOrDefault(orderId));
+        return Task.FromResult(_state.Orders.GetValueOrDefault(tenantId)?.GetValueOrDefault(orderId));
     }
 
     public Task<Payment?> GetPaymentAsync(string tenantId, string paymentId, CancellationToken cancellationToken)
@@ -66,7 +74,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
             return Task.FromCanceled<Payment?>(cancellationToken);
         }
 
-        return Task.FromResult(FindPayments(tenantId)?.GetValueOrDefault(paymentId));
+        return Task.FromResult(_state.Payments.GetValueOrDefault(tenantId)?.GetValueOrDefault(paymentId));
     }
 
     public Task<IReadOnlyList<Payment>> GetOrderPaymentsAsync(string tenantId, string orderId, CancellationToken cancellationToken)
@@ -77,13 +85,13 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
             return Task.FromCanceled<IReadOnlyList<Payment>>(cancellationToken);
         }
 
-        var tenant = FindTenant(tenantId);
-        if (tenant is null || !tenant.Orders.ContainsKey(orderId))
+        var state = _state;
+        if (state.Orders.GetValueOrDefault(tenantId)?.ContainsKey(orderId) != true)
         {
             return Task.FromResult(NoPayments);
         }
 
-        var payments = FindPayments(tenantId)!.Values
+        var payments = state.Payments[tenantId].Values
             .Where(payment => string.Equals(payment.OrderId, orderId, StringComparison.Ordinal))
             .OrderBy(payment => payment.CreatedAt)
             .ThenBy(payment => payment.Id, StringComparer.Ordinal)
@@ -105,7 +113,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
             return Task.FromResult<UserHistory?>(null);
         }
 
-        var orders = tenant.Orders.Values
+        var orders = _state.Orders[tenantId].Values
             .Where(order => string.Equals(order.ClientId, userId, StringComparison.Ordinal)
                 || string.Equals(order.FreelancerId, userId, StringComparison.Ordinal))
             .OrderByDescending(order => order.CreatedAt)
@@ -154,8 +162,9 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
                 : Refused(PaymentRefundRefusal.IdempotencyConflict);
         }
 
-        var tenant = FindTenant(refund.TenantId);
-        if (tenant is null || !tenant.Orders.TryGetValue(refund.OrderId, out var order))
+        var state = _state;
+        var tenantOrders = state.Orders.GetValueOrDefault(refund.TenantId);
+        if (tenantOrders is null || !tenantOrders.TryGetValue(refund.OrderId, out var order))
         {
             return Refused(PaymentRefundRefusal.OrderNotFound);
         }
@@ -170,7 +179,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
             return Refused(PaymentRefundRefusal.OrderNotRefundable);
         }
 
-        var tenantPayments = _payments[refund.TenantId];
+        var tenantPayments = state.Payments[refund.TenantId];
         var payments = new List<Payment>(refund.PaymentIds.Count);
         foreach (var paymentId in refund.PaymentIds)
         {
@@ -198,9 +207,16 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
         var refunded = tenantPayments.SetItems(payments.Select(payment => KeyValuePair.Create(
             payment.Id,
             payment with { Status = PaymentStatus.Refunded, HoldReason = null, ExpectedReleaseAt = null, ReleasedAt = null })));
+        // A full refund (every payment of the order now Refunded) cancels the order; a partial one leaves it as it is.
+        var fullyRefunded = refunded.Values
+            .Where(payment => string.Equals(payment.OrderId, order.Id, StringComparison.Ordinal))
+            .All(payment => payment.Status == PaymentStatus.Refunded);
+        var orders = fullyRefunded ? tenantOrders.SetItem(order.Id, order with { Status = OrderStatus.Cancelled }) : tenantOrders;
+
+        // The idempotency record, the payments and the order change in one step under the lock.
         var remembered = refund with { PaymentIds = Array.AsReadOnly(refund.PaymentIds.ToArray()) };
         _refunds[key] = remembered;
-        _payments = _payments.SetItem(refund.TenantId, refunded);
+        _state = new LiveState(state.Payments.SetItem(refund.TenantId, refunded), state.Orders.SetItem(refund.TenantId, orders));
 
         return new PaymentRefundResult.Refunded(remembered.PaymentIds, refund.Amount, refund.Currency, Replayed: false);
     }
@@ -225,7 +241,10 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IMarketpla
 
     private MarketplaceTenant? FindTenant(string tenantId) => _data.Tenants.GetValueOrDefault(tenantId);
 
-    private ImmutableDictionary<string, Payment>? FindPayments(string tenantId) => _payments.GetValueOrDefault(tenantId);
+    /// <summary>The records that change, per tenant and id; replaced as a whole so a read never sees half a refund.</summary>
+    private sealed record LiveState(
+        ImmutableDictionary<string, ImmutableDictionary<string, Payment>> Payments,
+        ImmutableDictionary<string, ImmutableDictionary<string, Order>> Orders);
 
     // \z rather than $: $ also matches before a trailing newline.
     [GeneratedRegex(@"^[A-Z]{3}\z", RegexOptions.CultureInvariant)]
