@@ -3,7 +3,9 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using SupportPilot.Gateway.Authentication;
 using SupportPilot.Gateway.Refunds;
 using SupportPilot.Gateway.Tests.Authentication;
@@ -103,7 +105,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
 
         var first = items[0];
         Assert.Equal(
-            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "currency", "reason", "status", "createdAt", "decidedAt", "decidedBy"],
+            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "currency", "reason", "status", "createdAt", "decidedAt", "decidedBy", "approvedBy", "requiredApprovals"],
             first.EnumerateObject().Select(property => property.Name));
         Assert.Equal(older.TicketId, first.GetProperty("ticketId").GetGuid());
         Assert.Equal("usr-1001", first.GetProperty("requesterId").GetString());
@@ -115,6 +117,8 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal(Created, first.GetProperty("createdAt").GetDateTimeOffset());
         Assert.Equal(JsonValueKind.Null, first.GetProperty("decidedAt").ValueKind);
         Assert.Equal(JsonValueKind.Null, first.GetProperty("decidedBy").ValueKind);
+        Assert.Empty(first.GetProperty("approvedBy").EnumerateArray());
+        Assert.Equal(1, first.GetProperty("requiredApprovals").GetInt32());
 
         Assert.Equal((Acme, RefundRequestEndpoints.ListLimit), Assert.Single(store.ListCalls));
         Assert.Equal(100, RefundRequestEndpoints.ListLimit);
@@ -150,12 +154,12 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
-    public Task Approve_Decides() => AssertDecidesAsync("approve", RefundRequestStatus.Approved);
+    public Task Approve_Decides() => AssertDecidesAsync("approve", RefundAction.Approve, RefundRequestStatus.Approved);
 
     [Fact]
-    public Task Reject_Decides() => AssertDecidesAsync("reject", RefundRequestStatus.Rejected);
+    public Task Reject_Decides() => AssertDecidesAsync("reject", RefundAction.Reject, RefundRequestStatus.Rejected);
 
-    private async Task AssertDecidesAsync(string action, RefundRequestStatus expected)
+    private async Task AssertDecidesAsync(string action, RefundAction expectedAction, RefundRequestStatus expected)
     {
         var request = Request();
         var store = new FakeRefundRequestStore().Add(Acme, request);
@@ -173,19 +177,47 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         var root = document.RootElement;
         Assert.Equal(request.Id, root.GetProperty("id").GetGuid());
         Assert.Equal(expected.ToString(), root.GetProperty("status").GetString());
-        Assert.Equal(TestApiKeys.AcmeApproverName, root.GetProperty("decidedBy").GetString());
+        Assert.Equal(TestApiKeys.AcmeApproverPerson, root.GetProperty("decidedBy").GetString());
         Assert.Equal(Now, root.GetProperty("decidedAt").GetDateTimeOffset());
         Assert.Equal(450.00m, root.GetProperty("amount").GetDecimal());
+        Assert.Equal(1, root.GetProperty("requiredApprovals").GetInt32());
 
-        Assert.Equal((request.Id, Acme, expected, TestApiKeys.AcmeApproverName, Now), Assert.Single(store.DecideCalls));
+        Assert.Equal(
+            new RefundDecisionCommand(request.Id, Acme, expectedAction, TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeApproverName, Now),
+            Assert.Single(store.DecideCalls));
+        Assert.Equal(expected, Assert.Single(store.Decisions).ResultingStatus);
 
         var line = Assert.Single(logs.Lines, line => line.Contains("Refund request", StringComparison.Ordinal));
         Assert.Contains(request.Id.ToString(), line);
         Assert.Contains(Acme, line);
+        Assert.Contains(expectedAction.ToString(), line);
         Assert.Contains(expected.ToString(), line);
         Assert.Contains(TestApiKeys.AcmeApproverName, line);
         Assert.DoesNotContain(Reason, logs.AllText);
         Assert.DoesNotContain("450", logs.AllText);
+    }
+
+    [Theory]
+    [InlineData("approve", RefundRequestStatus.Approved)]
+    [InlineData("reject", RefundRequestStatus.Rejected)]
+    public async Task Decide_RecordsApproverAsDecidedBy(string action, RefundRequestStatus expected)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/{action}", TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(TestApiKeys.AcmeSecondApproverPerson, document.RootElement.GetProperty("decidedBy").GetString());
+        Assert.NotEqual(TestApiKeys.AcmeSecondApproverName, TestApiKeys.AcmeSecondApproverPerson);
+
+        // The stored row names the person; the key name goes only to the audit entry.
+        var stored = store.Get(request.Id);
+        Assert.Equal((expected, TestApiKeys.AcmeSecondApproverPerson), (stored.Status, stored.DecidedBy));
+        var call = Assert.Single(store.DecideCalls);
+        Assert.Equal((TestApiKeys.AcmeSecondApproverPerson, TestApiKeys.AcmeSecondApproverName), (call.Approver, call.KeyName));
     }
 
     [Theory]
@@ -244,6 +276,244 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
         Assert.Equal(RefundRequestEndpoints.AlreadyDecidedTitle, document.RootElement.GetProperty("title").GetString());
         Assert.Equal("The refund request has already been decided.", RefundRequestEndpoints.AlreadyDecidedTitle);
+    }
+
+    [Fact]
+    public async Task TwoApprovals_FirstApproval_StaysPendingWithApprover()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, settings: AcmeUsdThreshold);
+
+        using var response = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        var root = document.RootElement;
+        Assert.Equal("Pending", root.GetProperty("status").GetString());
+        Assert.Equal([TestApiKeys.AcmeApproverPerson], root.GetProperty("approvedBy").EnumerateArray().Select(item => item.GetString()));
+        Assert.Equal(2, root.GetProperty("requiredApprovals").GetInt32());
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("decidedBy").ValueKind);
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("decidedAt").ValueKind);
+        Assert.Equal(RefundRequestStatus.Pending, Assert.Single(store.Decisions).ResultingStatus);
+
+        var line = Assert.Single(logs.Lines, line => line.Contains("Refund request", StringComparison.Ordinal));
+        Assert.Contains("awaiting_second_approval", line);
+        Assert.Contains(TestApiKeys.AcmeApproverName, line);
+        Assert.DoesNotContain(Reason, logs.AllText);
+        Assert.DoesNotContain("450", logs.AllText);
+    }
+
+    [Fact]
+    public async Task TwoApprovals_SameApproverAgain_Gets409()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, settings: AcmeUsdThreshold);
+        var path = $"{RefundRequestEndpoints.Path}/{request.Id}/approve";
+
+        using var first = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+        using var second = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
+        Assert.Equal("application/problem+json", second.Content.Headers.ContentType?.MediaType);
+        using var document = JsonDocument.Parse(await second.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(RefundRequestEndpoints.SameApproverTitle, document.RootElement.GetProperty("title").GetString());
+        Assert.Equal("A second, different approver must approve this refund request.", RefundRequestEndpoints.SameApproverTitle);
+
+        // Only the first approval was applied; the request still waits for a different approver.
+        Assert.Single(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+        Assert.Contains(logs.Lines, line => line.Contains("same_approver", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TwoApprovals_DifferentApprover_Approves()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+        var path = $"{RefundRequestEndpoints.Path}/{request.Id}/approve";
+
+        using var first = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+        using var second = await SendAsync(client, "POST", path, TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        using var document = JsonDocument.Parse(await second.Content.ReadAsStringAsync(Ct));
+        var root = document.RootElement;
+        Assert.Equal("Approved", root.GetProperty("status").GetString());
+        Assert.Equal(TestApiKeys.AcmeSecondApproverPerson, root.GetProperty("decidedBy").GetString());
+        Assert.Equal(Now, root.GetProperty("decidedAt").GetDateTimeOffset());
+        Assert.Equal(
+            [TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeSecondApproverPerson],
+            root.GetProperty("approvedBy").EnumerateArray().Select(item => item.GetString()));
+        Assert.Equal(2, root.GetProperty("requiredApprovals").GetInt32());
+        Assert.Equal(
+            [(TestApiKeys.AcmeApproverName, RefundRequestStatus.Pending), (TestApiKeys.AcmeSecondApproverName, RefundRequestStatus.Approved)],
+            store.Decisions.Select(decision => (decision.Command.KeyName, decision.ResultingStatus)));
+
+        // A third approval, by anyone, finds the request decided.
+        using var third = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+        Assert.Equal(HttpStatusCode.Conflict, third.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(TestApiKeys.AcmeApprover)]
+    [InlineData(TestApiKeys.AcmeSecondApprover)]
+    public async Task TwoApprovals_RejectAfterFirstApproval_Rejects(string rejectingKey)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+        var path = $"{RefundRequestEndpoints.Path}/{request.Id}";
+
+        using var approve = await SendAsync(client, "POST", $"{path}/approve", TestApiKeys.AcmeApprover);
+        using var reject = await SendAsync(client, "POST", $"{path}/reject", rejectingKey);
+        using var lateApprove = await SendAsync(client, "POST", $"{path}/approve", TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(HttpStatusCode.OK, approve.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, reject.StatusCode);
+        using (var document = JsonDocument.Parse(await reject.Content.ReadAsStringAsync(Ct)))
+        {
+            Assert.Equal("Rejected", document.RootElement.GetProperty("status").GetString());
+        }
+
+        Assert.Equal(HttpStatusCode.Conflict, lateApprove.StatusCode);
+        using (var document = JsonDocument.Parse(await lateApprove.Content.ReadAsStringAsync(Ct)))
+        {
+            Assert.Equal(RefundRequestEndpoints.AlreadyDecidedTitle, document.RootElement.GetProperty("title").GetString());
+        }
+
+        Assert.Equal(RefundRequestStatus.Rejected, store.Get(request.Id).Status);
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task Threshold_AtOrBelow_OneApprovalApproves()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: [new("Refunds:SecondApprovalThresholds:acme:USD", "450.00")]);
+
+        using var response = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal("Approved", document.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1, document.RootElement.GetProperty("requiredApprovals").GetInt32());
+    }
+
+    [Fact]
+    public async Task List_IncludesApprovedByAndRequiredApprovals()
+    {
+        var awaiting = Request(orderId: "ord-awaiting", approvedBy: [TestApiKeys.AcmeApproverPerson]);
+        var small = Request(created: Created.AddHours(1), orderId: "ord-small", amount: 100m);
+        var euro = Request(created: Created.AddHours(2), orderId: "ord-euro", currency: "EUR");
+        var store = new FakeRefundRequestStore().Add(Acme, awaiting).Add(Acme, small).Add(Acme, euro);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+
+        using var response = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        var items = document.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal([awaiting.Id, small.Id, euro.Id], items.Select(item => item.GetProperty("id").GetGuid()));
+        Assert.Equal(
+            [[TestApiKeys.AcmeApproverPerson], [], []],
+            items.Select(item => item.GetProperty("approvedBy").EnumerateArray().Select(name => name.GetString()).ToArray()));
+        // 450 USD is above the 400 USD threshold, 100 USD is not, and EUR has no threshold for acme: fail closed.
+        Assert.Equal([2, 1, 2], items.Select(item => item.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Theory]
+    [InlineData("Refunds:SecondApprovalThresholds:ACME:USD", "400")]
+    [InlineData("Refunds:SecondApprovalThresholds:acme:usd", "400")]
+    [InlineData("Refunds:SecondApprovalThresholds:acme:USD", "0")]
+    [InlineData("Refunds:RateLimit:PermitLimit", "0")]
+    [InlineData("Refunds:RateLimit:Window", "02:00:00")]
+    public void Startup_InvalidRefundsConfig_Fails(string setting, string value)
+    {
+        using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(setting, value));
+
+        StartupAssert.Fails(factory);
+
+        var exception = StartupAssert.OptionsValidationFails<RefundOptions>(
+            (services, configuration) => services.AddRefundRequests(configuration),
+            [new(setting, value)]);
+        Assert.Contains(setting.Contains("RateLimit", StringComparison.Ordinal) ? setting : setting[..setting.LastIndexOf(':')], exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RateLimit_ThirdRequestInWindow_Gets429WithoutCallingStore()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: RateLimitOfTwo);
+
+        using var list = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        using var approve = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover);
+        using var limitedList = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        using var limitedReject = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/reject", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, approve.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limitedList.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limitedReject.StatusCode);
+        Assert.Single(store.ListCalls);
+        Assert.Single(store.DecideCalls);
+        Assert.Equal(RefundRequestStatus.Approved, store.Get(request.Id).Status);
+    }
+
+    [Fact]
+    public async Task RateLimit_IsPerKey()
+    {
+        var store = new FakeRefundRequestStore();
+        using var client = CreateClient(store, settings: RateLimitOfTwo);
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var allowed = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+            Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        }
+
+        using var limited = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        using var sameTenantOtherKey = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeSecondApprover);
+        using var otherTenant = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.OtherApprover);
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, sameTenantOtherKey.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, otherTenant.StatusCode);
+    }
+
+    [Fact]
+    public async Task RateLimit_RejectedKeysDoNotUseAnyBudget()
+    {
+        var store = new FakeRefundRequestStore();
+        using var client = CreateClient(store, settings: RateLimitOfTwo);
+        var path = $"{RefundRequestEndpoints.Path}/{Guid.CreateVersion7()}/approve";
+
+        foreach (var key in new string?[] { null, "sp_unknown-key", TestApiKeys.AcmeApprover[..^1] + "x", TestApiKeys.Acme, TestApiKeys.Acme, TestApiKeys.Other })
+        {
+            using var list = await SendAsync(client, "GET", RefundRequestEndpoints.Path, key);
+            using var approve = await SendAsync(client, "POST", path, key);
+            var expected = key is TestApiKeys.Acme or TestApiKeys.Other ? HttpStatusCode.Forbidden : HttpStatusCode.Unauthorized;
+            Assert.Equal(expected, list.StatusCode);
+            Assert.Equal(expected, approve.StatusCode);
+        }
+
+        using var first = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        using var second = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+        using var third = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, second.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
+        Assert.Single(store.ListCalls);
+        Assert.Single(store.DecideCalls);
     }
 
     [Fact]
@@ -311,13 +581,32 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.IsType<PostgresRefundRequestStore>(_factory.Services.GetRequiredService<IRefundRequestStore>());
     }
 
+    [Fact]
+    public void Options_DefaultRateLimitIs60PerMinute()
+    {
+        var rateLimit = _factory.Services.GetRequiredService<IOptions<RefundOptions>>().Value.RateLimit;
+
+        Assert.Equal((60, TimeSpan.FromMinutes(1)), (rateLimit.PermitLimit, rateLimit.Window));
+    }
+
+    private static KeyValuePair<string, string?>[] AcmeUsdThreshold => [new("Refunds:SecondApprovalThresholds:acme:USD", "400")];
+
+    private static KeyValuePair<string, string?>[] RateLimitOfTwo => [new("Refunds:RateLimit:PermitLimit", "2")];
+
     private HttpClient CreateClient(
         FakeRefundRequestStore store,
         TimeSpan? dependencyTimeout = null,
-        ILoggerProvider? loggerProvider = null)
+        ILoggerProvider? loggerProvider = null,
+        IEnumerable<KeyValuePair<string, string?>>? settings = null)
     {
-        return _factory
-            .WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        var factory = _factory.WithWebHostBuilder(builder =>
+        {
+            foreach (var (key, value) in settings ?? [])
+            {
+                builder.UseSetting(key, value);
+            }
+
+            builder.ConfigureTestServices(services =>
             {
                 if (loggerProvider is not null)
                 {
@@ -330,8 +619,12 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
                 {
                     services.Configure<TicketOptions>(options => options.DependencyTimeout = timeout);
                 }
-            }))
-            .CreateClient();
+            });
+        });
+        var client = factory.CreateClient();
+        // The fake applies the same thresholds as the app.
+        store.Policy = factory.Services.GetRequiredService<RefundApprovalPolicy>();
+        return client;
     }
 
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string method, string path, string? apiKey)
@@ -360,9 +653,12 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         DateTimeOffset? created = null,
         string orderId = "ord-1001",
         DateTimeOffset? decidedAt = null,
-        string? decidedBy = null) =>
-        new(Guid.CreateVersion7(), Guid.CreateVersion7(), "usr-1001", orderId, ["pay-1001"], 450.00m, "USD", Reason, status,
-            created ?? Created, decidedAt, decidedBy);
+        string? decidedBy = null,
+        decimal amount = 450.00m,
+        string currency = "USD",
+        string[]? approvedBy = null) =>
+        new(Guid.CreateVersion7(), Guid.CreateVersion7(), "usr-1001", orderId, ["pay-1001"], amount, currency, Reason, status,
+            created ?? Created, decidedAt, decidedBy, approvedBy ?? []);
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {

@@ -6,8 +6,8 @@ using SupportPilot.Gateway.Tickets;
 
 if (ApiKeyCommand.IsRequested(args))
 {
-    // `dotnet run --project src/Gateway -- new-api-key <tenant> [--role RefundApprover]`: print a new key and its
-    // config entry, then exit.
+    // `dotnet run --project src/Gateway -- new-api-key <tenant> [--role RefundApprover --approver <name>]`:
+    // print a new key and its config entry, then exit.
     return ApiKeyCommand.Run(args, Console.Out, Console.Error);
 }
 
@@ -15,7 +15,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddHealthChecks();
 builder.Services.AddApiKeyAuthentication(builder.Configuration);
 builder.Services.AddTickets(builder.Configuration);
-builder.Services.AddRefundRequests();
+builder.Services.AddRefundRequests(builder.Configuration);
 builder.Services.AddDatabaseMigrations(builder.Configuration);
 
 var app = builder.Build();
@@ -27,9 +27,11 @@ if (MigrationCommand.IsRequested(args))
 }
 
 // Authentication runs before the body size limit, so a request without a valid key gets 401
-// before its body is inspected or read.
+// before its body is inspected or read. The rate limiter runs after authorization, so a request with no key,
+// an invalid key or the wrong role gets 401 or 403 without using up any key's budget.
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 app.UseMiddleware<RequestBodySizeLimitMiddleware>();
 app.MapHealthChecks(HealthEndpoints.Path);
 app.MapTicketEndpoints();
