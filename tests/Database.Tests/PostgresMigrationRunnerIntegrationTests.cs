@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -54,6 +54,13 @@ public class PostgresMigrationRunnerIntegrationTests
         Assert.True(await ExistsAsync(schema.DataSource, "refund_requests"));
         Assert.True(await ExistsAsync(schema.DataSource, "ux_refund_requests_pending_order"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_refund_requests_tenant_status"));
+        Assert.True(await ExistsAsync(schema.DataSource, "refund_decisions"));
+        Assert.True(await ExistsAsync(schema.DataSource, "ix_refund_decisions_request"));
+        Assert.Equal(["refund_decisions_no_truncate", "refund_decisions_no_update_delete"], await TriggersAsync(schema.DataSource));
+
+        // The audit migration's SQL itself is idempotent: running it again keeps one copy of each trigger.
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[4].Sql);
+        Assert.Equal(["refund_decisions_no_truncate", "refund_decisions_no_update_delete"], await TriggersAsync(schema.DataSource));
     }
 
     [Fact]
@@ -72,9 +79,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -124,8 +131,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 
@@ -179,6 +186,26 @@ public class PostgresMigrationRunnerIntegrationTests
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tickets' AND column_name = $1)");
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = column });
         return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    // The user triggers on refund_decisions in the test's schema, by name.
+    private static async Task<List<string>> TriggersAsync(NpgsqlDataSource dataSource)
+    {
+        await using var command = dataSource.CreateCommand("""
+            SELECT t.tgname
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            WHERE c.relname = 'refund_decisions' AND c.relnamespace = current_schema()::regnamespace AND NOT t.tgisinternal
+            ORDER BY t.tgname
+            """);
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var names = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        return names;
     }
 
     private static async Task<List<(int Version, string Name, DateTimeOffset AppliedAt)>> ReadJournalAsync(NpgsqlDataSource dataSource)
