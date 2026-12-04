@@ -21,20 +21,37 @@ public interface IRefundExecutorLease : IAsyncDisposable
 /// connection is still alive. When it broke, the server dropped the lock with the session, so a new connection tries to
 /// take it again.
 /// </summary>
+/// <remarks>
+/// The lease opens its connections from its own data source with pooling off, so closing a connection always ends its
+/// session: when <c>pg_advisory_unlock</c> fails, the lock still goes with the session instead of staying on a pooled
+/// connection.
+/// </remarks>
 public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
 {
     /// <summary>"SuppRfnd": distinct from the migration runner's key.</summary>
     public const long AdvisoryLockKey = 0x5375_7070_5266_6E64;
 
     private readonly NpgsqlDataSource _dataSource;
+    private readonly Func<NpgsqlConnection, Task> _unlock;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private NpgsqlConnection? _connection;
     private bool _disposed;
 
-    public PostgresRefundExecutorLease(NpgsqlDataSource dataSource)
+    public PostgresRefundExecutorLease(string connectionString)
+        : this(connectionString, UnlockAsync)
     {
-        _dataSource = dataSource;
     }
+
+    /// <summary>For tests: <paramref name="unlock"/> replaces the <c>pg_advisory_unlock</c> call.</summary>
+    internal PostgresRefundExecutorLease(string connectionString, Func<NpgsqlConnection, Task> unlock)
+    {
+        _dataSource = NpgsqlDataSource.Create(UnpooledConnectionString(connectionString));
+        _unlock = unlock;
+    }
+
+    /// <summary>The connection string with pooling turned off, whatever it said.</summary>
+    internal static string UnpooledConnectionString(string connectionString) =>
+        new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
 
     public async Task<bool> TryHoldAsync(CancellationToken cancellationToken)
     {
@@ -96,7 +113,14 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
             }
 
             _disposed = true;
-            await CloseAsync();
+            try
+            {
+                await CloseAsync();
+            }
+            finally
+            {
+                await _dataSource.DisposeAsync();
+            }
         }
         finally
         {
@@ -104,7 +128,8 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
         }
     }
 
-    // Releases the lock explicitly before the connection goes back to the pool, where its session would keep it.
+    // Releases the lock explicitly, then closes the connection. The connection is not pooled, so closing it ends the
+    // session and with it the lock, also when the unlock failed.
     private async Task CloseAsync()
     {
         var connection = _connection;
@@ -118,18 +143,23 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
         {
             if (connection.State == System.Data.ConnectionState.Open)
             {
-                await using var unlock = new NpgsqlCommand("SELECT pg_advisory_unlock($1)", connection);
-                unlock.Parameters.Add(new NpgsqlParameter<long> { TypedValue = AdvisoryLockKey });
-                await unlock.ExecuteScalarAsync();
+                await _unlock(connection);
             }
         }
         catch (Exception exception) when (exception is NpgsqlException or InvalidOperationException)
         {
-            // A broken session already lost the lock on the server.
+            // A broken session already lost the lock on the server; closing an open one below drops it.
         }
         finally
         {
             await connection.DisposeAsync();
         }
+    }
+
+    private static async Task UnlockAsync(NpgsqlConnection connection)
+    {
+        await using var unlock = new NpgsqlCommand("SELECT pg_advisory_unlock($1)", connection);
+        unlock.Parameters.Add(new NpgsqlParameter<long> { TypedValue = AdvisoryLockKey });
+        await unlock.ExecuteScalarAsync();
     }
 }

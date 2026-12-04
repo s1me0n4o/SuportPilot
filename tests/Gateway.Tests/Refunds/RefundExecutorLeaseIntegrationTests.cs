@@ -20,10 +20,8 @@ public class RefundExecutorLeaseIntegrationTests
     public async Task SecondLease_IsRefusedWhileTheFirstIsHeldAndGrantedAfterDispose()
     {
         SkipUnlessOptedIn();
-        await using var firstSource = NpgsqlDataSource.Create(ConnectionString());
-        await using var secondSource = NpgsqlDataSource.Create(ConnectionString());
-        var first = new PostgresRefundExecutorLease(firstSource);
-        await using var second = new PostgresRefundExecutorLease(secondSource);
+        var first = new PostgresRefundExecutorLease(ConnectionString());
+        await using var second = new PostgresRefundExecutorLease(ConnectionString());
 
         try
         {
@@ -47,9 +45,8 @@ public class RefundExecutorLeaseIntegrationTests
     public async Task BrokenConnection_IsReplacedAndTheLeaseTakenAgain()
     {
         SkipUnlessOptedIn();
-        await using var leaseSource = NpgsqlDataSource.Create(ConnectionString());
         await using var adminSource = NpgsqlDataSource.Create(ConnectionString());
-        await using var lease = new PostgresRefundExecutorLease(leaseSource);
+        await using var lease = new PostgresRefundExecutorLease(ConnectionString());
         Assert.True(await lease.TryHoldAsync(Ct));
 
         // Kill the session that holds the advisory lock: the server drops the lock with it.
@@ -65,8 +62,32 @@ public class RefundExecutorLeaseIntegrationTests
 
         // The next check finds the connection broken, opens a new one and takes the free lock again.
         Assert.True(await lease.TryHoldAsync(Ct));
-        await using var other = new PostgresRefundExecutorLease(adminSource);
+        await using var other = new PostgresRefundExecutorLease(ConnectionString());
         Assert.False(await other.TryHoldAsync(Ct));
+    }
+
+    [Fact]
+    public async Task UnlockFails_TheClosedConnectionStillReleasesTheLease()
+    {
+        SkipUnlessOptedIn();
+        // Pooling=true in the configured string must not matter: the lease never pools its connection.
+        var unlockCalls = 0;
+        var first = new PostgresRefundExecutorLease(ConnectionString() + ";Pooling=true", _ =>
+        {
+            unlockCalls++;
+            throw new InvalidOperationException("unlock failed");
+        });
+        await using var second = new PostgresRefundExecutorLease(ConnectionString());
+
+        Assert.True(await first.TryHoldAsync(Ct));
+        Assert.False(await second.TryHoldAsync(Ct));
+
+        await first.DisposeAsync();
+
+        // The unlock failed, but the connection was closed instead of going back to a pool with the lock on its
+        // session: the server released the lock, and the next instance takes it at once.
+        Assert.Equal(1, unlockCalls);
+        Assert.True(await second.TryHoldAsync(Ct));
     }
 
     private static string ConnectionString()
