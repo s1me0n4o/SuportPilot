@@ -12,11 +12,12 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 /// </summary>
 /// <remarks>
 /// When an <see cref="IProcessLocalRefundWriter"/> is registered (a refund writer whose idempotency records live in this
-/// process only), every poll first holds the <see cref="IRefundExecutorLease"/>. The registration decides, not the type
-/// of the resolved <see cref="IMarketplaceRefundWriter"/>, so a decorator around the writer cannot turn the guard off.
-/// When another Gateway holds the lease, the service logs Critical and throws, which stops the host: two processes would
-/// each refund once with the same key. When the lease cannot be checked (for example the database is down), that poll
-/// is skipped.
+/// process only), the service holds the <see cref="IRefundExecutorLease"/> before every list and again before every
+/// request, so an instance that lost the lease mid-batch stops before its next backend call. The registration decides,
+/// not the type of the resolved <see cref="IMarketplaceRefundWriter"/>, so a decorator around the writer cannot turn the
+/// guard off. When another Gateway holds the lease, the service logs Critical and throws, which stops the host: two
+/// processes would each refund once with the same key. When the lease cannot be checked (for example the database is
+/// down), the rest of that poll is skipped; requests it did not reach stay Approved without a counted attempt.
 /// </remarks>
 public sealed partial class RefundExecutionService : BackgroundService
 {
@@ -88,6 +89,11 @@ public sealed partial class RefundExecutionService : BackgroundService
         foreach (var key in due)
         {
             stoppingToken.ThrowIfCancellationRequested();
+            if (_processLocalWriter && !await HoldLeaseAsync(stoppingToken))
+            {
+                return;
+            }
+
             try
             {
                 await _executor.ExecuteAsync(key.Id, key.TenantId, stoppingToken);
@@ -100,7 +106,7 @@ public sealed partial class RefundExecutionService : BackgroundService
         }
     }
 
-    /// <summary>True when this Gateway holds the lease; false to skip this poll. Throws when another Gateway holds it.</summary>
+    /// <summary>True when this Gateway holds the lease; false to skip the rest of this poll. Throws when another Gateway holds it.</summary>
     private async Task<bool> HoldLeaseAsync(CancellationToken stoppingToken)
     {
         bool held;
@@ -132,7 +138,7 @@ public sealed partial class RefundExecutionService : BackgroundService
     [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId} failed ({ErrorType}); retrying after its backoff.")]
     private static partial void LogFailed(ILogger logger, Guid requestId, string tenantId, string? errorType);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "The refund executor lease could not be checked ({ErrorType}); skipping this poll.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "The refund executor lease could not be checked ({ErrorType}); skipping the rest of this poll.")]
     private static partial void LogLeaseUnavailable(ILogger logger, string? errorType);
 
     [LoggerMessage(Level = LogLevel.Critical, Message = "Another Gateway instance executes refunds against its own in-memory marketplace; this instance stops executing refunds. Run refund execution in one Gateway only.")]
