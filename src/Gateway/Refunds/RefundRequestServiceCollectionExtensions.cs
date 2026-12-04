@@ -1,8 +1,6 @@
-using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
-using SupportPilot.Gateway.Authentication;
 
 namespace SupportPilot.Gateway.Refunds;
 
@@ -25,19 +23,9 @@ public static class RefundRequestServiceCollectionExtensions
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-            // One fixed window per API key name (unique per configuration), so each key has its own budget.
-            options.AddPolicy(RefundRequestEndpoints.RateLimitPolicy, context =>
-            {
-                var rateLimit = context.RequestServices.GetRequiredService<IOptions<RefundOptions>>().Value.RateLimit;
-                return RateLimitPartition.GetFixedWindowLimiter(
-                    context.User.FindFirst(TenantClaims.KeyNameClaimType)?.Value ?? string.Empty,
-                    _ => new FixedWindowRateLimiterOptions
-                    {
-                        PermitLimit = rateLimit.PermitLimit,
-                        Window = rateLimit.Window,
-                        QueueLimit = 0,
-                    });
-            });
+            options.AddPolicy(RefundRequestEndpoints.RateLimitPolicy, context => RefundRateLimitPartition.For(
+                context.User,
+                context.RequestServices.GetRequiredService<IOptions<RefundOptions>>().Value.RateLimit));
         });
 
         return services;
