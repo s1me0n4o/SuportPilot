@@ -237,7 +237,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         var second = Approved();
         var third = Approved();
         var store = new FakeRefundExecutionStore().Add(first).Add(second).Add(third);
-        var lease = new FakeLease(store, true, true, false);
+        var lease = new FakeLease(store, 1L, 1L, FakeLease.HeldElsewhere);
         var executor = new FakeExecutor();
         var logs = new CapturingLoggerProvider();
         using var service = Service(store, executor, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
@@ -262,7 +262,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         var third = Approved();
         var events = new ConcurrentQueue<string>();
         var store = new FakeRefundExecutionStore { Events = events }.Add(first).Add(second).Add(third);
-        var lease = new FakeLease(store, true, true, new InvalidOperationException("secret-detail")) { Events = events };
+        var lease = new FakeLease(store, 1L, 1L, new InvalidOperationException("secret-detail")) { Events = events };
         var executor = new FakeExecutor { Events = events };
         var logs = new CapturingLoggerProvider();
 
@@ -285,7 +285,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         var second = Approved();
         var events = new ConcurrentQueue<string>();
         var store = new FakeRefundExecutionStore { Events = events }.Add(first).Add(second);
-        var lease = new FakeLease(store, true, true, FakeLease.Hang) { Events = events };
+        var lease = new FakeLease(store, 1L, 1L, FakeLease.Hang) { Events = events };
         var executor = new FakeExecutor { Events = events };
         var logs = new CapturingLoggerProvider();
 
@@ -304,7 +304,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     public async Task Poll_LeaseHeldByAnotherGateway_StopsWithCriticalAndExecutesNothing()
     {
         var store = new FakeRefundExecutionStore().Add(Approved());
-        var lease = new FakeLease(store, false);
+        var lease = new FakeLease(store, FakeLease.HeldElsewhere);
         var executor = new FakeExecutor();
         var logs = new CapturingLoggerProvider();
         using var service = Service(store, executor, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
@@ -345,7 +345,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     public async Task Poll_DecoratedProcessLocalWriter_StillHoldsTheLeaseAndStopsWhenHeldElsewhere()
     {
         var store = new FakeRefundExecutionStore().Add(Approved());
-        var lease = new FakeLease(store, false);
+        var lease = new FakeLease(store, FakeLease.HeldElsewhere);
         var executor = new FakeExecutor();
         var logs = new CapturingLoggerProvider();
         var services = new ServiceCollection();
@@ -384,7 +384,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         var first = Approved();
         var second = Approved();
         var store = new FakeRefundExecutionStore().Add(first).Add(second);
-        var lease = new FakeLease(store, false);
+        var lease = new FakeLease(store, FakeLease.HeldElsewhere);
         var executor = new FakeExecutor();
 
         await RunUntilAsync(
@@ -392,6 +392,65 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 
         Assert.Empty(lease.Calls);
         Assert.Equal([first.Id, second.Id, first.Id, second.Id], executor.Calls.Take(4).Select(call => call.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task ProcessLocalWriter_PassesThePerRequestLeaseTokenToTheExecutor()
+    {
+        var first = Approved();
+        var second = Approved();
+        var third = Approved();
+        var store = new FakeRefundExecutionStore().Add(first).Add(second).Add(third);
+        // The check before the list gives 4, before the first request 5, then the lease is taken again with 9 (kept).
+        var lease = new FakeLease(store, 4L, 5L, 9L);
+        var executor = new FakeExecutor();
+
+        await RunUntilAsync(store, executor, () => executor.Calls.Count >= 3, writer: new ProcessLocalWriter(), lease: lease);
+
+        Assert.Equal([first.Id, second.Id, third.Id], executor.Calls.Take(3).Select(call => call.Id).ToArray());
+        Assert.Equal([5L, 9L, 9L], executor.Tokens.Take(3).ToArray());
+    }
+
+    [Fact]
+    public async Task SharedWriter_PassesNoFencingToken()
+    {
+        var first = Approved();
+        var second = Approved();
+        var store = new FakeRefundExecutionStore().Add(first).Add(second);
+        var lease = new FakeLease(store, 4L, 5L, 6L);
+        var executor = new FakeExecutor();
+
+        await RunUntilAsync(store, executor, () => executor.Calls.Count >= 2, writer: new SharedWriter(), lease: lease);
+
+        Assert.Empty(lease.Calls);
+        Assert.All(executor.Tokens, token => Assert.Null(token));
+        Assert.Equal(executor.Calls.Count, executor.Tokens.Count);
+    }
+
+    [Fact]
+    public async Task Fenced_LogsCriticalAndStopsBeforeTheNextRequest()
+    {
+        var first = Approved();
+        var fenced = Approved("globex");
+        var third = Approved();
+        var store = new FakeRefundExecutionStore().Add(first).Add(fenced).Add(third);
+        var lease = new FakeLease(store, 3L);
+        var executor = new FakeExecutor { Failures = { [fenced.Id] = new RefundFencedException() } };
+        var logs = new CapturingLoggerProvider();
+        using var service = Service(store, executor, logs: logs, writer: new ProcessLocalWriter(), lease: lease);
+
+        await service.StartAsync(Ct);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!.WaitAsync(WaitLimit, Ct));
+        await service.StopAsync(Ct);
+
+        Assert.Contains("fenced", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal([first.Id, fenced.Id], executor.Calls.Select(call => call.Id).ToArray());
+        Assert.Equal(3, lease.Calls.Count);
+        Assert.Single(store.ListCalls);
+        Assert.Contains(
+            $"Critical: Refund request {fenced.Id} for tenant globex: the marketplace fenced the call", logs.AllText);
+        Assert.DoesNotContain(new RefundFencedException().Message, logs.AllText);
+        Assert.DoesNotContain("Exception", logs.AllText);
     }
 
     [Fact]
@@ -546,6 +605,9 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     {
         public ConcurrentQueue<(Guid Id, string TenantId)> Calls { get; } = new();
 
+        /// <summary>The fencing token of each call, in call order.</summary>
+        public ConcurrentQueue<long?> Tokens { get; } = new();
+
         public Dictionary<Guid, Exception> Failures { get; } = new();
 
         public bool WaitUntilCancelled { get; init; }
@@ -555,9 +617,10 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 
         public bool ObservedCancellation { get; private set; }
 
-        public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, CancellationToken cancellationToken)
+        public async Task<RefundExecutionOutcome> ExecuteAsync(Guid id, string tenantId, long? fencingToken, CancellationToken cancellationToken)
         {
             Calls.Enqueue((id, tenantId));
+            Tokens.Enqueue(fencingToken);
             Events?.Enqueue($"exec {id}");
             if (WaitUntilCancelled)
             {
@@ -582,13 +645,19 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     /// <summary>
-    /// Answers each <see cref="TryHoldAsync"/> with the next queued result (true once they run out), throws it, or for
-    /// <see cref="Hang"/> waits until the call is cancelled.
+    /// Answers each <see cref="TryHoldAsync"/> with the next queued result: a token (the last token returned, 1 at first,
+    /// once they run out), null for <see cref="HeldElsewhere"/>, the exception thrown, or for <see cref="Hang"/> a wait
+    /// until the call is cancelled.
     /// </summary>
     private sealed class FakeLease(FakeRefundExecutionStore? store = null, params object[] results) : IRefundExecutorLease
     {
         /// <summary>A result that waits until the call's token is cancelled.</summary>
         public static readonly object Hang = new();
+
+        /// <summary>A result that says another instance holds the lease (null).</summary>
+        public static readonly object HeldElsewhere = new();
+
+        private long _lastToken = 1;
 
         public ConcurrentQueue<object> Results { get; } = new(results);
 
@@ -600,13 +669,13 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
 
         public bool HungCallCancelled { get; private set; }
 
-        public async Task<bool> TryHoldAsync(CancellationToken cancellationToken)
+        public async Task<long?> TryHoldAsync(CancellationToken cancellationToken)
         {
             Calls.Enqueue(store?.ListCalls.Count ?? 0);
             Events?.Enqueue("lease");
             if (!Results.TryDequeue(out var result))
             {
-                return true;
+                return _lastToken;
             }
 
             if (result == Hang)
@@ -622,7 +691,18 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
                 }
             }
 
-            return result is Exception exception ? throw exception : (bool)result;
+            if (result is Exception exception)
+            {
+                throw exception;
+            }
+
+            if (result == HeldElsewhere)
+            {
+                return null;
+            }
+
+            _lastToken = (long)result;
+            return _lastToken;
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

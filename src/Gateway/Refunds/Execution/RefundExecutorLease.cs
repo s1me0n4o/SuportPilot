@@ -9,17 +9,19 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 public interface IRefundExecutorLease : IAsyncDisposable
 {
     /// <summary>
-    /// True while this instance holds the lease (taking it when free), false while another instance holds it. A
-    /// database failure throws.
+    /// The fencing token of this instance's current hold (taking the lease when it is free), or null while another
+    /// instance holds it. A database failure throws. Each time the lease is taken, the token is strictly greater than any
+    /// token an earlier holder got; while the hold lasts, every call returns the same token.
     /// </summary>
-    Task<bool> TryHoldAsync(CancellationToken cancellationToken);
+    Task<long?> TryHoldAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
 /// The lease as a PostgreSQL session-level advisory lock on <see cref="AdvisoryLockKey"/>, held by one dedicated
 /// connection: <c>pg_try_advisory_lock</c> is called once, and later calls only check (<c>SELECT 1</c>) that the
 /// connection is still alive. When it broke, the server dropped the lock with the session, so a new connection tries to
-/// take it again.
+/// take it again. Each time the lock is taken, <c>nextval</c> on the <c>refund_executor_fencing_tokens</c> sequence runs
+/// on the same connection while the lock is held, and gives the fencing token of that hold.
 /// </summary>
 /// <remarks>
 /// The lease opens its connections from its own data source with pooling off, so closing a connection always ends its
@@ -35,6 +37,7 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
     private readonly Func<NpgsqlConnection, Task> _unlock;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private NpgsqlConnection? _connection;
+    private long? _fencingToken;
     private bool _disposed;
 
     public PostgresRefundExecutorLease(string connectionString)
@@ -56,7 +59,7 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
     internal static string UnpooledConnectionString(string connectionString) =>
         new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
 
-    public async Task<bool> TryHoldAsync(CancellationToken cancellationToken)
+    public async Task<long?> TryHoldAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -69,7 +72,7 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
                 {
                     await using var ping = new NpgsqlCommand("SELECT 1", _connection);
                     await ping.ExecuteScalarAsync(cancellationToken);
-                    return true;
+                    return _fencingToken;
                 }
                 catch (Exception exception) when (exception is NpgsqlException or InvalidOperationException
                     && !cancellationToken.IsCancellationRequested)
@@ -86,8 +89,13 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
                 tryLock.Parameters.Add(new NpgsqlParameter<long> { TypedValue = AdvisoryLockKey });
                 if (await tryLock.ExecuteScalarAsync(cancellationToken) is true)
                 {
+                    // Taken under the lock, so it is greater than every earlier holder's token. When nextval fails, the
+                    // catch below disposes the unpooled connection, which ends the session and releases the lock.
+                    await using var nextToken = new NpgsqlCommand("SELECT nextval('refund_executor_fencing_tokens')", connection);
+                    var token = (long)(await nextToken.ExecuteScalarAsync(cancellationToken))!;
                     _connection = connection;
-                    return true;
+                    _fencingToken = token;
+                    return token;
                 }
             }
             catch
@@ -97,7 +105,7 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
             }
 
             await connection.DisposeAsync();
-            return false;
+            return null;
         }
         finally
         {
@@ -137,6 +145,7 @@ public sealed class PostgresRefundExecutorLease : IRefundExecutorLease
     {
         var connection = _connection;
         _connection = null;
+        _fencingToken = null;
         if (connection is null)
         {
             return;
