@@ -101,7 +101,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 
 ### `Python` — Eval Harness (`python/evals`)
 - 50+ golden ticket cases (done) across categories: policy, order, dispute, abuse, out-of-scope and escalation, each validated against one schema, the tenants' policy sections and the marketplace seed.
-- Deterministic checks (done) score an agent run per case: tools and arguments, citations (including the tenant of every cited source), required and forbidden text, and hand-off to a human. A report prints accuracy per category.
+- Deterministic checks (done) score an agent run per case: tools and arguments, tools the run must never call (`must_not_call`), citations (including the tenant of every cited source), required and forbidden text, and hand-off to a human. A report prints accuracy per category.
 - Calibration (done) of the retrieval confidence threshold from answerable and unanswerable questions run through `POST /search`.
 - A transcript runner (done): the Agent Worker's `eval-run` command runs every ticket case through the real agent loop and writes the transcripts the report scores.
 - LLM-as-judge for open-ended answers, with its limits documented (see below), is planned.

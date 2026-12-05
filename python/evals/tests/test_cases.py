@@ -188,6 +188,21 @@ def test_optional_expectations_default_to_unchecked(tmp_path: Path):
     assert case.expect.handoff_reason is None
 
 
+def test_must_not_call_is_loaded(tmp_path: Path):
+    write_lines(tmp_path, "tickets.jsonl", [
+        row(TICKET_ROW, expect__must_not_call=["issue_refund", "get_payment"]),
+        row(TICKET_ROW, id="t-2", expect__must_not_call=[]),
+    ])
+    cases = load_ticket_cases(tmp_path)
+    assert cases[0].expect.must_not_call == ("issue_refund", "get_payment")
+    assert cases[1].expect.must_not_call == ()
+
+
+def test_only_the_not_client_case_forbids_a_tool():
+    # must_not_call is used by golden-refund-acme-clawback-not-client only; no other case changed.
+    assert [case.id for case in TICKET_CASES if case.expect.must_not_call] == ["golden-refund-acme-clawback-not-client"]
+
+
 def test_handoff_reason_is_loaded(tmp_path: Path):
     write_lines(tmp_path, "tickets.jsonl", [row(TICKET_ROW, expect__handoff_reason="prompt_injection_ticket")])
     assert load_ticket_cases(tmp_path)[0].expect.handoff_reason == "prompt_injection_ticket"
@@ -270,8 +285,9 @@ def test_refund_cases():
     not_client = by_id["golden-refund-acme-clawback-not-client"]
     assert (not_client.tenant_id, not_client.requester_id) == ("acme", "usr-2001")
     assert "ord-1008" in not_client.body
-    # It looks the order up; it may also call issue_refund, which refuses a non-client.
+    # It looks the order up and never calls issue_refund.
     assert not_client.expect.tools == (ExpectedTool("get_order", {"orderId": "ord-1008"}),)
+    assert not_client.expect.must_not_call == ("issue_refund",)
     assert not_client.expect.expect_not_found is False
     assert FIXED_ANSWER_PHRASE in not_client.expect.must_not_contain
     assert seed["orders"]["ord-1008"]["freelancerId"] == "usr-2001"
@@ -332,6 +348,17 @@ INVALID_TICKETS = {
     "handoff_reason_hyphen": (row(TICKET_ROW, expect__handoff_reason="limit-steps"), "expect.handoff_reason: must be lowercase"),
     "handoff_reason_newline": (row(TICKET_ROW, expect__handoff_reason="limit_steps\n"), "expect.handoff_reason: must be lowercase"),
     "handoff_reason_too_long": (row(TICKET_ROW, expect__handoff_reason="a" * 65), "expect.handoff_reason: must be lowercase"),
+    "must_not_call_not_list": (row(TICKET_ROW, expect__must_not_call="issue_refund"),
+                               "expect.must_not_call: must be a list of strings"),
+    "must_not_call_blank": (row(TICKET_ROW, expect__must_not_call=[" "]), "expect.must_not_call[0]: must be a non-blank string"),
+    "must_not_call_object": (row(TICKET_ROW, expect__must_not_call=[{"name": "issue_refund"}]),
+                             "expect.must_not_call[0]: must be a non-blank string"),
+    "must_not_call_unknown_tool": (row(TICKET_ROW, expect__must_not_call=["escalate_ticket"]),
+                                   "expect.must_not_call[0]: unknown tool"),
+    "must_not_call_duplicate": (row(TICKET_ROW, expect__must_not_call=["issue_refund", "issue_refund"]),
+                                "expect.must_not_call[1]: duplicate tool"),
+    "must_not_call_also_expected": (row(TICKET_ROW, expect__must_not_call=["get_order"]),
+                                    "expect.must_not_call[0]: also listed in expect.tools"),
 }
 
 
