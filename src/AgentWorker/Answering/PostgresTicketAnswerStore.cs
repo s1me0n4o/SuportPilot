@@ -10,10 +10,13 @@ namespace SupportPilot.AgentWorker.Answering;
 /// Reads tickets (tenant, requester, status, subject and body) and stores answers in PostgreSQL with parameterized SQL.
 /// An answer and its refund proposal are stored in one transaction: the proposal becomes a Pending
 /// <c>refund_requests</c> row whose tenant, ticket and requester come from the stored ticket row. The McpServer proposes
-/// the order's full amount from the seed, so the proposal is reduced here by what earlier requests of the same tenant and
-/// order already refunded (Executed) or reserved (Approved, not executed yet: waiting, claimed or retrying), by their
-/// approved amounts: only the remainder is proposed, and nothing when nothing is left. Failed, DeadLettered and Rejected
-/// requests free their amount. The schema comes from the <c>SupportPilot.Database</c> migrations; this store never creates it.
+/// from the seed, which knows no refund made since, so the proposal is reduced here by what earlier requests of the same
+/// tenant, order and currency already refunded (Executed) or reserved (Approved, not executed yet: waiting, claimed or
+/// retrying), by their approved amounts: only the remainder is proposed, and nothing when nothing is left. Requests in
+/// another currency do not count. Failed, DeadLettered and Rejected requests free their amount. This subtraction must be
+/// removed in the same change that makes the McpServer read a shared live store: its proposals would then already be
+/// the live remainder, and the Executed amounts would be subtracted twice. The schema comes from the
+/// <c>SupportPilot.Database</c> migrations; this store never creates it.
 /// </summary>
 public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 {
@@ -33,11 +36,12 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
         """;
 
     // What the executor has already refunded on the order or is about to: an Executed request refunded its approved
-    // amount (before migration 0010, its whole amount), and an Approved one has reserved it.
+    // amount (before migration 0010, its whole amount), and an Approved one has reserved it. Only requests in the
+    // proposal's currency count, as in the Gateway's order-total queries.
     private const string RefundedOrReservedAmountSql = """
         SELECT COALESCE(SUM(COALESCE(approved_amount, amount)), 0)
         FROM refund_requests
-        WHERE tenant_id = $1 AND order_id = $2 AND status IN ('Executed', 'Approved')
+        WHERE tenant_id = $1 AND order_id = $2 AND currency = $3 AND status IN ('Executed', 'Approved')
         """;
 
     private readonly NpgsqlDataSource _dataSource;
@@ -82,7 +86,8 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
         var nothingLeft = false;
         if (refund is not null)
         {
-            var taken = await ReadRefundedOrReservedAmountAsync(connection, transaction, tenantId, refund.OrderId, cancellationToken);
+            var taken = await ReadRefundedOrReservedAmountAsync(
+                connection, transaction, tenantId, refund.OrderId, refund.Currency, cancellationToken);
             if (refund.Amount - taken <= 0)
             {
                 // Earlier refunds, executed or approved, already cover the order: no request, and the customer is not told
@@ -142,11 +147,13 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
     }
 
     private static async Task<decimal> ReadRefundedOrReservedAmountAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, string tenantId, string orderId, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string tenantId, string orderId, string currency,
+        CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(RefundedOrReservedAmountSql, connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = orderId, NpgsqlDbType = NpgsqlDbType.Text });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = currency, NpgsqlDbType = NpgsqlDbType.Text });
         return (decimal)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
