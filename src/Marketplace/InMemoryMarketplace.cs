@@ -201,6 +201,13 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             return Refused(PaymentRefundRefusal.OrderNotRefundable);
         }
 
+        // A clawback also needs an Open dispute record on the order, not only the Disputed status.
+        if (refund.Kind == PaymentRefundKind.Clawback
+            && !RefundEligibility.HasClawbackDispute(order.Id, FindTenant(refund.TenantId)?.Disputes.Values ?? []))
+        {
+            return Refused(PaymentRefundRefusal.OrderNotRefundable);
+        }
+
         var paymentStatuses = RefundEligibility.PaymentStatusesFor(refund.Kind);
         var tenantPayments = state.Payments[refund.TenantId];
         var payments = new List<Payment>(refund.PaymentIds.Count);

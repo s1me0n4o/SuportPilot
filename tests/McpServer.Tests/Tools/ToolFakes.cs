@@ -80,11 +80,18 @@ internal static class ToolResultText
 }
 
 /// <summary>
-/// An <see cref="IMarketplaceReader"/> over one tenant's hand-built orders and payments, for cases the seed does not
-/// have. Payments are returned oldest first, like the real reader.
+/// An <see cref="IMarketplaceReader"/> over one tenant's hand-built orders, payments and disputes, for cases the seed
+/// does not have. Payments are returned oldest first, like the real reader. A user's history holds their orders (as
+/// client or freelancer) and the disputes on those orders; a user with no order has no history.
 /// </summary>
-internal sealed class StubMarketplaceReader(string ownTenantId, IReadOnlyList<Order> orders, IReadOnlyList<Payment> payments) : IMarketplaceReader
+internal sealed class StubMarketplaceReader(
+    string ownTenantId,
+    IReadOnlyList<Order> orders,
+    IReadOnlyList<Payment> payments,
+    IReadOnlyList<Dispute>? disputes = null) : IMarketplaceReader
 {
+    private readonly IReadOnlyList<Dispute> _disputes = disputes ?? [];
+
     public Task<MarketplaceUser?> GetUserAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
         Task.FromResult<MarketplaceUser?>(null);
 
@@ -99,6 +106,19 @@ internal sealed class StubMarketplaceReader(string ownTenantId, IReadOnlyList<Or
             ? payments.Where(payment => payment.OrderId == orderId).OrderBy(payment => payment.CreatedAt).ToArray()
             : []);
 
-    public Task<UserHistory?> GetUserHistoryAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
-        Task.FromResult<UserHistory?>(null);
+    public Task<UserHistory?> GetUserHistoryAsync(string tenantId, string userId, CancellationToken cancellationToken)
+    {
+        var own = tenantId == ownTenantId
+            ? orders.Where(order => order.ClientId == userId || order.FreelancerId == userId).ToArray()
+            : [];
+        if (own.Length == 0)
+        {
+            return Task.FromResult<UserHistory?>(null);
+        }
+
+        var orderIds = own.Select(order => order.Id).ToHashSet();
+        var user = new MarketplaceUser(userId, tenantId, "Stub user", UserRole.Client, "IE", DateTimeOffset.UnixEpoch);
+        return Task.FromResult<UserHistory?>(
+            new UserHistory(user, own, _disputes.Where(dispute => orderIds.Contains(dispute.OrderId)).ToArray()));
+    }
 }

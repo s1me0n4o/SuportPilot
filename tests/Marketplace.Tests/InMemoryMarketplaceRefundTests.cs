@@ -97,6 +97,71 @@ public class InMemoryMarketplaceRefundTests
         { AcmeClawback(paymentIds: ["pay-1008", "pay-1002"], amount: 450.00m), PaymentRefundRefusal.PaymentNotRefundable },
     };
 
+    // A clawback of the order o-xxx of tenant k (SeedJson.Clawbacks): its one Released payment p-o-xxx, 40 USD.
+    private static PaymentRefund KClawback(string orderId, string tenantId = "k") =>
+        new(tenantId, "claw-" + orderId, orderId, "c1", ["p-" + orderId], 40m, "USD", Kind: PaymentRefundKind.Clawback);
+
+    [Theory]
+    // No dispute record, though the order is Disputed.
+    [InlineData("o-none")]
+    // A dispute record on the order that is no longer Open.
+    [InlineData("o-review")]
+    [InlineData("o-resolved")]
+    // The tenant's Open dispute is on another order (o-open).
+    [InlineData("o-elsewhere")]
+    public async Task Refund_Clawback_NoOpenDisputeRecord_RefusedWithoutChange(string orderId)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+        var order = await marketplace.GetOrderAsync("k", orderId, Ct);
+        var payment = await marketplace.GetPaymentAsync("k", "p-" + orderId, Ct);
+        Assert.Equal(OrderStatus.Disputed, order?.Status);
+
+        var result = await marketplace.RefundPaymentsAsync(KClawback(orderId), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), result);
+        Assert.Equal(order, await marketplace.GetOrderAsync("k", orderId, Ct));
+        Assert.Equal(payment, await marketplace.GetPaymentAsync("k", "p-" + orderId, Ct));
+        // Nothing was remembered under the key: the same call is refused again, not replayed.
+        Assert.Equal(result, await marketplace.RefundPaymentsAsync(KClawback(orderId), Ct));
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_OpenDisputeRecord_Refunds()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+
+        var result = await marketplace.RefundPaymentsAsync(KClawback("o-open"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refunded(["p-o-open"], 40m, "USD", Replayed: false), result, RefundedComparer);
+        Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("k", "p-o-open", Ct))?.Status);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("k", "o-open", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_OpenDisputeOfAnotherTenant_DoesNotCount()
+    {
+        // k2 has an Open dispute on its own o-none; k's o-none still has none.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+
+        Assert.Equal(
+            new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable),
+            await marketplace.RefundPaymentsAsync(KClawback("o-none"), Ct));
+        Assert.Equal(PaymentStatus.Released, (await marketplace.GetPaymentAsync("k", "p-o-none", Ct))?.Status);
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(KClawback("o-none", "k2"), Ct));
+    }
+
+    [Fact]
+    public async Task Refund_HeldFunds_DoesNotNeedADisputeRecord()
+    {
+        // A Delivered order with held funds and no dispute record is refunded as before.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Refunds));
+
+        var result = await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("r", "k", "o-two", "c1", ["p-a", "p-b"], 30m, "USD"), Ct);
+
+        Assert.IsType<PaymentRefundResult.Refunded>(result);
+    }
+
     [Theory]
     [InlineData(-1)]
     [InlineData(2)]
@@ -824,6 +889,32 @@ public class InMemoryMarketplaceRefundTests
         Assert.Same(RefundEligibility.PaymentStatuses, RefundEligibility.PaymentStatusesFor(PaymentRefundKind.HeldFunds));
         Assert.Same(RefundEligibility.ClawbackOrderStatuses, RefundEligibility.OrderStatusesFor(PaymentRefundKind.Clawback));
         Assert.Same(RefundEligibility.ClawbackPaymentStatuses, RefundEligibility.PaymentStatusesFor(PaymentRefundKind.Clawback));
+        Assert.Equal([DisputeStatus.Open], RefundEligibility.ClawbackDisputeStatuses);
+    }
+
+    private static Dispute EligibilityDispute(string orderId, DisputeStatus status) =>
+        new("d-" + orderId, "t", orderId, "c1", "Reason", status, DateTimeOffset.UnixEpoch, null, null);
+
+    [Fact]
+    public void HasClawbackDispute_OnlyAnOpenDisputeOnThatOrder()
+    {
+        Assert.True(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.Open)]));
+        Assert.True(RefundEligibility.HasClawbackDispute(
+            "o-1", [EligibilityDispute("o-1", DisputeStatus.Resolved), EligibilityDispute("o-1", DisputeStatus.Open)]));
+
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", []));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.UnderReview)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.Resolved)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-2", DisputeStatus.Open)]));
+        // Ids compare ordinally and case-sensitively.
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("O-1", DisputeStatus.Open)]));
+    }
+
+    [Fact]
+    public void HasClawbackDispute_NullArguments_Throw()
+    {
+        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute(null!, []));
+        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute("o-1", null!));
     }
 
     [Fact]

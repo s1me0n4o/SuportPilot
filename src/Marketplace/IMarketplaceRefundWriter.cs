@@ -16,7 +16,8 @@ namespace SupportPilot.Marketplace;
 /// <item>The <see cref="PaymentRefund.Kind"/> decides which orders and payments qualify
 /// (<see cref="RefundEligibility.OrderStatusesFor"/>, <see cref="RefundEligibility.PaymentStatusesFor"/>): a
 /// <see cref="PaymentRefundKind.HeldFunds"/> refund never touches a released payment, and a
-/// <see cref="PaymentRefundKind.Clawback"/> touches only released payments of a disputed order. An undefined kind is
+/// <see cref="PaymentRefundKind.Clawback"/> touches only released payments of a disputed order that has an Open
+/// dispute record (<see cref="RefundEligibility.HasClawbackDispute"/>). An undefined kind is
 /// refused with <see cref="PaymentRefundRefusal.InvalidRequest"/>. The kind is part of the idempotency payload.</item>
 /// <item>A <see cref="PaymentRefund.FencingToken"/> of zero or less throws <see cref="ArgumentOutOfRangeException"/> and
 /// nothing changes.</item>
@@ -78,7 +79,8 @@ public enum PaymentRefundKind
 
     /// <summary>
     /// Payments already released to the freelancer, taken back while a dispute on the order is open
-    /// (<see cref="RefundEligibility.ClawbackOrderStatuses"/>, <see cref="RefundEligibility.ClawbackPaymentStatuses"/>).
+    /// (<see cref="RefundEligibility.ClawbackOrderStatuses"/>, <see cref="RefundEligibility.ClawbackPaymentStatuses"/>,
+    /// <see cref="RefundEligibility.HasClawbackDispute"/>).
     /// </summary>
     Clawback,
 }
@@ -122,7 +124,8 @@ public enum PaymentRefundRefusal
 
     /// <summary>
     /// The order's status is not in <see cref="RefundEligibility.OrderStatusesFor"/> the refund's kind (for a clawback:
-    /// the order is no longer disputed).
+    /// the order is no longer disputed), or a clawback's order has no Open dispute record
+    /// (<see cref="RefundEligibility.HasClawbackDispute"/>).
     /// </summary>
     OrderNotRefundable,
 

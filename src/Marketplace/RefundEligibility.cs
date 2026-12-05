@@ -5,7 +5,8 @@ namespace SupportPilot.Marketplace;
 /// <see cref="IMarketplaceRefundWriter"/> that executes an approved refund. A held-funds refund
 /// (<see cref="PaymentRefundKind.HeldFunds"/>) uses <see cref="OrderStatuses"/> and <see cref="PaymentStatuses"/>; a
 /// clawback (<see cref="PaymentRefundKind.Clawback"/>) uses <see cref="ClawbackOrderStatuses"/> and
-/// <see cref="ClawbackPaymentStatuses"/>.
+/// <see cref="ClawbackPaymentStatuses"/>, and also needs <see cref="HasClawbackDispute"/>: the order's status alone is
+/// not enough.
 /// </summary>
 public static class RefundEligibility
 {
@@ -24,6 +25,23 @@ public static class RefundEligibility
     /// <summary>A payment already released to the freelancer.</summary>
     public static IReadOnlyList<PaymentStatus> ClawbackPaymentStatuses { get; } =
         Array.AsReadOnly(new[] { PaymentStatus.Released });
+
+    /// <summary>The dispute statuses that allow a clawback: only a dispute that is still open.</summary>
+    public static IReadOnlyList<DisputeStatus> ClawbackDisputeStatuses { get; } =
+        Array.AsReadOnly(new[] { DisputeStatus.Open });
+
+    /// <summary>
+    /// Whether <paramref name="disputes"/> holds a dispute record on the order <paramref name="orderId"/> (compared
+    /// ordinally) whose status is in <see cref="ClawbackDisputeStatuses"/>. A clawback needs one, so an order whose
+    /// status no longer matches its dispute records cannot be clawed back.
+    /// </summary>
+    public static bool HasClawbackDispute(string orderId, IEnumerable<Dispute> disputes)
+    {
+        ArgumentNullException.ThrowIfNull(orderId);
+        ArgumentNullException.ThrowIfNull(disputes);
+        return disputes.Any(dispute => string.Equals(dispute.OrderId, orderId, StringComparison.Ordinal)
+            && ClawbackDisputeStatuses.Contains(dispute.Status));
+    }
 
     /// <summary>The order statuses a refund of <paramref name="kind"/> accepts.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="kind"/> is not a defined kind.</exception>

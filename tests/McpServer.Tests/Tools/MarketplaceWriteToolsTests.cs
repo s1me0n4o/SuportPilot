@@ -29,6 +29,15 @@ public class MarketplaceWriteToolsTests
         Order order, params Payment[] payments) =>
         Create(StubTenant, StubClient, new StubMarketplaceReader(StubTenant, [order], payments));
 
+    private static (MarketplaceWriteTools Tools, FakeMarketplaceReader Reader, CapturingLogger<MarketplaceWriteTools> Logger) CreateStub(
+        IReadOnlyList<Order> orders, IReadOnlyList<Dispute> disputes, params Payment[] payments) =>
+        Create(StubTenant, StubClient, new StubMarketplaceReader(StubTenant, orders, payments, disputes));
+
+    private static Dispute StubDispute(DisputeStatus status = DisputeStatus.Open, string orderId = "ord-stub") =>
+        new("dsp-stub-" + orderId, StubTenant, orderId, StubClient, "Not as agreed.", status, T0.AddDays(11),
+            status == DisputeStatus.Resolved ? T0.AddDays(12) : null,
+            status == DisputeStatus.Resolved ? "Resolved." : null);
+
     private static Order StubOrder(OrderStatus status = OrderStatus.InProgress, string currency = "USD") =>
         new("ord-stub", StubTenant, StubClient, StubFreelancer, "Stub order", 500m, currency, status, T0, T0.AddDays(14), null);
 
@@ -107,7 +116,10 @@ public class MarketplaceWriteToolsTests
             "No money has moved. This payment was already released to the freelancer, so two human approvers must approve taking it back before any refund is issued.",
             MarketplaceWriteTools.ClawbackProposalMessage);
 
-        Assert.Equal([nameof(reader.GetOrderAsync), nameof(reader.GetOrderPaymentsAsync)], reader.Calls);
+        // The open dispute dsp-1003 comes from the client's history.
+        Assert.Equal(
+            [nameof(reader.GetOrderAsync), nameof(reader.GetOrderPaymentsAsync), nameof(reader.GetUserHistoryAsync)],
+            reader.Calls);
         var entry = Assert.Single(logger.Entries);
         Assert.Contains("proposed_clawback", entry.Message);
         Assert.Contains("acme", entry.Message);
@@ -117,10 +129,105 @@ public class MarketplaceWriteToolsTests
     }
 
     [Fact]
+    public async Task IssueRefund_ClawbackSeed_Ord1008HasItsOpenDisputeDsp1003()
+    {
+        // The seed keeps ord-1008 eligible: Disputed, only Released payments, and the Open dispute dsp-1003 on it.
+        var reader = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+
+        var order = await reader.GetOrderAsync("acme", "ord-1008", Ct);
+        var history = await reader.GetUserHistoryAsync("acme", "usr-1003", Ct);
+
+        Assert.Equal(OrderStatus.Disputed, order?.Status);
+        Assert.All(await reader.GetOrderPaymentsAsync("acme", "ord-1008", Ct), payment => Assert.Equal(PaymentStatus.Released, payment.Status));
+        var dispute = Assert.Single(history!.Disputes, dispute => dispute.OrderId == "ord-1008");
+        Assert.Equal(("dsp-1003", DisputeStatus.Open), (dispute.Id, dispute.Status));
+        Assert.True(RefundEligibility.HasClawbackDispute("ord-1008", history.Disputes));
+    }
+
+    public static TheoryData<string, DisputeStatus?, string> DisputesThatDoNotAllowAClawback() => new()
+    {
+        // No dispute record at all, though the order is Disputed.
+        { "none", null, "ord-stub" },
+        // A dispute record on the order that is no longer Open.
+        { "under-review", DisputeStatus.UnderReview, "ord-stub" },
+        { "resolved", DisputeStatus.Resolved, "ord-stub" },
+        // An Open dispute, but on another order of the same client.
+        { "other-order", DisputeStatus.Open, "ord-other" },
+    };
+
+    [Theory]
+    [MemberData(nameof(DisputesThatDoNotAllowAClawback))]
+    public async Task IssueRefund_DisputedOrderWithoutAnOpenDisputeRecord_NotRefundable(
+        string name, DisputeStatus? disputeStatus, string disputedOrderId)
+    {
+        Assert.NotEmpty(name);
+        var other = StubOrder(OrderStatus.Disputed) with { Id = "ord-other" };
+        Dispute[] disputes = disputeStatus is { } status ? [StubDispute(status, disputedOrderId)] : [];
+        var (tools, reader, logger) = CreateStub(
+            [StubOrder(OrderStatus.Disputed), other],
+            disputes,
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10));
+
+        var result = await tools.IssueRefundAsync("ord-stub", Reason, Ct);
+
+        // The same answer as any other ineligible order.
+        AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+        Assert.Contains(nameof(reader.GetUserHistoryAsync), reader.Calls);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("not_refundable", entry.Message);
+        Assert.DoesNotContain("proposed", entry.Message);
+    }
+
+    [Fact]
+    public async Task IssueRefund_DisputeOnAnotherOrder_OnlyThatOrderGetsAClawback()
+    {
+        // Control for the "other-order" case: the Open dispute does allow a clawback of the order it is on.
+        var other = StubOrder(OrderStatus.Disputed) with { Id = "ord-other" };
+        var (tools, _, _) = CreateStub(
+            [StubOrder(OrderStatus.Disputed), other],
+            [StubDispute(DisputeStatus.Open, "ord-other")],
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10) with { OrderId = "ord-other" });
+
+        var json = Json(await tools.IssueRefundAsync("ord-other", Reason, Ct));
+
+        Assert.Equal("clawback", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-a"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackHistoryReadFails_ReturnsBackendError()
+    {
+        var (tools, reader, logger) = Create(requesterId: "usr-1003");
+        reader.ThrowOnCall = new InvalidOperationException("db secret detail");
+        reader.ThrowOnlyOn = nameof(reader.GetUserHistoryAsync);
+
+        var result = await tools.IssueRefundAsync("ord-1008", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.BackendErrorMessage);
+        Assert.DoesNotContain("db secret detail", ToolResultText.Of(result));
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("backend_error", entry.Message);
+        Assert.DoesNotContain("ord-1008", entry.Message);
+    }
+
+    [Fact]
+    public async Task IssueRefund_DisputedOrderWithoutReleasedPayments_DoesNotReadTheHistory()
+    {
+        var (tools, reader, _) = CreateStub(
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute()],
+            StubPayment("pay-a", 100m, PaymentStatus.Refunded, 10));
+
+        AssertError(await tools.IssueRefundAsync("ord-stub", Reason, Ct), MarketplaceWriteTools.NotRefundableMessage);
+        Assert.DoesNotContain(nameof(reader.GetUserHistoryAsync), reader.Calls);
+    }
+
+    [Fact]
     public async Task IssueRefund_ClawbackListsReleasedPaymentsOldestFirst()
     {
         var (tools, _, _) = CreateStub(
-            StubOrder(OrderStatus.Disputed),
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute()],
             StubPayment("pay-c", 25.50m, PaymentStatus.Released, 30),
             StubPayment("pay-a", 100m, PaymentStatus.Released, 10),
             StubPayment("pay-b", 10m, PaymentStatus.Refunded, 20));
@@ -198,7 +305,8 @@ public class MarketplaceWriteToolsTests
     public async Task IssueRefund_ClawbackMixedCurrency_NotRefundable()
     {
         var (tools, _, logger) = CreateStub(
-            StubOrder(OrderStatus.Disputed, "USD"),
+            [StubOrder(OrderStatus.Disputed, "USD")],
+            [StubDispute()],
             StubPayment("pay-a", 100m, PaymentStatus.Released, 10),
             StubPayment("pay-b", 100m, PaymentStatus.Released, 20, "EUR"));
 

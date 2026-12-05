@@ -14,8 +14,8 @@ namespace SupportPilot.McpServer.Tools;
 /// tenant and the requester come only from the injected <see cref="TicketContext"/>; the model passes the order id
 /// and a reason, never an amount, a payment id, a tenant or a requester. The kind of the proposal (<c>refund</c> of held
 /// funds, or <c>clawback</c> of payments already released to the freelancer) is decided here from the live records,
-/// never by the model: held funds are preferred, and a clawback is proposed only for a disputed order that has no held
-/// payment but has released ones.
+/// never by the model: held funds are preferred, and a clawback is proposed only for a disputed order with an Open
+/// dispute record that has no held payment but has released ones.
 /// </summary>
 [McpServerToolType]
 public sealed partial class MarketplaceWriteTools
@@ -117,8 +117,28 @@ public sealed partial class MarketplaceWriteTools
             : [];
         if (eligible.Length == 0 && RefundEligibility.ClawbackOrderStatuses.Contains(order.Status))
         {
-            kind = ClawbackKind;
-            eligible = payments.Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status)).ToArray();
+            var released = payments.Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status)).ToArray();
+            // The Disputed status alone is not enough: the order also needs an Open dispute record. The client's
+            // history holds the disputes on every order of theirs, this one included.
+            UserHistory? history = null;
+            if (released.Length > 0)
+            {
+                try
+                {
+                    history = await _reader.GetUserHistoryAsync(_context.TenantId, _context.RequesterId, cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    LogBackendError(_logger, IssueRefundName, exception.GetType().FullName, _context.TenantId);
+                    return ToolHelpers.Error(BackendErrorMessage);
+                }
+            }
+
+            if (history is not null && RefundEligibility.HasClawbackDispute(order.Id, history.Disputes))
+            {
+                kind = ClawbackKind;
+                eligible = released;
+            }
         }
 
         if (eligible.Length == 0
