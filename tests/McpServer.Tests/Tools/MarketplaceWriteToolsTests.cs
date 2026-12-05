@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
@@ -42,12 +44,13 @@ public class MarketplaceWriteToolsTests
     private static Order StubOrder(OrderStatus status = OrderStatus.InProgress, string currency = "USD") =>
         new("ord-stub", StubTenant, StubClient, StubFreelancer, "Stub order", 500m, currency, status, T0, T0.AddDays(14), null);
 
-    private static Payment StubPayment(string id, decimal amount, PaymentStatus status, int minutes, string currency = "USD") =>
+    private static Payment StubPayment(
+        string id, decimal amount, PaymentStatus status, int minutes, string currency = "USD", decimal? refundedAmount = null) =>
         new(id, StubTenant, "ord-stub", amount, currency, status, T0.AddMinutes(minutes),
             status == PaymentStatus.OnHold ? "Held." : null,
             status == PaymentStatus.OnHold ? T0.AddDays(7) : null,
             status == PaymentStatus.Released ? T0.AddDays(10) : null,
-            status == PaymentStatus.Refunded ? amount : 0m);
+            refundedAmount ?? (status == PaymentStatus.Refunded ? amount : 0m));
 
     private static JsonElement Json(CallToolResult result)
     {
@@ -293,6 +296,138 @@ public class MarketplaceWriteToolsTests
         Assert.Equal(80m, json.GetProperty("amount").GetDecimal());
         Assert.Equal(MarketplaceWriteTools.ProposalMessage, json.GetProperty("message").GetString());
         Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("proposed_clawback"));
+    }
+
+    [Fact]
+    public async Task IssueRefund_PartlyRefundedHeldPayment_ProposesTheRemainder()
+    {
+        var (tools, _, _) = CreateStub(
+            StubOrder(OrderStatus.Delivered),
+            StubPayment("pay-held", 450.00m, PaymentStatus.OnHold, 10, refundedAmount: 200.00m));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("PendingApproval", json.GetProperty("status").GetString());
+        Assert.Equal("refund", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-held"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(250.00m, json.GetProperty("amount").GetDecimal());
+        Assert.Equal("USD", json.GetProperty("currency").GetString());
+        Assert.Equal(MarketplaceWriteTools.ProposalMessage, json.GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public async Task IssueRefund_MixedPartlyRefundedPayments_SumsTheRemainders()
+    {
+        var (tools, _, _) = CreateStub(
+            StubOrder(),
+            StubPayment("pay-untouched", 200.00m, PaymentStatus.Pending, 20),
+            StubPayment("pay-partial", 300.00m, PaymentStatus.OnHold, 10, refundedAmount: 100.00m));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("refund", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-partial", "pay-untouched"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(400.00m, json.GetProperty("amount").GetDecimal());
+    }
+
+    [Fact]
+    public async Task IssueRefund_PartlyClawedBackReleasedPayment_ProposesTheRemainder()
+    {
+        var (tools, _, logger) = CreateStub(
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute()],
+            StubPayment("pay-released", 600.00m, PaymentStatus.Released, 10, refundedAmount: 250.00m));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("clawback", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-released"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(350.00m, json.GetProperty("amount").GetDecimal());
+        Assert.Equal(MarketplaceWriteTools.ClawbackProposalMessage, json.GetProperty("message").GetString());
+        Assert.Contains(logger.Entries, entry => entry.Message.Contains("proposed_clawback"));
+    }
+
+    public static TheoryData<string> NothingLeftCases() => new() { "only-payment", "held-empty-clawback", "one-of-two" };
+
+    [Theory]
+    [MemberData(nameof(NothingLeftCases))]
+    public async Task IssueRefund_PaymentWithNothingLeft_IsNotProposed(string scenario)
+    {
+        // A status-eligible payment with RemainingAmount 0 breaks Payment's invariant; it is left out all the same.
+        var emptyHeld = StubPayment("pay-empty", 300.00m, PaymentStatus.OnHold, 10, refundedAmount: 300.00m);
+        switch (scenario)
+        {
+            case "only-payment":
+            {
+                var (tools, _, logger) = CreateStub(StubOrder(), emptyHeld);
+
+                var result = await tools.IssueRefundAsync("ord-stub", Reason, Ct);
+
+                AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+                Assert.Contains(logger.Entries, entry => entry.Message.Contains("not_refundable"));
+                break;
+            }
+
+            case "held-empty-clawback":
+            {
+                // The held payment has nothing left, so the order counts as having no held payment: clawback.
+                var (tools, _, _) = CreateStub(
+                    [StubOrder(OrderStatus.Disputed)],
+                    [StubDispute()],
+                    emptyHeld,
+                    StubPayment("pay-released", 600.00m, PaymentStatus.Released, 20, refundedAmount: 100.00m),
+                    StubPayment("pay-released-empty", 50.00m, PaymentStatus.Released, 30, refundedAmount: 50.00m));
+
+                var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+                Assert.Equal("clawback", json.GetProperty("kind").GetString());
+                Assert.Equal(["pay-released"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+                Assert.Equal(500.00m, json.GetProperty("amount").GetDecimal());
+                break;
+            }
+
+            case "one-of-two":
+            {
+                var (tools, _, _) = CreateStub(
+                    StubOrder(),
+                    emptyHeld,
+                    StubPayment("pay-pending", 120.00m, PaymentStatus.Pending, 20));
+
+                var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+                Assert.Equal(["pay-pending"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+                Assert.Equal(120.00m, json.GetProperty("amount").GetDecimal());
+                break;
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+    }
+
+    [Fact]
+    public async Task IssueRefund_DisputedOrderReleasedPaymentWithNothingLeft_NotRefundable()
+    {
+        var (tools, reader, _) = CreateStub(
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute()],
+            StubPayment("pay-released", 600.00m, PaymentStatus.Released, 10, refundedAmount: 600.00m));
+
+        var result = await tools.IssueRefundAsync("ord-stub", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+        Assert.DoesNotContain(nameof(reader.GetUserHistoryAsync), reader.Calls);
+    }
+
+    [Fact]
+    public void IssueRefund_DescriptionSaysTheRemainderIsProposed()
+    {
+        var method = typeof(MarketplaceWriteTools).GetMethod(nameof(MarketplaceWriteTools.IssueRefundAsync))!;
+        var description = method.GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        Assert.Contains("that has not been refunded yet", description);
+        Assert.Contains("the part of the released payments not refunded yet", description);
+        Assert.Contains("never chosen", description);
     }
 
     [Fact]

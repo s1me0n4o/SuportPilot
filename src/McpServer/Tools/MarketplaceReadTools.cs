@@ -53,7 +53,7 @@ public sealed partial class MarketplaceReadTools
     [McpServerTool(Name = GetOrderName, ReadOnly = true, Idempotent = true, OpenWorld = false, Destructive = false)]
     [Description(
         "Returns one of the customer's own orders: its title, status, created, due and delivered dates, amount and " +
-        "currency, the client and freelancer user ids, and the ids and statuses of its payments. " +
+        "currency, the client and freelancer user ids, and the ids, statuses and refunded amounts of its payments. " +
         "Returns 'Order not found.' when the order does not exist or the customer is not its client or freelancer.")]
     public Task<CallToolResult> GetOrderAsync(
         [Description("The order id, for example ord-1001.")] string orderId,
@@ -72,7 +72,7 @@ public sealed partial class MarketplaceReadTools
 
     [McpServerTool(Name = GetPaymentName, ReadOnly = true, Idempotent = true, OpenWorld = false, Destructive = false)]
     [Description(
-        "Returns one of the customer's own payments: its order id, amount, currency, status and dates. When the " +
+        "Returns one of the customer's own payments: its order id, amount, refunded amount, currency, status and dates. When the " +
         "payment is on hold, it also returns the hold reason and the expected release date. " +
         "Returns 'Payment not found.' when the payment does not exist or the customer is not a party to its order.")]
     public Task<CallToolResult> GetPaymentAsync(
