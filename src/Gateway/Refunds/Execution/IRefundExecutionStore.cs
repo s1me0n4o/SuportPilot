@@ -47,9 +47,10 @@ public interface IRefundExecutionStore
 public sealed record ApprovedRefundKey(Guid Id, string TenantId);
 
 /// <summary>
-/// An Approved request as stored. <see cref="Amount"/> and <see cref="PaymentIds"/> are a snapshot from proposal time:
-/// the backend re-checks them against the live records. <see cref="Kind"/> is sent to the backend, which checks the
-/// rules of that kind again.
+/// An Approved request as stored. <see cref="Amount"/> (the proposed amount) and <see cref="PaymentIds"/> are a snapshot
+/// from proposal time: the backend re-checks them against the live records. <see cref="ApprovedAmount"/> is what the
+/// approvers approved (at most <see cref="Amount"/>): it is what the executor refunds and what the execution audit row
+/// records. <see cref="Kind"/> is sent to the backend, which checks the rules of that kind again.
 /// </summary>
 public sealed record ApprovedRefund(
     Guid Id,
@@ -60,7 +61,8 @@ public sealed record ApprovedRefund(
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
     string Currency,
-    RefundRequestKind Kind);
+    RefundRequestKind Kind,
+    decimal ApprovedAmount);
 
 /// <summary>What the marketplace answered, stored in <c>refund_executions.backend_result</c> in snake_case.</summary>
 public enum RefundBackendResult

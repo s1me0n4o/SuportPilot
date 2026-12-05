@@ -29,7 +29,8 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
     // SKIP LOCKED: a row another executor holds is skipped rather than waited for. The row is read by column name
     // (ReadLockedAsync), so adding or reordering a column here cannot shift another column's value.
     private const string SelectForUpdateSql = """
-        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at, kind
+        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at, kind,
+               approved_amount
         FROM refund_requests
         WHERE id = $1 AND tenant_id = $2
         FOR UPDATE SKIP LOCKED
@@ -203,10 +204,30 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
     /// <summary>
     /// Reads the current row of <paramref name="reader"/> by column name, so the column order of the query does not
     /// matter. A missing column throws <see cref="IndexOutOfRangeException"/> instead of reading another column's value.
+    /// An Approved row without an <c>approved_amount</c> (impossible after migration 0010) throws
+    /// <see cref="InvalidOperationException"/>, so nothing is executed or recorded for it.
     /// </summary>
     internal static async Task<LockedRequest> ReadLockedAsync(
         NpgsqlDataReader reader, Guid id, string tenantId, CancellationToken cancellationToken)
     {
+        var status = RefundRequestStatusText.Parse(reader.GetString(reader.GetOrdinal("status")));
+        var amount = reader.GetDecimal(reader.GetOrdinal("amount"));
+        var approvedAmountOrdinal = reader.GetOrdinal("approved_amount");
+        decimal approvedAmount;
+        if (!await reader.IsDBNullAsync(approvedAmountOrdinal, cancellationToken))
+        {
+            approvedAmount = reader.GetDecimal(approvedAmountOrdinal);
+        }
+        else if (status == RefundRequestStatus.Approved)
+        {
+            throw new InvalidOperationException($"The Approved refund request {id} has no approved amount.");
+        }
+        else
+        {
+            // Not Approved (Pending or Rejected): the request is never executed, so the amount is never sent.
+            approvedAmount = amount;
+        }
+
         var refund = new ApprovedRefund(
             id,
             tenantId,
@@ -214,13 +235,14 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
             reader.GetString(reader.GetOrdinal("requester_id")),
             reader.GetString(reader.GetOrdinal("order_id")),
             reader.GetFieldValue<string[]>(reader.GetOrdinal("payment_ids")),
-            reader.GetDecimal(reader.GetOrdinal("amount")),
+            amount,
             reader.GetString(reader.GetOrdinal("currency")),
-            RefundRequestKindText.Parse(reader.GetString(reader.GetOrdinal("kind")), id));
+            RefundRequestKindText.Parse(reader.GetString(reader.GetOrdinal("kind")), id),
+            approvedAmount);
         var nextAttemptAt = reader.GetOrdinal("next_attempt_at");
         return new LockedRequest(
             refund,
-            RefundRequestStatusText.Parse(reader.GetString(reader.GetOrdinal("status"))),
+            status,
             reader.GetInt32(reader.GetOrdinal("attempt_count")),
             await reader.IsDBNullAsync(nextAttemptAt, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(nextAttemptAt));
     }
@@ -263,7 +285,8 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         return await ticket.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
-    // The tenant, the request, the amount and the currency come from the locked row.
+    // The tenant, the request, the amount and the currency come from the locked row. The amount is the approved amount,
+    // the one sent to the backend (rows before migration 0010 had approved = proposed).
     private static async Task InsertExecutionAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -284,7 +307,7 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         insert.Parameters.Add(Text(outcome.ToString()));
         insert.Parameters.Add(NullableText(backendResult is { } result ? RefundBackendResultText.For(result) : null));
         insert.Parameters.Add(NullableText(failureCode));
-        insert.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = refund.Amount, NpgsqlDbType = NpgsqlDbType.Numeric });
+        insert.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = refund.ApprovedAmount, NpgsqlDbType = NpgsqlDbType.Numeric });
         insert.Parameters.Add(Text(refund.Currency));
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }

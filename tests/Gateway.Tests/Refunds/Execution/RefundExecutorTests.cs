@@ -27,8 +27,10 @@ public class RefundExecutorTests
         string[]? paymentIds = null,
         decimal amount = 450.00m,
         string currency = "USD",
-        RefundRequestKind kind = RefundRequestKind.Refund) =>
-        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), requesterId, orderId, paymentIds ?? ["pay-1001"], amount, currency, kind);
+        RefundRequestKind kind = RefundRequestKind.Refund,
+        decimal? approvedAmount = null) =>
+        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), requesterId, orderId, paymentIds ?? ["pay-1001"], amount, currency, kind,
+            approvedAmount ?? amount);
 
     // acme ord-1008 in the embedded seed: Disputed, usr-1003 is the client, pay-1008 is Released, 250.00 EUR.
     private static ApprovedRefund Clawback() =>
@@ -67,6 +69,94 @@ public class RefundExecutorTests
         Assert.Contains($"Refund request {refund.Id} for tenant acme: executed, now Executed", logs.AllText);
         Assert.DoesNotContain("450.00", logs.AllText);
         Assert.DoesNotContain("Warning:", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_SendsApprovedAmount()
+    {
+        // Proposed 450.00, approved 225.00: the backend gets the approved amount, and so does the audit row.
+        var refund = Refund(approvedAmount: 225.00m);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(call => new PaymentRefundResult.Refunded(call.PaymentIds, call.Amount, call.Currency, Replayed: false));
+        var logs = new CapturingLoggerProvider();
+
+        var result = await Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", 3, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
+        var call = Assert.Single(writer.Calls);
+        Assert.Equal(
+            new PaymentRefund("acme", refund.Id.ToString("N"), "ord-1001", "usr-1001", call.PaymentIds, 225.00m, "USD", 3, PaymentRefundKind.HeldFunds),
+            call);
+        Assert.Equal(["pay-1001"], call.PaymentIds);
+        Assert.Equal(225.00m, Assert.Single(store.Executions).Amount);
+        Assert.DoesNotContain("225", logs.AllText);
+        Assert.DoesNotContain("450", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Execute_PartialAmount_AnswerNamesApprovedAmount()
+    {
+        var refund = Refund(approvedAmount: 225.00m);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(call => new PaymentRefundResult.Refunded(call.PaymentIds, call.Amount, call.Currency, Replayed: false));
+
+        await Executor(store, writer).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        const string Partial = "Your refund of 225.00 USD for order ord-1001 has been issued.";
+        Assert.Equal((Partial, Now), store.TicketAnswers[refund.TicketId]);
+        Assert.Equal(Partial, Assert.Single(store.Records).Record.TicketAnswer);
+    }
+
+    [Theory]
+    [InlineData(PaymentRefundRefusal.AmountMismatch, "amount_mismatch")]
+    [InlineData(PaymentRefundRefusal.PaymentNotRefundable, "payment_not_refundable")]
+    public async Task Execute_PartialAmountRefused_RecordsApprovedAmount(PaymentRefundRefusal reason, string code)
+    {
+        var refund = Refund(approvedAmount: 225.00m);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refused(reason));
+
+        await Executor(store, writer).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        var row = Assert.Single(store.Executions);
+        Assert.Equal((RefundRequestStatus.Failed, code, 225.00m), (row.Outcome, row.FailureCode, row.Amount));
+        Assert.Equal(225.00m, Assert.Single(writer.Calls).Amount);
+    }
+
+    [Fact]
+    public async Task Execute_PartialAmount_WriterTimesOut_RecordsNothing()
+    {
+        var refund = Refund(approvedAmount: 225.00m);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => null, waitUntilCancelled: true);
+        var executor = Executor(store, writer, requestTimeout: TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(refund.Id, "acme", null, Ct));
+
+        Assert.Equal(225.00m, Assert.Single(writer.Calls).Amount);
+        Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
+        Assert.Empty(store.TicketAnswers);
+        Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
+    }
+
+    [Fact]
+    public async Task Execute_PartialAmount_RealMarketplace()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var before = await marketplace.GetPaymentAsync("acme", "pay-1001", Ct);
+        var refund = Refund(approvedAmount: 225.00m);
+        var store = new FakeRefundExecutionStore().Add(refund);
+
+        var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
+        // Still OnHold, with half of it refunded; the order stays Delivered.
+        Assert.Equal(before! with { RefundedAmount = 225.00m }, await marketplace.GetPaymentAsync("acme", "pay-1001", Ct));
+        Assert.Equal(OrderStatus.Delivered, (await marketplace.GetOrderAsync("acme", "ord-1001", Ct))?.Status);
+        Assert.Equal(
+            "Your refund of 225.00 USD for order ord-1001 has been issued.", store.TicketAnswers[refund.TicketId].Answer);
+        Assert.Equal(225.00m, Assert.Single(store.Executions).Amount);
     }
 
     [Fact]

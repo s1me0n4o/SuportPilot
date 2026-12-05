@@ -25,7 +25,8 @@ public sealed record RefundExecutionOutcome(RefundClaimResult Claim, RefundExecu
 /// under the store's row lock, it asks the marketplace to refund the stored payments, with the request id as the
 /// idempotency key, and records <see cref="RefundRequestStatus.Executed"/> or <see cref="RefundRequestStatus.Failed"/>
 /// (with the refusal's code), the backend's result and a fixed ticket answer from <see cref="RefundExecutionAnswers"/>.
-/// The stored amount and payment ids are only a snapshot: the marketplace re-checks them against the live records. When
+/// It sends the approved amount (<see cref="ApprovedRefund.ApprovedAmount"/>), which may be less than the proposed amount;
+/// the stored payment ids are only a snapshot: the marketplace re-checks them against the live records. When
 /// the backend call throws or the request runs past <see cref="RefundExecutionOptions.RequestTimeout"/>, nothing is
 /// recorded, the request stays Approved with its attempt counted and the exception propagates; a later attempt, after
 /// the backoff, replays the backend's result through the same key. When the backend fences the call
@@ -166,7 +167,7 @@ public sealed partial class RefundExecutor : IRefundExecutor
                 refund.OrderId,
                 refund.RequesterId,
                 refund.PaymentIds,
-                refund.Amount,
+                refund.ApprovedAmount,
                 refund.Currency,
                 fencingToken,
                 kind),
