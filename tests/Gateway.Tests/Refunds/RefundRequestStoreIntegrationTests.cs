@@ -101,10 +101,118 @@ public class RefundRequestStoreIntegrationTests
         Assert.Equal("USD", first.Currency);
         Assert.Equal("Wrong logo ✓", first.Reason);
         Assert.Equal(RefundRequestStatus.Pending, first.Status);
+        Assert.Equal(RefundRequestKind.Refund, first.Kind);
         Assert.Equal(start.AddMinutes(1), first.CreatedAt);
         Assert.Null(first.DecidedAt);
         Assert.Null(first.DecidedBy);
         Assert.Empty(first.ApprovedBy);
+    }
+
+    [Fact]
+    public async Task Clawback_ListsItsKindAndNeedsTwoDifferentApproversWithoutThresholds()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var clawback = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1008", "Pending", Utc(), 250.00m, "EUR", kind: "clawback");
+        // No thresholds at all: a refund would be approved by one approver.
+        var store = Store(schema.DataSource);
+        var start = Utc();
+
+        Assert.Equal([RefundRequestKind.Clawback], (await store.ListPendingAsync("acme", 100, Ct)).Select(request => request.Kind));
+
+        var first = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct)).Request;
+        var same = await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "jane", "key-jane", start.AddMinutes(1)), Ct);
+        var second = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(2)), Ct)).Request;
+
+        Assert.Equal((RefundRequestStatus.Pending, RefundRequestKind.Clawback), (first.Status, first.Kind));
+        Assert.IsType<RefundDecisionResult.SameApprover>(same);
+        Assert.Equal((RefundRequestStatus.Approved, RefundRequestKind.Clawback, "john"), (second.Status, second.Kind, second.DecidedBy));
+        Assert.Equal(["jane", "john"], second.ApprovedBy);
+        Assert.Equal(("Approved", "john"), await ReadRequestAsync(schema.DataSource, clawback));
+    }
+
+    [Fact]
+    public async Task ListPending_CorruptKind_Throws()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+
+        // The check constraint keeps an unknown kind out of the table.
+        var refused = await Assert.ThrowsAsync<PostgresException>(
+            () => InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), kind: "partial"));
+        Assert.Equal("refund_requests_kind_check", refused.ConstraintName);
+        Assert.Empty(await Store(schema.DataSource).ListPendingAsync("acme", 100, Ct));
+
+        // Should a corrupt row get in anyway (here: the check dropped in this temporary schema), the list still fails
+        // closed, and the error names the row so it is quick to find.
+        await using (var drop = schema.DataSource.CreateCommand("ALTER TABLE refund_requests DROP CONSTRAINT refund_requests_kind_check"))
+        {
+            await drop.ExecuteNonQueryAsync(Ct);
+        }
+
+        var corrupt = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), kind: "partial");
+        var failed = await Assert.ThrowsAsync<FormatException>(() => Store(schema.DataSource).ListPendingAsync("acme", 100, Ct));
+        Assert.Contains(corrupt.ToString(), failed.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("partial", failed.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Read_ByColumnName_WhateverTheColumnOrder()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var createdAt = Utc();
+        var decidedAt = createdAt.AddMinutes(5);
+        var id = await InsertAsync(
+            schema.DataSource, "acme", ticket, "ord-1", "Approved", createdAt, 250.00m, "EUR", decidedAt, "jane", kind: "clawback");
+
+        // The columns reversed, with an extra column first: a positional read would take every value from the wrong column.
+        await using (var command = schema.DataSource.CreateCommand("""
+            SELECT 'extra' AS extra, kind, decided_by, decided_at, created_at, status, reason, currency, amount, payment_ids,
+                order_id, requester_id, ticket_id, id
+            FROM refund_requests WHERE id = $1
+            """))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            var view = await PostgresRefundRequestStore.ReadAsync(reader, ["jane"], Ct);
+
+            Assert.Equal(id, view.Id);
+            Assert.Equal(ticket, view.TicketId);
+            Assert.Equal("usr-1001", view.RequesterId);
+            Assert.Equal("ord-1", view.OrderId);
+            Assert.Equal(["pay-1", "pay-2"], view.PaymentIds);
+            Assert.Equal(250.00m, view.Amount);
+            Assert.Equal("EUR", view.Currency);
+            Assert.Equal("Wrong logo ✓", view.Reason);
+            Assert.Equal(RefundRequestStatus.Approved, view.Status);
+            Assert.Equal(RefundRequestKind.Clawback, view.Kind);
+            Assert.Equal(createdAt, view.CreatedAt);
+            Assert.Equal(decidedAt, view.DecidedAt);
+            Assert.Equal("jane", view.DecidedBy);
+            Assert.Equal(["jane"], view.ApprovedBy);
+        }
+
+        // A column missing from the query fails loudly instead of reading another column's value.
+        await using (var command = schema.DataSource.CreateCommand(
+            "SELECT id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by FROM refund_requests WHERE id = $1"))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            await Assert.ThrowsAsync<IndexOutOfRangeException>(() => PostgresRefundRequestStore.ReadAsync(reader, [], Ct));
+        }
     }
 
     [Fact]
@@ -470,13 +578,14 @@ public class RefundRequestStoreIntegrationTests
         decimal amount = 450.00m,
         string currency = "USD",
         DateTimeOffset? decidedAt = null,
-        string? decidedBy = null)
+        string? decidedBy = null,
+        string kind = "refund")
     {
         var id = Guid.CreateVersion7();
         await using var command = dataSource.CreateCommand("""
             INSERT INTO refund_requests
-                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by)
-            VALUES ($1, $2, $3, 'usr-1001', $4, ARRAY['pay-1', 'pay-2'], $5, $6, 'Wrong logo ✓', $7, $8, $9, $10)
+                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by, kind)
+            VALUES ($1, $2, $3, 'usr-1001', $4, ARRAY['pay-1', 'pay-2'], $5, $6, 'Wrong logo ✓', $7, $8, $9, $10, $11)
             """);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
@@ -488,6 +597,7 @@ public class RefundRequestStoreIntegrationTests
         command.Parameters.Add(new NpgsqlParameter<DateTimeOffset> { TypedValue = createdAt });
         command.Parameters.Add(new NpgsqlParameter { Value = (object?)decidedAt ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.TimestampTz });
         command.Parameters.Add(new NpgsqlParameter { Value = (object?)decidedBy ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = kind });
         await command.ExecuteNonQueryAsync(Ct);
         return id;
     }

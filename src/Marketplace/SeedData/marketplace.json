@@ -14,18 +14,21 @@
         { "id": "ord-1002", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Landing page copy", "amount": 200.00, "currency": "USD", "status": "Completed", "createdAt": "2026-10-01T09:00:00Z", "dueAt": "2026-10-10T17:00:00Z", "deliveredAt": "2026-10-09T11:00:00Z" },
         { "id": "ord-1003", "clientId": "usr-1002", "freelancerId": "usr-2001", "title": "Mobile app icon set", "amount": 300.00, "currency": "EUR", "status": "Disputed", "createdAt": "2026-10-20T13:00:00Z", "dueAt": "2026-11-03T17:00:00Z", "deliveredAt": null },
         { "id": "ord-1004", "clientId": "usr-1002", "freelancerId": "usr-2002", "title": "Blog article series", "amount": 800.00, "currency": "EUR", "status": "InProgress", "createdAt": "2026-11-20T08:30:00Z", "dueAt": "2026-12-15T17:00:00Z", "deliveredAt": null },
-        { "id": "ord-1005", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Product photo retouching", "amount": 150.00, "currency": "USD", "status": "Cancelled", "createdAt": "2026-09-05T10:00:00Z", "dueAt": "2026-09-15T17:00:00Z", "deliveredAt": null }
+        { "id": "ord-1005", "clientId": "usr-1001", "freelancerId": "usr-2002", "title": "Product photo retouching", "amount": 150.00, "currency": "USD", "status": "Cancelled", "createdAt": "2026-09-05T10:00:00Z", "dueAt": "2026-09-15T17:00:00Z", "deliveredAt": null },
+        { "id": "ord-1008", "clientId": "usr-1003", "freelancerId": "usr-2001", "title": "Product photo retouching", "amount": 250.00, "currency": "EUR", "status": "Disputed", "createdAt": "2026-11-03T10:00:00Z", "dueAt": "2026-11-12T17:00:00Z", "deliveredAt": "2026-11-10T14:00:00Z" }
       ],
       "payments": [
         { "id": "pay-1001", "orderId": "ord-1001", "amount": 450.00, "currency": "USD", "status": "OnHold", "createdAt": "2026-11-02T10:05:00Z", "holdReason": "The order was delivered and is in the 7-day client review window. Funds are released when the client accepts the delivery or the window ends.", "expectedReleaseAt": "2026-11-21T15:20:00Z", "releasedAt": null },
         { "id": "pay-1002", "orderId": "ord-1002", "amount": 200.00, "currency": "USD", "status": "Released", "createdAt": "2026-10-01T09:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": "2026-10-16T11:00:00Z" },
         { "id": "pay-1003", "orderId": "ord-1003", "amount": 300.00, "currency": "EUR", "status": "OnHold", "createdAt": "2026-10-20T13:05:00Z", "holdReason": "Funds are held while dispute dsp-1001 on this order is open.", "expectedReleaseAt": "2026-12-10T12:00:00Z", "releasedAt": null },
         { "id": "pay-1004", "orderId": "ord-1004", "amount": 800.00, "currency": "EUR", "status": "Pending", "createdAt": "2026-11-20T08:35:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null },
-        { "id": "pay-1005", "orderId": "ord-1005", "amount": 150.00, "currency": "USD", "status": "Refunded", "createdAt": "2026-09-05T10:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null }
+        { "id": "pay-1005", "orderId": "ord-1005", "amount": 150.00, "currency": "USD", "status": "Refunded", "createdAt": "2026-09-05T10:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": null },
+        { "id": "pay-1008", "orderId": "ord-1008", "amount": 250.00, "currency": "EUR", "status": "Released", "createdAt": "2026-11-03T10:05:00Z", "holdReason": null, "expectedReleaseAt": null, "releasedAt": "2026-11-17T14:00:00Z" }
       ],
       "disputes": [
         { "id": "dsp-1001", "orderId": "ord-1003", "openedById": "usr-1002", "reason": "The freelancer missed the delivery deadline and has not delivered the icon set.", "status": "Open", "openedAt": "2026-11-05T09:00:00Z", "resolvedAt": null, "resolution": null },
-        { "id": "dsp-1002", "orderId": "ord-1005", "openedById": "usr-1001", "reason": "Nothing was delivered by the due date.", "status": "Resolved", "openedAt": "2026-09-16T08:00:00Z", "resolvedAt": "2026-09-20T14:00:00Z", "resolution": "Full refund to the client; the order was cancelled." }
+        { "id": "dsp-1002", "orderId": "ord-1005", "openedById": "usr-1001", "reason": "Nothing was delivered by the due date.", "status": "Resolved", "openedAt": "2026-09-16T08:00:00Z", "resolvedAt": "2026-09-20T14:00:00Z", "resolution": "Full refund to the client; the order was cancelled." },
+        { "id": "dsp-1003", "orderId": "ord-1008", "openedById": "usr-1003", "reason": "The retouched photos do not match the agreed brief.", "status": "Open", "openedAt": "2026-11-20T09:00:00Z", "resolvedAt": null, "resolution": null }
       ]
     },
     {

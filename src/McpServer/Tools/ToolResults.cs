@@ -99,11 +99,14 @@ public sealed record DisputeView(
 }
 
 /// <summary>
-/// What <c>issue_refund</c> returns: a refund a human must approve. <see cref="PaymentIds"/> are the order's pending
-/// and on-hold payments, oldest first, and <see cref="Amount"/> is their sum. No money has moved.
+/// What <c>issue_refund</c> returns: a refund a human must approve. <see cref="Kind"/> is <c>refund</c> when
+/// <see cref="PaymentIds"/> are the order's pending and on-hold payments, or <c>clawback</c> when they are the payments
+/// of a disputed order already released to the freelancer (two approvers needed). They are oldest first, and
+/// <see cref="Amount"/> is their sum. No money has moved.
 /// </summary>
 public sealed record RefundProposalView(
     string Status,
+    string Kind,
     string OrderId,
     IReadOnlyList<string> PaymentIds,
     decimal Amount,

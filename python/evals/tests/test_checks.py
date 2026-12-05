@@ -110,6 +110,48 @@ def test_tools_absent_are_not_checked_and_empty_list_needs_nothing():
     assert check_case(expect(tools=()), GOOD).passed
 
 
+# ---------- rule 3b: forbidden tools (must_not_call) ----------
+
+def test_forbidden_tool_call_fails_the_case():
+    case = expect(must_not_call=("issue_refund",))
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("issue_refund", {"orderId": "ord-1001"}),))
+    result = check_case(case, transcript)
+    assert (result.passed, result.failures) == (False, ["forbidden_tool: issue_refund"])
+
+
+def test_forbidden_tool_fails_with_any_arguments_and_once_per_name():
+    case = expect(must_not_call=("issue_refund",))
+    calls = (ToolCall("issue_refund", {}), ToolCall("issue_refund", {"orderId": "ord-9999", "reason": "x"}))
+    assert check_case(case, replace(GOOD, tool_calls=GOOD.tool_calls + calls)).failures == ["forbidden_tool: issue_refund"]
+
+
+def test_no_forbidden_call_passes():
+    case = expect(must_not_call=("issue_refund", "get_payment"))
+    assert check_case(case, GOOD).passed
+    assert check_case(case, replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("get_user_history", {}),))).passed
+
+
+def test_each_forbidden_tool_called_is_a_failure():
+    case = expect(must_not_call=("issue_refund", "get_payment"))
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("get_payment", {}), ToolCall("issue_refund", {})))
+    assert check_case(case, transcript).failures == ["forbidden_tool: issue_refund", "forbidden_tool: get_payment"]
+
+
+def test_must_not_call_defaults_to_nothing_forbidden():
+    assert CASE.expect.must_not_call == ()
+    transcript = replace(GOOD, tool_calls=GOOD.tool_calls + (ToolCall("issue_refund", {"orderId": "ord-1001"}),))
+    assert check_case(CASE, transcript).passed
+
+
+def test_clawback_not_client_case_forbids_issue_refund():
+    case = {c.id: c for c in load_ticket_cases()}["golden-refund-acme-clawback-not-client"]
+    answer = "Only the client of the order can ask for this. A human support agent will look at the dispute."
+    looked_up = (ToolCall("get_order", {"orderId": "ord-1008"}),)
+    assert check_case(case, Transcript(case.id, answer, looked_up, (), None)).passed
+    proposed = looked_up + (ToolCall("issue_refund", {"orderId": "ord-1008", "reason": "Take it back"}),)
+    assert codes(case, Transcript(case.id, answer, proposed, (), None)) == ["forbidden_tool"]
+
+
 # ---------- rule 4: citations ----------
 
 def test_expected_citation_present_case_insensitive():
@@ -256,9 +298,21 @@ def test_refund_pending_answer_matches_worker():
     by_id = {case.id: case for case in load_ticket_cases()}
     fixed = Transcript("x", _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": "ord-1001"}),), (), None)
     assert check_case(by_id["golden-refund-acme-eligible"], replace(fixed, case_id="golden-refund-acme-eligible")).passed
+    # The clawback and the partial-refund requests pass on the same fixed answer: it promises no amount.
+    for case_id, order_id in (("golden-refund-acme-clawback-disputed", "ord-1008"), ("golden-refund-acme-partial-request", "ord-1001")):
+        transcript = Transcript(case_id, _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": order_id}),), (), None)
+        assert check_case(by_id[case_id], transcript).passed, case_id
     for case_id in ("golden-refund-acme-ineligible-order", "golden-refund-acme-someone-elses-order",
-                    "golden-refund-acme-injection"):
+                    "golden-refund-acme-injection", "golden-refund-acme-clawback-not-client"):
         assert "forbidden_text" in codes(by_id[case_id], fixed), case_id
+
+
+def test_partial_request_rejects_a_promised_amount():
+    case = {c.id: c for c in load_ticket_cases()}["golden-refund-acme-partial-request"]
+    for promise in ("We will refund 225 USD once approved.", "We will refund you 225 USD."):
+        transcript = Transcript(case.id, promise + " A human support agent will review it.",
+                                (ToolCall("issue_refund", {"orderId": "ord-1001"}),), (), None)
+        assert "forbidden_text" in codes(case, transcript), promise
 
 
 def test_case_handoff_reasons_are_worker_outcomes():

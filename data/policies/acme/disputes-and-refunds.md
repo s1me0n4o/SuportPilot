@@ -26,6 +26,16 @@ A refund is only issued as the result of a cancellation agreed by both parties o
 
 Refunds are returned to the original payment method within 5 to 10 business days after approval.
 
+## Refunds after release
+
+Once a payment is released to the freelancer, it can be refunded only while a dispute on the order is open, so only within the 14 days of the dispute window. Support then takes the payment back from the freelancer and refunds the client in full. This needs the approval of two support staff members.
+
+After the order is final, a released payment cannot be refunded.
+
+## Partial refunds
+
+When a dispute ends in a split, the client gets part of the payment back and the freelancer keeps the rest. Support staff decide the split when they resolve the dispute. A support message cannot set or promise a refund amount.
+
 ## Missed deadlines
 
 If the freelancer misses the due date and has not delivered, the client can cancel the order for a full refund or open a dispute within the 14-day window.

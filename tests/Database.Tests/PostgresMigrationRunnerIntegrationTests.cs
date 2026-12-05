@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -88,7 +88,65 @@ public class PostgresMigrationRunnerIntegrationTests
         {
             Assert.Equal(2L, await next.ExecuteScalarAsync(Ct));
         }
+
+        // And the kind migration's: the column, its check and the missing default stay as they are.
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "kind", "refund_requests"));
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[8].Sql);
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "kind", "refund_requests"));
     }
+
+    [Fact]
+    public async Task RefundRequestKindMigration_BackfillsRefundThenRequiresAValidKind()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await NewRunner(schema.DataSource, MigrationCatalog.Embedded.Take(8).ToArray()).MigrateAsync(Ct);
+        var ticketId = Guid.CreateVersion7();
+        var existingId = Guid.CreateVersion7();
+        await ExecuteAsync(schema.DataSource, $"""
+            INSERT INTO tickets (id, tenant_id, requester_id, subject, body, status, created_at)
+            VALUES ('{ticketId}', 'acme', 'usr-1001', 's', 'b', 'Answered', now());
+            INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at)
+            VALUES ('{existingId}', 'acme', '{ticketId}', 'usr-1001', 'ord-1001', ARRAY['pay-1001'], 450.00, 'USD', 'r', 'Pending', now());
+            """);
+
+        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        Assert.Equal([9], applied.Select(migration => migration.Version));
+        await using (var read = schema.DataSource.CreateCommand($"SELECT kind FROM refund_requests WHERE id = '{existingId}'"))
+        {
+            Assert.Equal("refund", await read.ExecuteScalarAsync(Ct));
+        }
+
+        await using (var columnDefault = schema.DataSource.CreateCommand(
+            "SELECT column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'refund_requests' AND column_name = 'kind'"))
+        {
+            Assert.Equal(DBNull.Value, await columnDefault.ExecuteScalarAsync(Ct));
+        }
+
+        var missing = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(schema.DataSource, InsertRequest(ticketId, null)));
+        Assert.Equal(PostgresErrorCodes.NotNullViolation, missing.SqlState);
+        foreach (var invalid in new[] { "partial", "Clawback", "" })
+        {
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(schema.DataSource, InsertRequest(ticketId, invalid)));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, refused.SqlState);
+            Assert.Equal("refund_requests_kind_check", refused.ConstraintName);
+        }
+
+        await ExecuteAsync(schema.DataSource, InsertRequest(ticketId, "clawback"));
+        await using (var count = schema.DataSource.CreateCommand("SELECT count(*) FROM refund_requests WHERE kind = 'clawback'"))
+        {
+            Assert.Equal(1L, await count.ExecuteScalarAsync(Ct));
+        }
+    }
+
+    // A Pending request for acme ord-1008, with the given kind or (null) without the kind column.
+    private static string InsertRequest(Guid ticketId, string? kind) =>
+        "INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at"
+        + (kind is null ? "" : ", kind")
+        + $") VALUES ('{Guid.CreateVersion7()}', 'acme', '{ticketId}', 'usr-1003', 'ord-1008', ARRAY['pay-1008'], 250.00, 'EUR', 'r', 'Pending', now()"
+        + (kind is null ? "" : $", '{kind}'")
+        + ")";
 
     [Fact]
     public async Task ExistingJob004Schema_IsAdoptedWithoutDataLoss()
@@ -106,9 +164,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -158,8 +216,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 

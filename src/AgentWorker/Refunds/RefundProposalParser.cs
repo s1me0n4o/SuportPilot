@@ -1,12 +1,14 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SupportPilot.AgentWorker.Guardrails;
+using SupportPilot.Shared.Refunds;
 
 namespace SupportPilot.AgentWorker.Refunds;
 
 /// <summary>
-/// Parses the camelCase JSON of the McpServer's <c>RefundProposalView</c> (<c>status</c>, <c>orderId</c>,
-/// <c>paymentIds</c>, <c>amount</c>, <c>currency</c>, <c>reason</c>; <c>message</c> is ignored). The rules copy the
+/// Parses the camelCase JSON of the McpServer's <c>RefundProposalView</c> (<c>status</c>, <c>kind</c>, <c>orderId</c>,
+/// <c>paymentIds</c>, <c>amount</c>, <c>currency</c>, <c>reason</c>; <c>message</c> is ignored). <c>kind</c> must be
+/// exactly <c>refund</c> or <c>clawback</c>. The rules copy the
 /// McpServer's rules, without referencing it, so a proposal that is not exactly what the McpServer returns is never
 /// stored. The reason is screened again, because it is the exact text that gets stored.
 /// </summary>
@@ -48,6 +50,7 @@ public static partial class RefundProposalParser
             if (root.ValueKind != JsonValueKind.Object
                 || !TryGetString(root, "status", out var status)
                 || !string.Equals(status, PendingApprovalStatus, StringComparison.Ordinal)
+                || !TryGetKind(root, out var kind)
                 || !TryGetString(root, "orderId", out var orderId)
                 || !IsValidId(orderId)
                 || !TryGetPaymentIds(root, out var paymentIds)
@@ -61,7 +64,7 @@ public static partial class RefundProposalParser
                 return false;
             }
 
-            proposal = new RefundProposal(orderId, paymentIds, amount, currency, reason);
+            proposal = new RefundProposal(orderId, paymentIds, amount, currency, reason, kind);
             return true;
         }
     }
@@ -76,6 +79,27 @@ public static partial class RefundProposalParser
 
         value = element.GetString()!;
         return true;
+    }
+
+    private static bool TryGetKind(JsonElement root, out RefundRequestKind kind)
+    {
+        kind = default;
+        if (!TryGetString(root, "kind", out var value))
+        {
+            return false;
+        }
+
+        switch (value)
+        {
+            case RefundRequestKindText.Refund:
+                kind = RefundRequestKind.Refund;
+                return true;
+            case RefundRequestKindText.Clawback:
+                kind = RefundRequestKind.Clawback;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryGetPaymentIds(JsonElement root, out IReadOnlyList<string> paymentIds)

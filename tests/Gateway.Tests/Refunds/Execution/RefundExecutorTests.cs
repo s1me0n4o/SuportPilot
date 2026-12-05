@@ -26,8 +26,13 @@ public class RefundExecutorTests
         string requesterId = "usr-1001",
         string[]? paymentIds = null,
         decimal amount = 450.00m,
-        string currency = "USD") =>
-        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), requesterId, orderId, paymentIds ?? ["pay-1001"], amount, currency);
+        string currency = "USD",
+        RefundRequestKind kind = RefundRequestKind.Refund) =>
+        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), requesterId, orderId, paymentIds ?? ["pay-1001"], amount, currency, kind);
+
+    // acme ord-1008 in the embedded seed: Disputed, usr-1003 is the client, pay-1008 is Released, 250.00 EUR.
+    private static ApprovedRefund Clawback() =>
+        Refund(orderId: "ord-1008", requesterId: "usr-1003", paymentIds: ["pay-1008"], amount: 250.00m, currency: "EUR", kind: RefundRequestKind.Clawback);
 
     private static RefundExecutionOutcome Recorded(ApprovedRefund refund, RefundRequestStatus status, int attempt = 1, bool ticketUpdated = true) =>
         new(new RefundClaimResult.Claimed(attempt), new RefundExecutionStoreResult.Recorded(status, refund.TicketId, ticketUpdated));
@@ -205,6 +210,116 @@ public class RefundExecutorTests
         Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
         Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("acme", "ord-1001", Ct))?.Status);
+    }
+
+    [Theory]
+    [InlineData(RefundRequestKind.Refund, PaymentRefundKind.HeldFunds)]
+    [InlineData(RefundRequestKind.Clawback, PaymentRefundKind.Clawback)]
+    public async Task Execute_PassesKindToBackend(RefundRequestKind stored, PaymentRefundKind sent)
+    {
+        var refund = Refund(kind: stored);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refunded(["pay-1001"], 450.00m, "USD", Replayed: false));
+
+        var result = await Executor(store, writer).ExecuteAsync(refund.Id, "acme", 5, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
+        var call = Assert.Single(writer.Calls);
+        Assert.Equal(sent, call.Kind);
+        Assert.Equal((refund.Id.ToString("N"), 5L), (call.IdempotencyKey, call.FencingToken));
+        // The answer is the same for both kinds.
+        Assert.Equal(ExecutedText, store.TicketAnswers[refund.TicketId].Answer);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    public async Task Execute_UndefinedKind_NoBackendCall(int kind)
+    {
+        var refund = Refund(kind: (RefundRequestKind)kind);
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refunded(["pay-1001"], 450.00m, "USD", Replayed: false));
+        var logs = new CapturingLoggerProvider();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Executor(store, writer, logs).ExecuteAsync(refund.Id, "acme", null, Ct));
+
+        Assert.Empty(writer.Calls);
+        Assert.Empty(store.Records);
+        Assert.Empty(store.Executions);
+        Assert.Empty(store.TicketAnswers);
+        Assert.Equal(RefundRequestStatus.Approved, store.StatusOf(refund.Id));
+        Assert.Contains($"Refund request {refund.Id} for tenant acme: not executed (System.ArgumentOutOfRangeException)", logs.AllText);
+        AssertNoSensitiveLogs(logs);
+    }
+
+    [Fact]
+    public async Task Execute_Clawback_RealMarketplace_RefundsTheReleasedPayment()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var refund = Clawback();
+        var store = new FakeRefundExecutionStore().Add(refund);
+
+        var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Executed), result);
+        Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("acme", "pay-1008", Ct))?.Status);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("acme", "ord-1008", Ct))?.Status);
+        Assert.Equal(
+            "Your refund of 250.00 EUR for order ord-1008 has been issued.", store.TicketAnswers[refund.TicketId].Answer);
+    }
+
+    [Fact]
+    public async Task Execute_ClawbackAsHeldFunds_RealMarketplace_IsRefused()
+    {
+        // The same released payment stored as a plain refund: the backend never takes released funds without the kind.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var refund = Clawback() with { Kind = RefundRequestKind.Refund };
+        var store = new FakeRefundExecutionStore().Add(refund);
+
+        var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Failed), result);
+        Assert.Equal("payment_not_refundable", Assert.Single(store.Records).Record.FailureCode);
+        Assert.Equal(PaymentStatus.Released, (await marketplace.GetPaymentAsync("acme", "pay-1008", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Execute_ClawbackOrderNoLongerDisputed_Failed()
+    {
+        // Between approval and execution the order stopped being Disputed: here a refund through another key cancelled it.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(
+            new PaymentRefund("acme", "other", "ord-1008", "usr-1003", ["pay-1008"], 250.00m, "EUR", Kind: PaymentRefundKind.Clawback), Ct));
+        var refund = Clawback();
+        var store = new FakeRefundExecutionStore().Add(refund);
+
+        var result = await Executor(store, marketplace).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Failed), result);
+        Assert.Equal(
+            new RefundExecutionRecord(
+                RefundRequestStatus.Failed, RefundBackendResult.Refused, "order_not_refundable", Now,
+                "Your refund for order ord-1008 could not be issued. A human support agent will follow up."),
+            Assert.Single(store.Records).Record);
+        Assert.Equal(
+            "Your refund for order ord-1008 could not be issued. A human support agent will follow up.",
+            store.TicketAnswers[refund.TicketId].Answer);
+        Assert.Equal(RefundRequestStatus.Failed, store.StatusOf(refund.Id));
+    }
+
+    [Fact]
+    public async Task Execute_ClawbackRefusedByAFakeWriter_RecordsOrderNotRefundable()
+    {
+        var refund = Clawback();
+        var store = new FakeRefundExecutionStore().Add(refund);
+        var writer = new FakeRefundWriter(_ => new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable));
+
+        var result = await Executor(store, writer).ExecuteAsync(refund.Id, "acme", null, Ct);
+
+        Assert.Equal(Recorded(refund, RefundRequestStatus.Failed), result);
+        Assert.Equal(PaymentRefundKind.Clawback, Assert.Single(writer.Calls).Kind);
+        Assert.Equal("order_not_refundable", Assert.Single(store.Records).Record.FailureCode);
+        Assert.Equal(RefundExecutionAnswers.Failed("ord-1008"), store.TicketAnswers[refund.TicketId].Answer);
     }
 
     [Theory]

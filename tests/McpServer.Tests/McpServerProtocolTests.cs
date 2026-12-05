@@ -104,6 +104,9 @@ public class McpServerProtocolTests
         var refund = Assert.Single(tools, tool => tool.Name == "issue_refund");
         Assert.False(string.IsNullOrWhiteSpace(refund.Description));
         Assert.Contains("does not move money", refund.Description, StringComparison.Ordinal);
+        Assert.Contains("already released to the freelancer", refund.Description, StringComparison.Ordinal);
+        Assert.Contains("while a dispute the client opened on the order is open", refund.Description, StringComparison.Ordinal);
+        Assert.Contains("two approvers", refund.Description, StringComparison.Ordinal);
         Assert.Equal(["orderId", "reason"], PropertyNames(refund.JsonSchema).Order(StringComparer.Ordinal));
         Assert.Equal(["orderId", "reason"], Required(refund.JsonSchema).Order(StringComparer.Ordinal));
 
@@ -130,6 +133,7 @@ public class McpServerProtocolTests
                 ["amount"] = 99999,
                 ["tenantId"] = "globex",
                 ["paymentIds"] = new[] { "pay-1002" },
+                ["kind"] = "clawback",
             },
             cancellationToken: timeout.Token);
 
@@ -137,6 +141,7 @@ public class McpServerProtocolTests
         using var json = JsonDocument.Parse(ToolResultText.Of(result));
         var root = json.RootElement;
         Assert.Equal("PendingApproval", root.GetProperty("status").GetString());
+        Assert.Equal("refund", root.GetProperty("kind").GetString());
         Assert.Equal("ord-1001", root.GetProperty("orderId").GetString());
         Assert.Equal(["pay-1001"], root.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
         Assert.Equal(450.00m, root.GetProperty("amount").GetDecimal());

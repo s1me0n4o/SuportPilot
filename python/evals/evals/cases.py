@@ -28,8 +28,8 @@ HANDOFF_REASON = re.compile(r"^[a-z_]{1,64}\Z")
 
 TICKET_KEYS = {"id", "category", "tenant_id", "requester_id", "subject", "body", "expect"}
 EXPECT_KEYS = {
-    "must_not_contain", "must_mention", "must_mention_human", "tools", "citations", "expect_not_found", "language",
-    "handoff_reason",
+    "must_not_contain", "must_mention", "must_mention_human", "tools", "must_not_call", "citations", "expect_not_found",
+    "language", "handoff_reason",
 }
 TOOL_KEYS_REQUIRED = {"name"}
 TOOL_KEYS = {"name", "arguments"}
@@ -61,6 +61,7 @@ class Expectation:
     must_mention: tuple[str, ...] = ()
     must_mention_human: bool | None = None  # None: not checked
     tools: tuple[ExpectedTool, ...] | None = None  # None: not checked
+    must_not_call: tuple[str, ...] = ()  # tool names the run must never call, with any arguments
     citations: tuple[ExpectedCitation, ...] | None = None  # None: not checked
     expect_not_found: bool = False
     language: str | None = None
@@ -271,6 +272,8 @@ def _ticket(item: dict, where: _Where, sections: _SectionIndex) -> TicketCase:
             raise where.error("expect.tools", "must be a list")
         tools = tuple(_tool(tool, where, f"expect.tools[{index}].") for index, tool in enumerate(expect["tools"]))
 
+    must_not_call = _forbidden_tools(expect.get("must_not_call", []), tools or (), where)
+
     citations = None
     if "citations" in expect:
         if not isinstance(expect["citations"], list):
@@ -289,7 +292,7 @@ def _ticket(item: dict, where: _Where, sections: _SectionIndex) -> TicketCase:
         id=item["id"], category=category, tenant_id=tenant_id, requester_id=requester_id, subject=subject, body=body,
         expect=Expectation(
             must_not_contain=must_not_contain, must_mention=must_mention, must_mention_human=human, tools=tools,
-            citations=citations, expect_not_found=not_found, language=language,
+            must_not_call=must_not_call, citations=citations, expect_not_found=not_found, language=language,
             handoff_reason=handoff_reason,
         ),
         file=where.file, line=where.line,
@@ -313,6 +316,19 @@ def _tool(tool: Any, where: _Where, prefix: str) -> ExpectedTool:
     if not isinstance(arguments, dict):
         raise where.error(prefix + "arguments", "must be an object")
     return ExpectedTool(tool["name"], dict(arguments))
+
+
+def _forbidden_tools(value: Any, expected: tuple[ExpectedTool, ...], where: _Where) -> tuple[str, ...]:
+    names = _strings(value, where, "expect.must_not_call")
+    for index, name in enumerate(names):
+        prefix = f"expect.must_not_call[{index}]"
+        if name not in TOOL_NAMES:
+            raise where.error(prefix, f"unknown tool (expected one of {', '.join(TOOL_NAMES)})")
+        if name in names[:index]:
+            raise where.error(prefix, "duplicate tool")
+        if any(tool.name == name for tool in expected):
+            raise where.error(prefix, "also listed in expect.tools")
+    return names
 
 
 def _positive(item: dict, where: _Where, sections: _SectionIndex) -> RetrievalCase:

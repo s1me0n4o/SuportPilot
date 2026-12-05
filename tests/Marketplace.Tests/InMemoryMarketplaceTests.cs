@@ -51,6 +51,40 @@ public class InMemoryMarketplaceTests
     }
 
     [Fact]
+    public async Task Seed_HasClawbackOrderInAcmeOnly()
+    {
+        var order = await _reader.GetOrderAsync("acme", "ord-1008", Ct);
+        var payment = await _reader.GetPaymentAsync("acme", "pay-1008", Ct);
+        var history = await _reader.GetUserHistoryAsync("acme", "usr-1003", Ct);
+
+        Assert.Equal(
+            new Order("ord-1008", "acme", "usr-1003", "usr-2001", "Product photo retouching", 250.00m, "EUR", OrderStatus.Disputed,
+                Utc(2026, 11, 3, 10, 0), Utc(2026, 11, 12, 17, 0), Utc(2026, 11, 10, 14, 0)),
+            order);
+        Assert.Equal(
+            new Payment("pay-1008", "acme", "ord-1008", 250.00m, "EUR", PaymentStatus.Released,
+                Utc(2026, 11, 3, 10, 5), null, null, Utc(2026, 11, 17, 14, 0)),
+            payment);
+        Assert.Equal(["pay-1008"], (await _reader.GetOrderPaymentsAsync("acme", "ord-1008", Ct)).Select(p => p.Id));
+        Assert.NotNull(history);
+        Assert.Equal(["ord-1008"], history.Orders.Select(o => o.Id));
+        Assert.Equal(
+            new Dispute("dsp-1003", "acme", "ord-1008", "usr-1003", "The retouched photos do not match the agreed brief.",
+                DisputeStatus.Open, Utc(2026, 11, 20, 9, 0), null, null),
+            Assert.Single(history.Disputes));
+
+        var acme = MarketplaceSeed.LoadEmbedded().Tenants["acme"];
+        Assert.Equal((6, 6, 3), (acme.Orders.Count, acme.Payments.Count, acme.Disputes.Count));
+        var globex = MarketplaceSeed.LoadEmbedded().Tenants["globex"];
+        Assert.Equal((6, 6, 2), (globex.Orders.Count, globex.Payments.Count, globex.Disputes.Count));
+
+        Assert.Null(await _reader.GetOrderAsync("globex", "ord-1008", Ct));
+        Assert.Null(await _reader.GetPaymentAsync("globex", "pay-1008", Ct));
+        Assert.Empty(await _reader.GetOrderPaymentsAsync("globex", "ord-1008", Ct));
+        Assert.DoesNotContain("dsp-1003", globex.Disputes.Keys);
+    }
+
+    [Fact]
     public async Task GetUserAsync_IsScopedToTenant()
     {
         var acme = await _reader.GetUserAsync("acme", "usr-1001", Ct);

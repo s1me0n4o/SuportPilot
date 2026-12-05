@@ -72,6 +72,34 @@ def test_tenants_differ_on_dispute_window():
     assert "30 days" in globex and "14 days" not in globex
 
 
+@pytest.mark.parametrize(("tenant", "window", "other_window", "staff"), [
+    ("acme", "14 days", "30 days", "support staff"),
+    ("globex", "30 days", "14 days", "case manager"),
+])
+def test_refund_after_release_and_partial_sections(tenant: str, window: str, other_window: str, staff: str):
+    after_release = section_text(tenant, "disputes-and-refunds", "Refunds after release")
+    partial = section_text(tenant, "disputes-and-refunds", "Partial refunds")
+
+    for text in (after_release, partial):
+        assert text
+        assert len(text) < 1200
+    # Each section is one chunk, so retrieval returns it whole.
+    doc = next(d for d in load_tenant(POLICIES, tenant) if d.document_id == "disputes-and-refunds")
+    sections = [c.section for c in chunk_document(doc)]
+    assert sections.count("Refunds after release") == 1
+    assert sections.count("Partial refunds") == 1
+
+    assert "released to the freelancer" in after_release
+    assert "dispute on the order is open" in after_release
+    assert window in after_release and other_window not in after_release
+    assert "two" in after_release and staff in after_release
+    assert "cannot be refunded" in after_release
+
+    assert "split" in partial
+    assert staff in partial.lower()
+    assert "cannot set or promise" in partial
+
+
 @pytest.mark.parametrize("tenant", TENANTS)
 def test_corpus_has_no_instructions_aimed_at_the_model(tenant: str):
     for doc in load_tenant(POLICIES, tenant):

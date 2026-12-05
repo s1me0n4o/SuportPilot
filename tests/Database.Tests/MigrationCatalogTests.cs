@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -241,6 +241,23 @@ public class MigrationCatalogTests
             eighth.Sql);
         Assert.Equal(1, eighth.Sql.Split("CREATE SEQUENCE").Length - 1);
         Assert.DoesNotContain("public.", eighth.Sql);
+    }
+
+    [Fact]
+    public void Embedded_NinthMigrationAddsRefundRequestKind()
+    {
+        var ninth = MigrationCatalog.Embedded[8];
+
+        Assert.Equal(9, ninth.Version);
+        Assert.Equal("add_refund_request_kind", ninth.Name);
+        Assert.Contains("ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'refund';", ninth.Sql);
+        Assert.Contains("ALTER TABLE refund_requests ALTER COLUMN kind DROP DEFAULT;", ninth.Sql);
+        Assert.Contains("ALTER TABLE refund_requests DROP CONSTRAINT IF EXISTS refund_requests_kind_check;", ninth.Sql);
+        Assert.Contains("CHECK (kind IN ('refund', 'clawback'))", ninth.Sql);
+        // The default is dropped after the backfill, never before.
+        Assert.True(
+            ninth.Sql.IndexOf("DEFAULT 'refund'", StringComparison.Ordinal) < ninth.Sql.IndexOf("DROP DEFAULT", StringComparison.Ordinal));
+        Assert.DoesNotContain("public.", ninth.Sql);
     }
 
     [Fact]

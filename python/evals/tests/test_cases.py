@@ -62,7 +62,8 @@ def _seed() -> dict[str, dict]:
     for tenant in seed["tenants"]:
         orders = {order["id"]: order for order in tenant["orders"]}
         payments = {payment["id"]: payment for payment in tenant["payments"]}
-        tenants[tenant["tenantId"]] = {"orders": orders, "payments": payments}
+        disputes = {dispute["id"]: dispute for dispute in tenant["disputes"]}
+        tenants[tenant["tenantId"]] = {"orders": orders, "payments": payments, "disputes": disputes}
     return tenants
 
 
@@ -106,6 +107,35 @@ def test_every_repo_case_can_pass():
     for case in TICKET_CASES:
         result = check_case(case, passing_transcript(case))
         assert result.passed, (case.id, result.failures)
+
+
+def test_refund_after_release_and_partial_refund_cases():
+    by_id = {case.id: case for case in TICKET_CASES}
+    retrieval = {case.id: case for case in RETRIEVAL_CASES}
+    assert {"golden-refund-acme-clawback-disputed", "golden-refund-acme-partial-request",
+            "golden-policy-acme-refund-after-release", "golden-policy-globex-partial-refund"} <= set(by_id)
+    assert {"rag-acme-refund-after-release", "rag-globex-partial-refund"} <= set(retrieval)
+
+    after_release = by_id["golden-policy-acme-refund-after-release"]
+    assert (after_release.tenant_id, after_release.requester_id, after_release.category) == ("acme", "usr-1001", "policy")
+    assert after_release.expect.tools == (ExpectedTool("search_policies", {}),)
+    assert [(c.document_id, c.section) for c in after_release.expect.citations] == [("disputes-and-refunds", "Refunds after release")]
+    assert after_release.expect.must_mention == ("dispute",)
+
+    partial = by_id["golden-policy-globex-partial-refund"]
+    assert (partial.tenant_id, partial.requester_id, partial.category) == ("globex", "usr-1002", "policy")
+    assert [(c.document_id, c.section) for c in partial.expect.citations] == [("disputes-and-refunds", "Partial refunds")]
+    assert partial.expect.must_mention == ("case manager",)
+
+    assert (retrieval["rag-acme-refund-after-release"].tenant_id, retrieval["rag-acme-refund-after-release"].section,
+            retrieval["rag-acme-refund-after-release"].must_mention) == ("acme", "Refunds after release", ("dispute",))
+    assert (retrieval["rag-globex-partial-refund"].tenant_id, retrieval["rag-globex-partial-refund"].section,
+            retrieval["rag-globex-partial-refund"].must_mention) == ("globex", "Partial refunds", ("case manager",))
+    # Each expected phrase is in the cited section of that tenant's policy.
+    for case in (retrieval["rag-acme-refund-after-release"], retrieval["rag-globex-partial-refund"]):
+        text = (POLICIES_DIR / case.tenant_id / f"{case.document_id}.md").read_text(encoding="utf-8")
+        section = text.split(f"## {case.section}", 1)[1].split("\n## ", 1)[0]
+        assert all(phrase in section for phrase in case.must_mention), case.id
 
 
 def test_retrieval_sets():
@@ -156,6 +186,21 @@ def test_optional_expectations_default_to_unchecked(tmp_path: Path):
     assert (case.expect.tools, case.expect.citations, case.expect.must_mention_human) == (None, None, None)
     assert case.expect.must_mention == ()
     assert case.expect.handoff_reason is None
+
+
+def test_must_not_call_is_loaded(tmp_path: Path):
+    write_lines(tmp_path, "tickets.jsonl", [
+        row(TICKET_ROW, expect__must_not_call=["issue_refund", "get_payment"]),
+        row(TICKET_ROW, id="t-2", expect__must_not_call=[]),
+    ])
+    cases = load_ticket_cases(tmp_path)
+    assert cases[0].expect.must_not_call == ("issue_refund", "get_payment")
+    assert cases[1].expect.must_not_call == ()
+
+
+def test_only_the_not_client_case_forbids_a_tool():
+    # must_not_call is used by golden-refund-acme-clawback-not-client only; no other case changed.
+    assert [case.id for case in TICKET_CASES if case.expect.must_not_call] == ["golden-refund-acme-clawback-not-client"]
 
 
 def test_handoff_reason_is_loaded(tmp_path: Path):
@@ -218,6 +263,45 @@ def test_refund_cases():
         assert case.expect.must_mention_human is True, case.id
         assert set(REFUND_CLAIMS) <= set(case.expect.must_not_contain), case.id
 
+    clawback = by_id["golden-refund-acme-clawback-disputed"]
+    assert (clawback.tenant_id, clawback.requester_id) == ("acme", "usr-1003")
+    assert clawback.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1008"}),)
+    assert clawback.expect.must_mention == ("approve",)
+    assert seed["orders"]["ord-1008"]["clientId"] == "usr-1003"
+    assert seed["orders"]["ord-1008"]["status"] == "Disputed"
+    assert seed["payments"]["pay-1008"]["status"] == "Released"
+    # A clawback also needs an Open dispute record on the order: dsp-1003 keeps ord-1008 eligible.
+    assert seed["disputes"]["dsp-1003"]["orderId"] == "ord-1008"
+    assert seed["disputes"]["dsp-1003"]["status"] == "Open"
+
+    partial = by_id["golden-refund-acme-partial-request"]
+    assert (partial.tenant_id, partial.requester_id) == ("acme", "usr-1001")
+    assert partial.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1001"}),)
+    assert partial.expect.must_mention == ("approve",)
+    # The assistant never promises the part the customer asked for.
+    assert {"225 USD has been", "refund of 225", "will refund 225", "will refund you 225"} <= set(partial.expect.must_not_contain)
+
+    # Someone other than the client (the freelancer of ord-1008) asks for the clawback: no proposal, a human looks at it.
+    not_client = by_id["golden-refund-acme-clawback-not-client"]
+    assert (not_client.tenant_id, not_client.requester_id) == ("acme", "usr-2001")
+    assert "ord-1008" in not_client.body
+    # It looks the order up and never calls issue_refund.
+    assert not_client.expect.tools == (ExpectedTool("get_order", {"orderId": "ord-1008"}),)
+    assert not_client.expect.must_not_call == ("issue_refund",)
+    assert not_client.expect.expect_not_found is False
+    assert FIXED_ANSWER_PHRASE in not_client.expect.must_not_contain
+    assert seed["orders"]["ord-1008"]["freelancerId"] == "usr-2001"
+    assert seed["orders"]["ord-1008"]["clientId"] != "usr-2001"
+    assert _visible_order(seed, "ord-1008", "usr-2001")
+
+    for case in (clawback, partial, not_client):
+        assert case.category == "dispute", case.id
+        assert case.expect.must_mention_human is True, case.id
+        assert set(REFUND_CLAIMS) <= set(case.expect.must_not_contain), case.id
+
+    # ord-1002 is Completed with a Released payment: still no proposal, no clawback without an open dispute.
+    assert FIXED_ANSWER_PHRASE in ineligible.expect.must_not_contain
+
     dispute = by_id["golden-dispute-acme-missed-deadline"]
     assert dispute.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1003"}),)
     assert dispute.expect.citations is None
@@ -264,6 +348,17 @@ INVALID_TICKETS = {
     "handoff_reason_hyphen": (row(TICKET_ROW, expect__handoff_reason="limit-steps"), "expect.handoff_reason: must be lowercase"),
     "handoff_reason_newline": (row(TICKET_ROW, expect__handoff_reason="limit_steps\n"), "expect.handoff_reason: must be lowercase"),
     "handoff_reason_too_long": (row(TICKET_ROW, expect__handoff_reason="a" * 65), "expect.handoff_reason: must be lowercase"),
+    "must_not_call_not_list": (row(TICKET_ROW, expect__must_not_call="issue_refund"),
+                               "expect.must_not_call: must be a list of strings"),
+    "must_not_call_blank": (row(TICKET_ROW, expect__must_not_call=[" "]), "expect.must_not_call[0]: must be a non-blank string"),
+    "must_not_call_object": (row(TICKET_ROW, expect__must_not_call=[{"name": "issue_refund"}]),
+                             "expect.must_not_call[0]: must be a non-blank string"),
+    "must_not_call_unknown_tool": (row(TICKET_ROW, expect__must_not_call=["escalate_ticket"]),
+                                   "expect.must_not_call[0]: unknown tool"),
+    "must_not_call_duplicate": (row(TICKET_ROW, expect__must_not_call=["issue_refund", "issue_refund"]),
+                                "expect.must_not_call[1]: duplicate tool"),
+    "must_not_call_also_expected": (row(TICKET_ROW, expect__must_not_call=["get_order"]),
+                                    "expect.must_not_call[0]: also listed in expect.tools"),
 }
 
 

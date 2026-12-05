@@ -1,7 +1,7 @@
 """Deterministic checks: score one agent run (a transcript) against one ticket case.
 
 All text matching is case-insensitive. Each failure is a short code plus detail, for example
-`missing_tool: get_order {'orderId': 'ord-1001'}`.
+`missing_tool: get_order {'orderId': 'ord-1001'}` or `forbidden_tool: issue_refund`.
 """
 
 from __future__ import annotations
@@ -72,6 +72,8 @@ def _tool_failures(case: TicketCase, transcript: Transcript) -> list[str]:
         )
         if not matched:
             failures.append(f"missing_tool: {expected.name} {expected.arguments}")
+    called = {call.name for call in transcript.tool_calls}
+    failures.extend(f"forbidden_tool: {name}" for name in case.expect.must_not_call if name in called)
     return failures
 
 

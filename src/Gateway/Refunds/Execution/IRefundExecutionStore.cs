@@ -48,7 +48,8 @@ public sealed record ApprovedRefundKey(Guid Id, string TenantId);
 
 /// <summary>
 /// An Approved request as stored. <see cref="Amount"/> and <see cref="PaymentIds"/> are a snapshot from proposal time:
-/// the backend re-checks them against the live records.
+/// the backend re-checks them against the live records. <see cref="Kind"/> is sent to the backend, which checks the
+/// rules of that kind again.
 /// </summary>
 public sealed record ApprovedRefund(
     Guid Id,
@@ -58,7 +59,8 @@ public sealed record ApprovedRefund(
     string OrderId,
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
-    string Currency);
+    string Currency,
+    RefundRequestKind Kind);
 
 /// <summary>What the marketplace answered, stored in <c>refund_executions.backend_result</c> in snake_case.</summary>
 public enum RefundBackendResult

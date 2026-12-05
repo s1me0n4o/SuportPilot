@@ -8,6 +8,7 @@ using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Retrieval;
 using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Tickets;
+using SupportPilot.Shared.Refunds;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -1159,7 +1160,7 @@ public class AgentTicketAnswererTests
     private const string RefundReason = "The delivered logo is unusable.";
 
     private const string ProposalJson =
-        """{"status":"PendingApproval","orderId":"ord-1001","paymentIds":["pay-1001"],"amount":450.00,"currency":"USD","reason":"The delivered logo is unusable.","message":"No money has moved. A human must approve this refund before it is issued."}""";
+        """{"status":"PendingApproval","kind":"refund","orderId":"ord-1001","paymentIds":["pay-1001"],"amount":450.00,"currency":"USD","reason":"The delivered logo is unusable.","message":"No money has moved. A human must approve this refund before it is issued."}""";
 
     private static FunctionCallContent RefundCall(string callId, string reason = RefundReason) =>
         FakeChatClient.FunctionCall(callId, AgentTools.IssueRefund, new() { ["orderId"] = "ord-1001", ["reason"] = reason });
@@ -1200,6 +1201,7 @@ public class AgentTicketAnswererTests
         Assert.Equal(450.00m, proposal.Amount);
         Assert.Equal("USD", proposal.Currency);
         Assert.Equal(RefundReason, proposal.Reason);
+        Assert.Equal(RefundRequestKind.Refund, proposal.Kind);
         // The model is not called again, and the call after issue_refund is recorded but not run.
         Assert.Single(client.Calls);
         Assert.Equal(["get_order", AgentTools.IssueRefund], sessions.Session.Calls.Select(call => call.Name));
@@ -1218,6 +1220,42 @@ public class AgentTicketAnswererTests
             .AnswerAsync(Ticket, Ct);
         Assert.Equal(AgentTicketAnswerer.RefundPendingAnswer, refundAnswer.Text);
         Assert.Equal("ord-1001", refundAnswer.RefundProposal?.OrderId);
+    }
+
+    private const string ClawbackProposalJson =
+        """{"status":"PendingApproval","kind":"clawback","orderId":"ord-1008","paymentIds":["pay-1008"],"amount":250.00,"currency":"EUR","reason":"The delivered logo is unusable.","message":"No money has moved. This payment was already released to the freelancer, so two human approvers must approve taking it back before any refund is issued."}""";
+
+    [Fact]
+    public async Task ClawbackProposal_StoresKindAndFixedAnswer()
+    {
+        var client = new FakeChatClient();
+        client.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", AgentTools.IssueRefund, new() { ["orderId"] = "ord-1008", ["reason"] = RefundReason })));
+        client.Responses.Enqueue(FakeChatClient.Text("I have taken the money back from the freelancer."));
+        var sessions = RefundSessions(new ToolCallOutcome(false, ClawbackProposalJson));
+
+        var run = await AgentTestFactory.CreateAnswerer(client, sessions).RunAsync(Ticket, Ct);
+
+        Assert.Equal(AgentTicketAnswerer.RefundPendingAnswer, run.Answer);
+        Assert.Null(run.HandOffReason);
+        var proposal = Assert.IsType<RefundProposal>(run.RefundProposal);
+        Assert.Equal(RefundRequestKind.Clawback, proposal.Kind);
+        Assert.Equal("ord-1008", proposal.OrderId);
+        Assert.Equal(["pay-1008"], proposal.PaymentIds);
+        Assert.Equal(250.00m, proposal.Amount);
+        Assert.Equal("EUR", proposal.Currency);
+        Assert.Single(client.Calls);
+
+        // Through AnswerAsync too: the answer the handler stores carries the clawback proposal.
+        var answerClient = new FakeChatClient();
+        answerClient.Responses.Enqueue(FakeChatClient.ToolCalls(
+            FakeChatClient.Usage(10, 10),
+            FakeChatClient.FunctionCall("call-1", AgentTools.IssueRefund, new() { ["orderId"] = "ord-1008", ["reason"] = RefundReason })));
+        var answer = await AgentTestFactory.CreateAnswerer(answerClient, RefundSessions(new ToolCallOutcome(false, ClawbackProposalJson)))
+            .AnswerAsync(Ticket, Ct);
+        Assert.Equal(AgentTicketAnswerer.RefundPendingAnswer, answer.Text);
+        Assert.Equal(RefundRequestKind.Clawback, answer.RefundProposal?.Kind);
     }
 
     [Theory]
@@ -1247,6 +1285,8 @@ public class AgentTicketAnswererTests
         "Refunded.",
         ProposalJson.Replace("PendingApproval", "Approved", StringComparison.Ordinal),
         ProposalJson.Replace("450.00", "0", StringComparison.Ordinal),
+        ProposalJson.Replace("\"kind\":\"refund\",", "", StringComparison.Ordinal),
+        ProposalJson.Replace("\"kind\":\"refund\"", "\"kind\":\"partial\"", StringComparison.Ordinal),
         // The reason in the result differs from the screened argument: the parser screens it again.
         ProposalJson.Replace(RefundReason, InjectedArgument, StringComparison.Ordinal),
     };

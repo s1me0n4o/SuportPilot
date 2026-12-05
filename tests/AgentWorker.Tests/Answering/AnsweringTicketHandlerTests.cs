@@ -5,6 +5,7 @@ using SupportPilot.AgentWorker.Answering;
 using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Tests.Agent;
 using SupportPilot.AgentWorker.Tests.Tickets;
+using SupportPilot.Shared.Refunds;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -221,7 +222,7 @@ public class AnsweringTicketHandlerTests
         Assert.Same(Proposal, Assert.Single(store.Saves).Refund);
     }
 
-    private static readonly RefundProposal Proposal = new("ord-1001", ["pay-1001"], 450.00m, "USD", "Reason secret: the logo is unusable.");
+    private static readonly RefundProposal Proposal = new("ord-1001", ["pay-1001"], 450.00m, "USD", "Reason secret: the logo is unusable.", RefundRequestKind.Refund);
 
     [Theory]
     [InlineData(AnswerSaveResult.SavedWithRefundRequest, AnsweringTicketHandler.RefundRequestCreated)]

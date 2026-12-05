@@ -5,6 +5,7 @@ namespace SupportPilot.Gateway.Refunds;
 /// <summary>
 /// A stored refund request. <see cref="DecidedAt"/> and <see cref="DecidedBy"/> (the approver who made the final
 /// decision) are set once it is decided. <see cref="ApprovedBy"/> lists the approvers that approved it, in order.
+/// <see cref="Kind"/> never changes after the request is stored.
 /// </summary>
 public sealed record RefundRequestView(
     Guid Id,
@@ -16,6 +17,7 @@ public sealed record RefundRequestView(
     string Currency,
     string Reason,
     RefundRequestStatus Status,
+    RefundRequestKind Kind,
     DateTimeOffset CreatedAt,
     DateTimeOffset? DecidedAt,
     string? DecidedBy,
