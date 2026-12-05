@@ -187,7 +187,7 @@ public class RefundRequestStoreIntegrationTests
             await using var reader = await command.ExecuteReaderAsync(Ct);
             Assert.True(await reader.ReadAsync(Ct));
 
-            var view = await PostgresRefundRequestStore.ReadAsync(reader, ["jane"], 99.00m, Ct);
+            var view = await PostgresRefundRequestStore.ReadAsync(reader, ["jane"], 99.00m, 10.00m, 20.00m, Ct);
 
             Assert.Equal(id, view.Id);
             Assert.Equal(ticket, view.TicketId);
@@ -205,6 +205,8 @@ public class RefundRequestStoreIntegrationTests
             Assert.Equal(["jane"], view.ApprovedBy);
             // The row's approved amount wins over the first approval's.
             Assert.Equal(100.00m, view.ApprovedAmount);
+            // The order amounts are the caller's.
+            Assert.Equal((10.00m, 20.00m), (view.OrderExecutedAmount, view.OrderReservedAmount));
         }
 
         // A column missing from the query fails loudly instead of reading another column's value.
@@ -215,7 +217,7 @@ public class RefundRequestStoreIntegrationTests
             await using var reader = await command.ExecuteReaderAsync(Ct);
             Assert.True(await reader.ReadAsync(Ct));
 
-            await Assert.ThrowsAsync<IndexOutOfRangeException>(() => PostgresRefundRequestStore.ReadAsync(reader, [], null, Ct));
+            await Assert.ThrowsAsync<IndexOutOfRangeException>(() => PostgresRefundRequestStore.ReadAsync(reader, [], null, 0m, 0m, Ct));
         }
     }
 
@@ -742,6 +744,139 @@ public class RefundRequestStoreIntegrationTests
         Assert.Equal((RefundRequestStatus.Pending, 450.00m), (first.Status, first.ApprovedAmount));
         Assert.Equal(["jane"], first.ApprovedBy);
         Assert.Equal(["jane"], Assert.Single(await store.ListPendingAsync("acme", 100, Ct)).ApprovedBy);
+    }
+
+    [Fact]
+    public async Task Decide_SplitOrder_RemainderStillNeedsTwoApprovers()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        // 200.00 of the 450.00 order was executed; the 250.00 remainder is below the 300 threshold on its own.
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Executed", 200.00m);
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), amount: 250.00m);
+        var balances = new FakeRefundBalanceReader().Set("ord-1", new RefundBalance(200.00m, 250.00m));
+        var store = Store(schema.DataSource, threshold: 300m, balances: balances);
+        var start = Utc();
+
+        var listed = Assert.Single(await store.ListPendingAsync("acme", 100, Ct));
+        Assert.Equal((200.00m, 0m), (listed.OrderExecutedAmount, listed.OrderReservedAmount));
+
+        var first = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct)).Request;
+        Assert.Equal((RefundRequestStatus.Pending, 200.00m), (first.Status, first.OrderExecutedAmount));
+        Assert.Equal(("Pending", (string?)null), await ReadRequestAsync(schema.DataSource, id));
+
+        var second = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(1)), Ct)).Request;
+        Assert.Equal(RefundRequestStatus.Approved, second.Status);
+        Assert.Equal(["Pending", "Approved"], (await ReadDecisionsAsync(schema.DataSource)).Select(decision => decision.ResultingStatus));
+    }
+
+    [Fact]
+    public async Task Decide_OrderTotalBelowTheThreshold_OneApprovalApproves()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var globexTicket = await AddTicketAsync(schema.DataSource, "globex");
+        // Executed 100.00 + this 150.00 = 250.00, at most the 300 threshold. Not counted: requests that freed their
+        // amounts, another order, another currency and another tenant.
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Executed", 100.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Failed", 300.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "DeadLettered", 300.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Rejected", null);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-2", "Executed", 450.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Executed", 450.00m, currency: "EUR");
+        await InsertOrderRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1", "Executed", 450.00m);
+        var remainder = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), amount: 150.00m);
+        // A first request of another order, below the threshold.
+        var first = await InsertAsync(schema.DataSource, "acme", ticket, "ord-3", "Pending", Utc(), amount: 250.00m);
+        var store = Store(schema.DataSource, threshold: 300m);
+
+        foreach (var id in new[] { remainder, first })
+        {
+            var decided = Assert.IsType<RefundDecisionResult.Decided>(
+                await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct)).Request;
+            Assert.Equal(RefundRequestStatus.Approved, decided.Status);
+        }
+    }
+
+    [Fact]
+    public async Task Decide_AmountReservedByAnApprovedRequest_CapsTheApproval()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        // Approved, not executed yet: the marketplace (the default fake) still shows the whole 450.00 refundable.
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Approved", 300.00m);
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var store = Store(schema.DataSource);
+
+        var listed = Assert.Single(await store.ListPendingAsync("acme", 100, Ct));
+        Assert.Equal((0m, 300.00m), (listed.OrderExecutedAmount, listed.OrderReservedAmount));
+
+        Assert.Equal(
+            150.00m,
+            Assert.IsType<RefundDecisionResult.AmountExceedsRemaining>(
+                await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct)).RemainingAmount);
+        Assert.IsType<RefundDecisionResult.AmountExceedsRemaining>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", amount: 150.01m), Ct));
+        Assert.Empty(await ReadDecisionsAsync(schema.DataSource));
+        Assert.Equal(("Pending", (string?)null), await ReadRequestAsync(schema.DataSource, id));
+
+        var rest = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", amount: 150.00m), Ct)).Request;
+        Assert.Equal((RefundRequestStatus.Approved, 150.00m, 300.00m), (rest.Status, rest.ApprovedAmount, rest.OrderReservedAmount));
+    }
+
+    [Fact]
+    public async Task Decide_FreedOrForeignReservations_DoNotCount()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var globexTicket = await AddTicketAsync(schema.DataSource, "globex");
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Failed", 300.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "DeadLettered", 300.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Rejected", null);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-2", "Approved", 450.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1", "Approved", 450.00m);
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc());
+        var store = Store(schema.DataSource);
+
+        Assert.Equal(0m, Assert.Single(await store.ListPendingAsync("acme", 100, Ct)).OrderReservedAmount);
+        var approved = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct)).Request;
+
+        Assert.Equal((RefundRequestStatus.Approved, 450.00m), (approved.Status, approved.ApprovedAmount));
+    }
+
+    private static async Task InsertOrderRequestAsync(
+        NpgsqlDataSource dataSource, string tenantId, Guid ticketId, string orderId, string status, decimal? approvedAmount,
+        string currency = "USD")
+    {
+        await using var command = dataSource.CreateCommand("""
+            INSERT INTO refund_requests
+                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind,
+                 decided_at, decided_by, approved_amount, executed_at, failure_reason)
+            VALUES ($1, $2, $3, 'usr-1001', $4, ARRAY['pay-1'], 450.00, $7, 'earlier', $5, now(), 'refund',
+                now(), 'jane', $6,
+                CASE WHEN $5 IN ('Executed', 'Failed', 'DeadLettered') THEN now() END,
+                CASE WHEN $5 = 'Failed' THEN 'amount_mismatch' END)
+            """);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7() });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ticketId });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = orderId });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = status });
+        command.Parameters.Add(new NpgsqlParameter { Value = (object?)approvedAmount ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = currency });
+        await command.ExecuteNonQueryAsync(Ct);
     }
 
     private static async Task<decimal?> ReadApprovedAmountAsync(NpgsqlDataSource dataSource, Guid id)

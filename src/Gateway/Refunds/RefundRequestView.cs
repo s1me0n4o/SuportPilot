@@ -7,7 +7,11 @@ namespace SupportPilot.Gateway.Refunds;
 /// decision) are set once it is decided. <see cref="ApprovedBy"/> lists the approvers that approved it, in order.
 /// <see cref="Kind"/> never changes after the request is stored. <see cref="Amount"/> is the proposed amount and never
 /// changes; <see cref="ApprovedAmount"/> is the request's approved amount once it is Approved, otherwise the first
-/// approval's amount, and null while there is no approval.
+/// approval's amount, and null while there is no approval. <see cref="OrderExecutedAmount"/> and
+/// <see cref="OrderReservedAmount"/> come from the tenant's other stored requests for the same order and currency: what
+/// their Executed requests refunded, and what their Approved requests (approved, not yet executed: waiting, claimed or
+/// retrying) have reserved, each by its approved amount. Failed, DeadLettered, Rejected and Pending requests count for
+/// neither.
 /// </summary>
 public sealed record RefundRequestView(
     Guid Id,
@@ -24,7 +28,9 @@ public sealed record RefundRequestView(
     DateTimeOffset? DecidedAt,
     string? DecidedBy,
     IReadOnlyList<string> ApprovedBy,
-    decimal? ApprovedAmount);
+    decimal? ApprovedAmount,
+    decimal OrderExecutedAmount,
+    decimal OrderReservedAmount);
 
 /// <summary>The outcome of <see cref="IRefundRequestStore.DecideAsync"/>.</summary>
 public abstract record RefundDecisionResult

@@ -10,8 +10,11 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 /// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled. Like the Postgres
 /// store, it throws <see cref="ArgumentException"/> for an invalid amount, takes the first approval's amount from
 /// <see cref="RefundRequestView.ApprovedAmount"/> (a request with approvals but no amount approved the full amount),
-/// computes the required approvals from the proposed amount, and reads the remaining amount of a Pending request it
-/// approves from <see cref="Balances"/> (when unset: the whole proposed amount remains), throwing when it is unknown.
+/// fills in the order amounts from its other requests of the same tenant, order and currency (Executed: executed,
+/// Approved: reserved, each by <see cref="RefundRequestView.ApprovedAmount"/> or else its amount), computes the required
+/// approvals from the order's total, and reads the remaining amount of a Pending request it approves from
+/// <see cref="Balances"/> (when unset: the whole proposed amount remains) less the reserved amount, throwing when the
+/// balance is unknown.
 /// </summary>
 internal sealed class FakeRefundRequestStore : IRefundRequestStore
 {
@@ -52,7 +55,7 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
 
         return _requests.Values
             .Where(entry => entry.TenantId == tenantId && entry.Request.Status == RefundRequestStatus.Pending)
-            .Select(entry => entry.Request)
+            .Select(entry => WithOrderAmounts(entry.TenantId, entry.Request))
             .OrderBy(request => request.CreatedAt)
             .Take(limit)
             .ToArray();
@@ -65,16 +68,16 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
         RefundDecisionRules.ThrowIfInvalidAmount(command.Action, command.Amount, nameof(command));
 
         // Like the Postgres store: an approval of a Pending request reads the remaining amount first, and fails without it.
-        decimal? remaining = null;
+        RefundBalance? balance = null;
         if (command.Action == RefundAction.Approve
             && _requests.TryGetValue(command.Id, out var peek)
             && peek.TenantId == command.TenantId
             && peek.Request.Status == RefundRequestStatus.Pending)
         {
-            var balance = Balances is null
+            balance = (Balances is null
                 ? new RefundBalance(0m, peek.Request.Amount)
-                : await Balances.ReadAsync(command.TenantId, peek.Request, cancellationToken);
-            remaining = balance?.RemainingAmount ?? throw new InvalidOperationException("The refundable amount of the order is unknown.");
+                : await Balances.ReadAsync(command.TenantId, peek.Request, cancellationToken))
+                ?? throw new InvalidOperationException("The refundable amount of the order is unknown.");
         }
 
         lock (_lock)
@@ -84,9 +87,10 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
                 return new RefundDecisionResult.NotFound();
             }
 
-            var current = entry.Request;
-            var required = Policy?.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind)
+            var current = WithOrderAmounts(entry.TenantId, entry.Request);
+            var required = Policy?.RequiredApprovals(command.TenantId, current)
                 ?? (current.Kind == RefundRequestKind.Clawback ? 2 : 1);
+            decimal? remaining = balance?.RemainingAfter(current.OrderReservedAmount);
             decimal? firstApprovedAmount = current.ApprovedBy.Count > 0 ? current.ApprovedAmount ?? current.Amount : null;
             var outcome = RefundDecisionRules.Decide(
                 current.Status, current.ApprovedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount,
@@ -128,6 +132,25 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
             Decisions.Enqueue((command, decided.Status));
             return new RefundDecisionResult.Decided(decided);
         }
+    }
+
+    private RefundRequestView WithOrderAmounts(string tenantId, RefundRequestView request)
+    {
+        var others = _requests.Values
+            .Where(entry => entry.TenantId == tenantId
+                && entry.Request.Id != request.Id
+                && entry.Request.OrderId == request.OrderId
+                && entry.Request.Currency == request.Currency)
+            .Select(entry => entry.Request)
+            .ToArray();
+        return request with
+        {
+            OrderExecutedAmount = Sum(others, RefundRequestStatus.Executed),
+            OrderReservedAmount = Sum(others, RefundRequestStatus.Approved),
+        };
+
+        static decimal Sum(IEnumerable<RefundRequestView> requests, RefundRequestStatus status) =>
+            requests.Where(other => other.Status == status).Sum(other => other.ApprovedAmount ?? other.Amount);
     }
 
     private async Task FailIfConfiguredAsync(CancellationToken cancellationToken)

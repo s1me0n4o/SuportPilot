@@ -32,8 +32,27 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
          LIMIT 1) AS approved_amount_so_far
         """;
 
+    // What the tenant's other requests for the same order and currency have executed and reserved, each by its approved
+    // amount (an Approved or Executed row written before migration 0010 approved the full amount). Approved covers every
+    // request that is approved but not executed yet: waiting, claimed or retrying. Failed, DeadLettered, Rejected and
+    // Pending requests count for neither.
+    private const string OrderAmountsSql = """
+        COALESCE(
+            (SELECT SUM(COALESCE(o.approved_amount, o.amount))
+             FROM refund_requests o
+             WHERE o.tenant_id = r.tenant_id AND o.order_id = r.order_id AND o.currency = r.currency AND o.id <> r.id
+               AND o.status = 'Executed'),
+            0) AS order_executed_amount,
+        COALESCE(
+            (SELECT SUM(COALESCE(o.approved_amount, o.amount))
+             FROM refund_requests o
+             WHERE o.tenant_id = r.tenant_id AND o.order_id = r.order_id AND o.currency = r.currency AND o.id <> r.id
+               AND o.status = 'Approved'),
+            0) AS order_reserved_amount
+        """;
+
     private const string ListPendingSql = $"""
-        SELECT {Columns}, {ApprovedBySql}, {ApprovedAmountSoFarSql}
+        SELECT {Columns}, {ApprovedBySql}, {ApprovedAmountSoFarSql}, {OrderAmountsSql}
         FROM refund_requests r
         WHERE tenant_id = $1 AND status = 'Pending'
         ORDER BY created_at, id
@@ -46,6 +65,12 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         FROM refund_requests
         WHERE id = $1 AND tenant_id = $2
         FOR UPDATE
+        """;
+
+    private const string SelectOrderAmountsSql = $"""
+        SELECT {OrderAmountsSql}
+        FROM refund_requests r
+        WHERE r.id = $1 AND r.tenant_id = $2
         """;
 
     // A legacy Approve row (before migration 0010) has no approved_amount: it approved the full amount. The tenant
@@ -99,6 +124,8 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
                 reader,
                 reader.GetFieldValue<string[]>(reader.GetOrdinal("approved_by")),
                 await reader.IsDBNullAsync(soFar, cancellationToken) ? null : reader.GetDecimal(soFar),
+                reader.GetDecimal(reader.GetOrdinal("order_executed_amount")),
+                reader.GetDecimal(reader.GetOrdinal("order_reserved_amount")),
                 cancellationToken));
         }
 
@@ -126,12 +153,32 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         {
             AddIdAndTenant(select, command.Id, command.TenantId);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            current = await reader.ReadAsync(cancellationToken) ? await ReadAsync(reader, [], null, cancellationToken) : null;
+            current = await reader.ReadAsync(cancellationToken) ? await ReadAsync(reader, [], null, 0m, 0m, cancellationToken) : null;
         }
 
         if (current is null)
         {
             return new RefundDecisionResult.NotFound();
+        }
+
+        // The order's other requests, read before the live balance: a request the executor finishes in between is then
+        // counted twice (reserved here, refunded in the balance), never not at all. A tenant has at most one Pending
+        // request per order (ux_refund_requests_pending_order), so no other approval of the order runs concurrently.
+        await using (var amounts = new NpgsqlCommand(SelectOrderAmountsSql, connection, transaction))
+        {
+            AddIdAndTenant(amounts, command.Id, command.TenantId);
+            await using var reader = await amounts.ExecuteReaderAsync(cancellationToken);
+            // The row is locked, so it is still there.
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                throw new InvalidOperationException("The locked refund request was not found.");
+            }
+
+            current = current with
+            {
+                OrderExecutedAmount = reader.GetDecimal(reader.GetOrdinal("order_executed_amount")),
+                OrderReservedAmount = reader.GetDecimal(reader.GetOrdinal("order_reserved_amount")),
+            };
         }
 
         var approvedBy = new List<string>();
@@ -147,8 +194,9 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
             }
         }
 
-        // The threshold applies to the proposed amount, so a partial approval never lowers the required approvers.
-        var required = _policy.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind);
+        // The threshold applies to the order's total refunded-or-requested amount, read from the stored rows above, so
+        // neither a partial approval nor splitting the order lowers the required approvers.
+        var required = _policy.RequiredApprovals(command.TenantId, current);
         var remaining = await ReadRemainingAsync(command, current, cancellationToken);
         var outcome = RefundDecisionRules.Decide(
             current.Status, approvedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount, command.Amount,
@@ -176,7 +224,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
                 IReadOnlyList<string> finalApprovers = command.Action == RefundAction.Approve ? [.. approvedBy, command.Approver] : approvedBy;
                 decided = await UpdateAsync(
                     connection, transaction, command, status, status == RefundRequestStatus.Approved ? approvedAmount : null,
-                    finalApprovers, firstApprovedAmount, cancellationToken);
+                    finalApprovers, firstApprovedAmount, current, cancellationToken);
                 break;
         }
 
@@ -203,7 +251,8 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
 
     /// <summary>
     /// What the order still has to refund, read from the live marketplace before an approval of a Pending request, while
-    /// the row is locked; null for a reject or a decided request, which do not need it. An unknown balance throws
+    /// the row is locked, less what the order's other Approved requests reserved; null for a reject or a decided request,
+    /// which do not need it. An unknown balance throws
     /// <see cref="InvalidOperationException"/>, so the approval is never written without it.
     /// </summary>
     private async Task<decimal?> ReadRemainingAsync(
@@ -216,7 +265,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
 
         var balance = await _balances.ReadAsync(command.TenantId, current, cancellationToken)
             ?? throw new InvalidOperationException("The refundable amount of the order is unknown.");
-        return balance.RemainingAmount;
+        return balance.RemainingAfter(current.OrderReservedAmount);
     }
 
     private static async Task<RefundRequestView> UpdateAsync(
@@ -227,6 +276,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         decimal? approvedAmount,
         IReadOnlyList<string> approvedBy,
         decimal? firstApprovedAmount,
+        RefundRequestView current,
         CancellationToken cancellationToken)
     {
         await using var update = new NpgsqlCommand(UpdateSql, connection, transaction);
@@ -240,7 +290,8 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         await using var reader = await update.ExecuteReaderAsync(cancellationToken);
         // The row is locked and was Pending, so the update always returns it.
         return await reader.ReadAsync(cancellationToken)
-            ? await ReadAsync(reader, approvedBy, firstApprovedAmount, cancellationToken)
+            ? await ReadAsync(
+                reader, approvedBy, firstApprovedAmount, current.OrderExecutedAmount, current.OrderReservedAmount, cancellationToken)
             : throw new InvalidOperationException("The locked Pending refund request was not updated.");
     }
 
@@ -262,10 +313,15 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
     /// Reads the current row of <paramref name="reader"/> by column name, so the column order of the query does not
     /// matter. A missing column throws <see cref="IndexOutOfRangeException"/> instead of reading another column's value.
     /// The view's approved amount is the row's <c>approved_amount</c>, or <paramref name="approvedAmountSoFar"/> (the
-    /// first approval's amount) while the row has none.
+    /// first approval's amount) while the row has none. The order amounts are read by the caller.
     /// </summary>
     internal static async Task<RefundRequestView> ReadAsync(
-        NpgsqlDataReader reader, IReadOnlyList<string> approvedBy, decimal? approvedAmountSoFar, CancellationToken cancellationToken)
+        NpgsqlDataReader reader,
+        IReadOnlyList<string> approvedBy,
+        decimal? approvedAmountSoFar,
+        decimal orderExecutedAmount,
+        decimal orderReservedAmount,
+        CancellationToken cancellationToken)
     {
         var id = reader.GetGuid(reader.GetOrdinal("id"));
         var decidedAt = reader.GetOrdinal("decided_at");
@@ -286,6 +342,8 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
             await reader.IsDBNullAsync(decidedAt, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(decidedAt),
             await reader.IsDBNullAsync(decidedBy, cancellationToken) ? null : reader.GetString(decidedBy),
             approvedBy,
-            await reader.IsDBNullAsync(approvedAmount, cancellationToken) ? approvedAmountSoFar : reader.GetDecimal(approvedAmount));
+            await reader.IsDBNullAsync(approvedAmount, cancellationToken) ? approvedAmountSoFar : reader.GetDecimal(approvedAmount),
+            orderExecutedAmount,
+            orderReservedAmount);
     }
 }

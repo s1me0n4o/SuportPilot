@@ -6,9 +6,16 @@ namespace SupportPilot.Gateway.Refunds;
 /// What the marketplace has already refunded on a request's order, read from its live state (the state the executor
 /// refunds against, never the seed). <see cref="RefundedAmount"/> is the sum already refunded over every payment of the
 /// order; <see cref="RemainingAmount"/> is what is still refundable on the request's listed payments, so it is the
-/// most an approval of the request can approve.
+/// most the marketplace would refund on the request's payments.
 /// </summary>
-public sealed record RefundBalance(decimal RefundedAmount, decimal RemainingAmount);
+public sealed record RefundBalance(decimal RefundedAmount, decimal RemainingAmount)
+{
+    /// <summary>
+    /// What an approval may still approve: <see cref="RemainingAmount"/> less <paramref name="reservedAmount"/> (the
+    /// approved amounts of the order's other requests that are not executed yet), never below zero.
+    /// </summary>
+    public decimal RemainingAfter(decimal reservedAmount) => Math.Max(0m, RemainingAmount - reservedAmount);
+}
 
 /// <summary>Reads a refund request's <see cref="RefundBalance"/>.</summary>
 public interface IRefundBalanceReader

@@ -10,6 +10,17 @@ public class MarketplaceRefundBalanceReaderTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    [Theory]
+    [InlineData(450.00, 0, 450.00)]
+    [InlineData(450.00, 300.00, 150.00)]
+    [InlineData(450.00, 450.00, 0)]
+    [InlineData(225.00, 300.00, 0)] // never below zero
+    [InlineData(0, 0, 0)]
+    public void RemainingAfter_SubtractsTheReservedAmount(decimal remaining, decimal reserved, decimal expected)
+    {
+        Assert.Equal(expected, new RefundBalance(0m, remaining).RemainingAfter(reserved));
+    }
+
     [Fact]
     public async Task Read_NoRefunds_NothingRefundedAndAllRemaining()
     {
@@ -80,7 +91,7 @@ public class MarketplaceRefundBalanceReaderTests
     private static RefundRequestView Request(
         string orderId = "ord-1001", string[]? paymentIds = null, decimal amount = 450.00m, string currency = "USD") =>
         new(Guid.CreateVersion7(), Guid.CreateVersion7(), "usr-1001", orderId, paymentIds ?? ["pay-1001"], amount, currency,
-            "reason", RefundRequestStatus.Pending, RefundRequestKind.Refund, Created, null, null, [], null);
+            "reason", RefundRequestStatus.Pending, RefundRequestKind.Refund, Created, null, null, [], null, 0m, 0m);
 
     private static Payment Payment(string id, decimal amount, decimal refunded, PaymentStatus status) =>
         new(id, "acme", "ord-9", amount, "USD", status, Created,
