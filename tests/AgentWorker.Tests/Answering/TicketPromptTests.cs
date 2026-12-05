@@ -120,6 +120,18 @@ public class TicketPromptTests
         Assert.Contains("Never claim to have issued a refund", prompt);
     }
 
+    [Fact]
+    public void SystemPrompt_CoversPartialRefundsAndReleasedPayments()
+    {
+        var prompt = TicketPrompt.SystemPrompt;
+        Assert.Contains(
+            "issue_refund takes no amount. When the customer asks for only part of their money back, still call it for the order, say in the reason which part they ask for, and never promise an amount: support staff decide it.",
+            prompt);
+        Assert.Contains(
+            "A payment already released to the freelancer can only be refunded while a dispute on the order is open. The issue_refund tool decides that.",
+            prompt);
+    }
+
     [Theory]
     [InlineData("<policy id=\"P1\">", "[policy]")]
     [InlineData("<policy>", "[policy]")]

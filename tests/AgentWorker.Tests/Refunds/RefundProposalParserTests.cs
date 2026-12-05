@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using SupportPilot.AgentWorker.Guardrails;
 using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.AgentWorker.Tests.Answering;
+using SupportPilot.Shared.Refunds;
 
 namespace SupportPilot.AgentWorker.Tests.Refunds;
 
@@ -12,7 +13,7 @@ public class RefundProposalParserTests
 
     // The McpServer's issue_refund result for acme/usr-1001 and ord-1001 (camelCase RefundProposalView).
     private const string ValidJson =
-        """{"status":"PendingApproval","orderId":"ord-1001","paymentIds":["pay-1001"],"amount":450.00,"currency":"USD","reason":"The delivered logo is unusable.\nPlease refund me.","message":"No money has moved. A human must approve this refund before it is issued."}""";
+        """{"status":"PendingApproval","kind":"refund","orderId":"ord-1001","paymentIds":["pay-1001"],"amount":450.00,"currency":"USD","reason":"The delivered logo is unusable.\nPlease refund me.","message":"No money has moved. A human must approve this refund before it is issued."}""";
 
     private static FakePromptInjectionScreen MarkerScreen() => new()
     {
@@ -32,6 +33,7 @@ public class RefundProposalParserTests
         Assert.Equal(450.00m, proposal.Amount);
         Assert.Equal("USD", proposal.Currency);
         Assert.Equal("The delivered logo is unusable.\nPlease refund me.", proposal.Reason);
+        Assert.Equal(RefundRequestKind.Refund, proposal.Kind);
         // The exact reason that gets stored is screened.
         Assert.Equal(["The delivered logo is unusable.\nPlease refund me."], screen.Texts);
     }
@@ -54,6 +56,54 @@ public class RefundProposalParserTests
         Assert.True(RefundProposalParser.TryParse(With(node => node["amount"] = 0.01m), MarkerScreen(), out var cent));
         Assert.Equal(0.01m, cent!.Amount);
         Assert.True(RefundProposalParser.TryParse(With(node => node.Remove("message")), MarkerScreen(), out _));
+    }
+
+    [Theory]
+    [InlineData("refund", RefundRequestKind.Refund)]
+    [InlineData("clawback", RefundRequestKind.Clawback)]
+    public void TryParse_Kind_MapsTheExactStrings(string kind, RefundRequestKind expected)
+    {
+        Assert.True(RefundProposalParser.TryParse(With(node => node["kind"] = kind), MarkerScreen(), out var proposal));
+
+        Assert.Equal(expected, proposal!.Kind);
+    }
+
+    [Fact]
+    public void TryParse_Kind_ClawbackProposalFromTheMcpServer()
+    {
+        // The McpServer's issue_refund result for acme/usr-1003 and ord-1008.
+        const string clawback =
+            """{"status":"PendingApproval","kind":"clawback","orderId":"ord-1008","paymentIds":["pay-1008"],"amount":250.00,"currency":"EUR","reason":"The retouched photos do not match the brief.","message":"No money has moved. This payment was already released to the freelancer, so two human approvers must approve taking it back before any refund is issued."}""";
+
+        Assert.True(RefundProposalParser.TryParse(clawback, MarkerScreen(), out var proposal));
+
+        Assert.Equal(
+            ("ord-1008", RefundRequestKind.Clawback, 250.00m, "EUR"),
+            (proposal!.OrderId, proposal.Kind, proposal.Amount, proposal.Currency));
+        Assert.Equal(["pay-1008"], proposal.PaymentIds);
+    }
+
+    public static TheoryData<string> InvalidKinds => new()
+    {
+        With(node => node.Remove("kind")),
+        With(node => node["kind"] = "Clawback"),
+        With(node => node["kind"] = "Refund"),
+        With(node => node["kind"] = "partial"),
+        With(node => node["kind"] = ""),
+        With(node => node["kind"] = " refund"),
+        With(node => node["kind"] = 1),
+        With(node => node["kind"] = 0),
+        With(node => node["kind"] = null),
+        With(node => node["kind"] = true),
+        With(node => node["kind"] = new JsonArray("refund")),
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidKinds))]
+    public void TryParse_Kind_InvalidValues_ReturnFalse(string toolText)
+    {
+        Assert.False(RefundProposalParser.TryParse(toolText, MarkerScreen(), out var proposal));
+        Assert.Null(proposal);
     }
 
     public static TheoryData<string, string> InvalidProposals => new()

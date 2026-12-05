@@ -68,7 +68,7 @@ public sealed class TestServerTools(TestServerState state)
     }
 
     public static string ProposalFor(string orderId) =>
-        $"{{\"status\":\"PendingApproval\",\"orderId\":\"{orderId}\",\"paymentIds\":[\"pay-1001\"],\"amount\":450.00,\"currency\":\"USD\",\"reason\":\"r\",\"message\":\"m\"}}";
+        $"{{\"status\":\"PendingApproval\",\"kind\":\"refund\",\"orderId\":\"{orderId}\",\"paymentIds\":[\"pay-1001\"],\"amount\":450.00,\"currency\":\"USD\",\"reason\":\"r\",\"message\":\"m\"}}";
 
     [McpServerTool(Name = "issue_refund"), Description("Proposes a refund.")]
     public string IssueRefund(string orderId, string reason)

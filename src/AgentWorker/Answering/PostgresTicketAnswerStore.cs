@@ -1,6 +1,7 @@
 using Npgsql;
 using NpgsqlTypes;
 using SupportPilot.AgentWorker.Refunds;
+using SupportPilot.Shared.Refunds;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Answering;
@@ -22,8 +23,8 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 
     // The request's tenant, ticket and requester are copied from the stored ticket row, never from the proposal.
     private const string InsertRefundRequestSql = """
-        INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at)
-        SELECT $3, t.tenant_id, t.id, t.requester_id, $4, $5, $6, $7, $8, 'Pending', $9
+        INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind)
+        SELECT $3, t.tenant_id, t.id, t.requester_id, $4, $5, $6, $7, $8, 'Pending', $9, $10
         FROM tickets t WHERE t.id = $1 AND t.tenant_id = $2
         ON CONFLICT (tenant_id, order_id) WHERE status = 'Pending' DO NOTHING
         """;
@@ -96,6 +97,11 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
             insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = refund.Currency, NpgsqlDbType = NpgsqlDbType.Text });
             insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = refund.Reason, NpgsqlDbType = NpgsqlDbType.Text });
             insert.Parameters.Add(Timestamp(answeredAt));
+            insert.Parameters.Add(new NpgsqlParameter<string>
+            {
+                TypedValue = RefundRequestKindText.ToStored(refund.Kind),
+                NpgsqlDbType = NpgsqlDbType.Text,
+            });
 
             result = await insert.ExecuteNonQueryAsync(cancellationToken) == 1
                 ? AnswerSaveResult.SavedWithRefundRequest

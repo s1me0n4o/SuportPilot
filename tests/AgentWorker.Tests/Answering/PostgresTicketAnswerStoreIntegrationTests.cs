@@ -3,6 +3,7 @@ using Npgsql;
 using SupportPilot.AgentWorker.Answering;
 using SupportPilot.AgentWorker.Refunds;
 using SupportPilot.Database;
+using SupportPilot.Shared.Refunds;
 using SupportPilot.Shared.Tickets;
 
 namespace SupportPilot.AgentWorker.Tests.Answering;
@@ -65,8 +66,9 @@ public class PostgresTicketAnswerStoreIntegrationTests
     // Untrusted model text: stored byte for byte, never interpreted.
     private const string Reason = "Logo unusable.\n'); DROP TABLE refund_requests; -- <script>alert(1)</script> \u00e9\u2713";
 
-    private static RefundProposal Proposal(string orderId = "ord-1001", string currency = "USD") =>
-        new(orderId, ["pay-1001", "pay-1002"], 450.00m, currency, Reason);
+    private static RefundProposal Proposal(
+        string orderId = "ord-1001", string currency = "USD", RefundRequestKind kind = RefundRequestKind.Refund) =>
+        new(orderId, ["pay-1001", "pay-1002"], 450.00m, currency, Reason, kind);
 
     [Fact]
     public async Task SaveAnswerAsync_WithRefund_StoresPendingRequestFromTheTicketRow()
@@ -96,6 +98,42 @@ public class PostgresTicketAnswerStoreIntegrationTests
         Assert.Equal(Reason, row.Reason);
         Assert.Equal("Pending", row.Status);
         Assert.Equal(AnsweredAt, row.CreatedAt);
+        Assert.Equal("refund", row.Kind);
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithClawback_StoresPendingRequestWithKindFromTheTicketRow()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, id, "acme", requesterId: "usr-stored-3");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(
+            id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal("ord-1008", "EUR", RefundRequestKind.Clawback), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource));
+        Assert.Equal("clawback", row.Kind);
+        Assert.Equal(("acme", id, "usr-stored-3"), (row.TenantId, row.TicketId, row.RequesterId));
+        Assert.Equal(("ord-1008", "EUR", "Pending"), (row.OrderId, row.Currency, row.Status));
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithUndefinedKind_ThrowsAndRollsBackTheAnswer()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => store.SaveAnswerAsync(
+            id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(kind: (RefundRequestKind)7), AnsweredAt, Ct));
+
+        Assert.Equal((TicketStatus.Pending, (string?)null, (DateTimeOffset?)null), await ReadAnswerAsync(schema.DataSource, id));
+        Assert.Empty(await ReadRefundRequestsAsync(schema.DataSource));
     }
 
     [Fact]
@@ -198,12 +236,13 @@ public class PostgresTicketAnswerStoreIntegrationTests
         string Currency,
         string Reason,
         string Status,
-        DateTimeOffset CreatedAt);
+        DateTimeOffset CreatedAt,
+        string Kind);
 
     private static async Task<List<RefundRequestRow>> ReadRefundRequestsAsync(NpgsqlDataSource dataSource)
     {
         await using var command = dataSource.CreateCommand("""
-            SELECT id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at
+            SELECT id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind
             FROM refund_requests ORDER BY created_at, id
             """);
         await using var reader = await command.ExecuteReaderAsync(Ct);
@@ -221,7 +260,8 @@ public class PostgresTicketAnswerStoreIntegrationTests
                 reader.GetString(7),
                 reader.GetString(8),
                 reader.GetString(9),
-                reader.GetFieldValue<DateTimeOffset>(10)));
+                reader.GetFieldValue<DateTimeOffset>(10),
+                reader.GetString(11)));
         }
 
         return rows;
