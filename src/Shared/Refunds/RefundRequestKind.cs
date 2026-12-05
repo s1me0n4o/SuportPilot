@@ -41,4 +41,22 @@ public static class RefundRequestKindText
         Clawback => RefundRequestKind.Clawback,
         _ => throw new FormatException("The stored refund request kind is not a known RefundRequestKind."),
     };
+
+    /// <summary>
+    /// Parses the stored kind of the refund request <paramref name="requestId"/>, like <see cref="Parse(string)"/>. An
+    /// unknown kind still throws, and the message names the request id (never the stored text) so the corrupt row is
+    /// quick to find.
+    /// </summary>
+    public static RefundRequestKind Parse(string value, Guid requestId)
+    {
+        try
+        {
+            return Parse(value);
+        }
+        catch (FormatException exception)
+        {
+            throw new FormatException(
+                $"The stored kind of refund request {requestId} is not a known RefundRequestKind.", exception);
+        }
+    }
 }

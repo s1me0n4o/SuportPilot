@@ -148,6 +148,18 @@ public class RefundRequestStoreIntegrationTests
             () => InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), kind: "partial"));
         Assert.Equal("refund_requests_kind_check", refused.ConstraintName);
         Assert.Empty(await Store(schema.DataSource).ListPendingAsync("acme", 100, Ct));
+
+        // Should a corrupt row get in anyway (here: the check dropped in this temporary schema), the list still fails
+        // closed, and the error names the row so it is quick to find.
+        await using (var drop = schema.DataSource.CreateCommand("ALTER TABLE refund_requests DROP CONSTRAINT refund_requests_kind_check"))
+        {
+            await drop.ExecuteNonQueryAsync(Ct);
+        }
+
+        var corrupt = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), kind: "partial");
+        var failed = await Assert.ThrowsAsync<FormatException>(() => Store(schema.DataSource).ListPendingAsync("acme", 100, Ct));
+        Assert.Contains(corrupt.ToString(), failed.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("partial", failed.Message, StringComparison.Ordinal);
     }
 
     [Fact]

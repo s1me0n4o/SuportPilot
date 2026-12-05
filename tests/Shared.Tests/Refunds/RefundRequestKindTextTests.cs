@@ -48,4 +48,34 @@ public class RefundRequestKindTextTests
     {
         Assert.Throws<FormatException>(() => RefundRequestKindText.Parse(null!));
     }
+
+    [Theory]
+    [InlineData(RefundRequestKind.Refund, "refund")]
+    [InlineData(RefundRequestKind.Clawback, "clawback")]
+    public void ParseWithRequestId_KnownValue_Parses(RefundRequestKind kind, string stored)
+    {
+        Assert.Equal(kind, RefundRequestKindText.Parse(stored, Guid.NewGuid()));
+    }
+
+    [Theory]
+    [InlineData("partial")]
+    [InlineData("Clawback")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void ParseWithRequestId_UnknownValue_ThrowsNamingTheRequestId(string? value)
+    {
+        var requestId = Guid.Parse("6f1c2d3e-4b5a-4c6d-8e7f-90a1b2c3d4e5");
+
+        var exception = Assert.Throws<FormatException>(() => RefundRequestKindText.Parse(value!, requestId));
+
+        Assert.Equal(
+            "The stored kind of refund request 6f1c2d3e-4b5a-4c6d-8e7f-90a1b2c3d4e5 is not a known RefundRequestKind.",
+            exception.Message);
+        Assert.IsType<FormatException>(exception.InnerException);
+        if (!string.IsNullOrEmpty(value))
+        {
+            // The stored text is not echoed: only the id points at the row.
+            Assert.DoesNotContain(value, exception.Message, StringComparison.Ordinal);
+        }
+    }
 }

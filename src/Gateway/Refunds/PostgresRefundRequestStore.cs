@@ -205,7 +205,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         reader.GetString(6),
         reader.GetString(7),
         RefundRequestStatusText.Parse(reader.GetString(8)),
-        RefundRequestKindText.Parse(reader.GetString(12)),
+        RefundRequestKindText.Parse(reader.GetString(12), reader.GetGuid(0)),
         reader.GetFieldValue<DateTimeOffset>(9),
         await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(10),
         await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),

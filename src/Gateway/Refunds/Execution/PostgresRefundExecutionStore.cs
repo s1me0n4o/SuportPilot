@@ -210,7 +210,7 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
             reader.GetFieldValue<string[]>(3),
             reader.GetDecimal(4),
             reader.GetString(5),
-            RefundRequestKindText.Parse(reader.GetString(9)));
+            RefundRequestKindText.Parse(reader.GetString(9), id));
         return new LockedRequest(
             refund,
             RefundRequestStatusText.Parse(reader.GetString(6)),
