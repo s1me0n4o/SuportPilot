@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -98,6 +98,23 @@ public class PostgresMigrationRunnerIntegrationTests
         await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[9].Sql);
         Assert.True(await ColumnExistsAsync(schema.DataSource, "approved_amount", "refund_requests"));
         Assert.True(await ColumnExistsAsync(schema.DataSource, "approved_amount", "refund_decisions"));
+
+        // And the order index migration's: the index is kept, not created twice.
+        Assert.True(await ExistsAsync(schema.DataSource, "ix_refund_requests_tenant_order_status"));
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[10].Sql);
+        Assert.True(await ExistsAsync(schema.DataSource, "ix_refund_requests_tenant_order_status"));
+        Assert.Equal(
+            "CREATE INDEX ix_refund_requests_tenant_order_status ON refund_requests USING btree (tenant_id, order_id, status)",
+            await IndexDefinitionAsync(schema.DataSource, "ix_refund_requests_tenant_order_status"));
+    }
+
+    // The index's definition without its schema, from the test's schema only.
+    private static async Task<string?> IndexDefinitionAsync(NpgsqlDataSource dataSource, string index)
+    {
+        await using var command = dataSource.CreateCommand(
+            "SELECT replace(indexdef, schemaname || '.', '') FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = index });
+        return (string?)await command.ExecuteScalarAsync(Ct);
     }
 
     [Fact]
@@ -123,7 +140,7 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([10], applied.Select(migration => migration.Version));
+        Assert.Equal([10, 11], applied.Select(migration => migration.Version));
         foreach (var (status, id) in byStatus)
         {
             await using var read = schema.DataSource.CreateCommand($"SELECT approved_amount FROM refund_requests WHERE id = '{id}'");
@@ -280,9 +297,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -332,8 +349,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 

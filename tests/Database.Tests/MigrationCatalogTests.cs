@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -292,6 +292,21 @@ public class MigrationCatalogTests
         // refund_decisions is append-only: never updated.
         Assert.DoesNotContain("UPDATE refund_decisions", tenth.Sql);
         Assert.DoesNotContain("public.", tenth.Sql);
+    }
+
+    [Fact]
+    public void Embedded_EleventhMigrationIndexesRefundRequestsByOrder()
+    {
+        var eleventh = MigrationCatalog.Embedded[10];
+
+        Assert.Equal(11, eleventh.Version);
+        Assert.Equal("index_refund_requests_order", eleventh.Name);
+        Assert.Contains(
+            "CREATE INDEX IF NOT EXISTS ix_refund_requests_tenant_order_status ON refund_requests (tenant_id, order_id, status)",
+            eleventh.Sql);
+        // Migrations run in a transaction, where CREATE INDEX CONCURRENTLY is not allowed.
+        Assert.DoesNotContain("CONCURRENTLY", eleventh.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("public.", eleventh.Sql);
     }
 
     [Fact]
