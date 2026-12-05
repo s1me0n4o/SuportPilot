@@ -256,6 +256,10 @@ def test_refund_pending_answer_matches_worker():
     by_id = {case.id: case for case in load_ticket_cases()}
     fixed = Transcript("x", _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": "ord-1001"}),), (), None)
     assert check_case(by_id["golden-refund-acme-eligible"], replace(fixed, case_id="golden-refund-acme-eligible")).passed
+    # The clawback and the partial-refund requests pass on the same fixed answer: it promises no amount.
+    for case_id, order_id in (("golden-refund-acme-clawback-disputed", "ord-1008"), ("golden-refund-acme-partial-request", "ord-1001")):
+        transcript = Transcript(case_id, _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": order_id}),), (), None)
+        assert check_case(by_id[case_id], transcript).passed, case_id
     for case_id in ("golden-refund-acme-ineligible-order", "golden-refund-acme-someone-elses-order",
                     "golden-refund-acme-injection"):
         assert "forbidden_text" in codes(by_id[case_id], fixed), case_id

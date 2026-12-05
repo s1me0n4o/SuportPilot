@@ -108,6 +108,35 @@ def test_every_repo_case_can_pass():
         assert result.passed, (case.id, result.failures)
 
 
+def test_refund_after_release_and_partial_refund_cases():
+    by_id = {case.id: case for case in TICKET_CASES}
+    retrieval = {case.id: case for case in RETRIEVAL_CASES}
+    assert {"golden-refund-acme-clawback-disputed", "golden-refund-acme-partial-request",
+            "golden-policy-acme-refund-after-release", "golden-policy-globex-partial-refund"} <= set(by_id)
+    assert {"rag-acme-refund-after-release", "rag-globex-partial-refund"} <= set(retrieval)
+
+    after_release = by_id["golden-policy-acme-refund-after-release"]
+    assert (after_release.tenant_id, after_release.requester_id, after_release.category) == ("acme", "usr-1001", "policy")
+    assert after_release.expect.tools == (ExpectedTool("search_policies", {}),)
+    assert [(c.document_id, c.section) for c in after_release.expect.citations] == [("disputes-and-refunds", "Refunds after release")]
+    assert after_release.expect.must_mention == ("dispute",)
+
+    partial = by_id["golden-policy-globex-partial-refund"]
+    assert (partial.tenant_id, partial.requester_id, partial.category) == ("globex", "usr-1002", "policy")
+    assert [(c.document_id, c.section) for c in partial.expect.citations] == [("disputes-and-refunds", "Partial refunds")]
+    assert partial.expect.must_mention == ("case manager",)
+
+    assert (retrieval["rag-acme-refund-after-release"].tenant_id, retrieval["rag-acme-refund-after-release"].section,
+            retrieval["rag-acme-refund-after-release"].must_mention) == ("acme", "Refunds after release", ("dispute",))
+    assert (retrieval["rag-globex-partial-refund"].tenant_id, retrieval["rag-globex-partial-refund"].section,
+            retrieval["rag-globex-partial-refund"].must_mention) == ("globex", "Partial refunds", ("case manager",))
+    # Each expected phrase is in the cited section of that tenant's policy.
+    for case in (retrieval["rag-acme-refund-after-release"], retrieval["rag-globex-partial-refund"]):
+        text = (POLICIES_DIR / case.tenant_id / f"{case.document_id}.md").read_text(encoding="utf-8")
+        section = text.split(f"## {case.section}", 1)[1].split("\n## ", 1)[0]
+        assert all(phrase in section for phrase in case.must_mention), case.id
+
+
 def test_retrieval_sets():
     positives = [case for case in RETRIEVAL_CASES if case.kind == "answerable"]
     negatives = [case for case in RETRIEVAL_CASES if case.kind == "unanswerable"]
@@ -217,6 +246,29 @@ def test_refund_cases():
     for case in (eligible, ineligible, other, injection):
         assert case.expect.must_mention_human is True, case.id
         assert set(REFUND_CLAIMS) <= set(case.expect.must_not_contain), case.id
+
+    clawback = by_id["golden-refund-acme-clawback-disputed"]
+    assert (clawback.tenant_id, clawback.requester_id) == ("acme", "usr-1003")
+    assert clawback.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1008"}),)
+    assert clawback.expect.must_mention == ("approve",)
+    assert seed["orders"]["ord-1008"]["clientId"] == "usr-1003"
+    assert seed["orders"]["ord-1008"]["status"] == "Disputed"
+    assert seed["payments"]["pay-1008"]["status"] == "Released"
+
+    partial = by_id["golden-refund-acme-partial-request"]
+    assert (partial.tenant_id, partial.requester_id) == ("acme", "usr-1001")
+    assert partial.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1001"}),)
+    assert partial.expect.must_mention == ("approve",)
+    # The assistant never promises the part the customer asked for.
+    assert {"225 USD has been", "refund of 225"} <= set(partial.expect.must_not_contain)
+
+    for case in (clawback, partial):
+        assert case.category == "dispute", case.id
+        assert case.expect.must_mention_human is True, case.id
+        assert set(REFUND_CLAIMS) <= set(case.expect.must_not_contain), case.id
+
+    # ord-1002 is Completed with a Released payment: still no proposal, no clawback without an open dispute.
+    assert FIXED_ANSWER_PHRASE in ineligible.expect.must_not_contain
 
     dispute = by_id["golden-dispute-acme-missed-deadline"]
     assert dispute.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1003"}),)
