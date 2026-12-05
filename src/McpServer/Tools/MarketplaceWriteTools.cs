@@ -12,7 +12,10 @@ namespace SupportPilot.McpServer.Tools;
 /// The write tools over the marketplace backend. They never move money or change a record: <c>issue_refund</c>
 /// checks that the requester may ask for a refund on the order and returns a proposal for a human to approve. The
 /// tenant and the requester come only from the injected <see cref="TicketContext"/>; the model passes the order id
-/// and a reason, never an amount, a payment id, a tenant or a requester.
+/// and a reason, never an amount, a payment id, a tenant or a requester. The kind of the proposal (<c>refund</c> of held
+/// funds, or <c>clawback</c> of payments already released to the freelancer) is decided here from the live records,
+/// never by the model: held funds are preferred, and a clawback is proposed only for a disputed order that has no held
+/// payment but has released ones.
 /// </summary>
 [McpServerToolType]
 public sealed partial class MarketplaceWriteTools
@@ -31,9 +34,12 @@ public sealed partial class MarketplaceWriteTools
 
     public const string PendingApprovalStatus = "PendingApproval";
     public const string ProposalMessage = "No money has moved. A human must approve this refund before it is issued.";
+    public const string ClawbackProposalMessage =
+        "No money has moved. This payment was already released to the freelancer, so two human approvers must approve " +
+        "taking it back before any refund is issued.";
 
-    private static readonly OrderStatus[] RefundableOrderStatuses = [OrderStatus.InProgress, OrderStatus.Delivered, OrderStatus.Disputed];
-    private static readonly PaymentStatus[] RefundablePaymentStatuses = [PaymentStatus.Pending, PaymentStatus.OnHold];
+    public const string RefundKind = "refund";
+    public const string ClawbackKind = "clawback";
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -56,7 +62,9 @@ public sealed partial class MarketplaceWriteTools
         "Asks a human to approve a refund to the customer for one of their orders. This tool does not move money: " +
         "it returns a refund proposal for the order's paid amount that the platform still holds (pending or on-hold " +
         "payments), and a human must approve it before any refund is issued. Only the client of the order can ask; " +
-        "the amount is always computed from the order, never chosen. " +
+        "the amount is always computed from the order, never chosen. When the payment was already released to the " +
+        "freelancer, a refund can only be proposed while a dispute on the order is open, and it then needs two " +
+        "approvers. " +
         "Returns 'Order not found.' when the order does not exist or the customer is not a party to it.")]
     public async Task<CallToolResult> IssueRefundAsync(
         [Description("The order id, for example ord-1001.")] string orderId,
@@ -80,7 +88,8 @@ public sealed partial class MarketplaceWriteTools
         try
         {
             order = await _reader.GetOrderAsync(_context.TenantId, orderId, cancellationToken);
-            if (order is not null && IsClient(order) && RefundableOrderStatuses.Contains(order.Status))
+            // RefundEligibility.OrderStatuses covers Disputed, so this read also serves a clawback.
+            if (order is not null && IsClient(order) && RefundEligibility.OrderStatuses.Contains(order.Status))
             {
                 payments = await _reader.GetOrderPaymentsAsync(_context.TenantId, order.Id, cancellationToken);
             }
@@ -101,25 +110,36 @@ public sealed partial class MarketplaceWriteTools
             return Outcome("not_client", NotClientMessage);
         }
 
-        var eligible = payments.Where(payment => RefundablePaymentStatuses.Contains(payment.Status)).ToArray();
-        if (!RefundableOrderStatuses.Contains(order.Status)
-            || eligible.Length == 0
+        // Held funds first: a clawback is proposed only when a disputed order has no held payment left.
+        var kind = RefundKind;
+        var eligible = RefundEligibility.OrderStatuses.Contains(order.Status)
+            ? payments.Where(payment => RefundEligibility.PaymentStatuses.Contains(payment.Status)).ToArray()
+            : [];
+        if (eligible.Length == 0 && RefundEligibility.ClawbackOrderStatuses.Contains(order.Status))
+        {
+            kind = ClawbackKind;
+            eligible = payments.Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status)).ToArray();
+        }
+
+        if (eligible.Length == 0
             || eligible.Any(payment => !string.Equals(payment.Currency, order.Currency, StringComparison.Ordinal)))
         {
             return Outcome("not_refundable", NotRefundableMessage);
         }
 
+        var isClawback = kind == ClawbackKind;
         // The reader returns payments oldest first; keep that order.
         var proposal = new RefundProposalView(
             PendingApprovalStatus,
+            kind,
             order.Id,
             eligible.Select(payment => payment.Id).ToArray(),
             eligible.Sum(payment => payment.Amount),
             order.Currency,
             reason.Trim(),
-            ProposalMessage);
+            isClawback ? ClawbackProposalMessage : ProposalMessage);
 
-        LogOutcome(_logger, IssueRefundName, "proposed", _context.TenantId);
+        LogOutcome(_logger, IssueRefundName, isClawback ? "proposed_clawback" : "proposed", _context.TenantId);
         return new CallToolResult
         {
             Content = [new TextContentBlock { Text = JsonSerializer.Serialize(proposal, JsonOptions) }],

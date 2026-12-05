@@ -22,6 +22,9 @@ internal sealed class FakeMarketplaceReader : IMarketplaceReader
 
     public Exception? ThrowOnCall { get; set; }
 
+    /// <summary>When set, <see cref="ThrowOnCall"/> is thrown only by the reader method of this name.</summary>
+    public string? ThrowOnlyOn { get; set; }
+
     public Task<MarketplaceUser?> GetUserAsync(string tenantId, string userId, CancellationToken cancellationToken) =>
         Run(nameof(GetUserAsync), cancellationToken, () => _inner.GetUserAsync(tenantId, userId, cancellationToken));
 
@@ -42,7 +45,7 @@ internal sealed class FakeMarketplaceReader : IMarketplaceReader
         Calls.Enqueue(method);
         cancellationToken.ThrowIfCancellationRequested();
         await Task.Yield();
-        if (ThrowOnCall is not null)
+        if (ThrowOnCall is not null && (ThrowOnlyOn is null || ThrowOnlyOn == method))
         {
             throw ThrowOnCall;
         }

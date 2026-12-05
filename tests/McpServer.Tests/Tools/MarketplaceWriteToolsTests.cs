@@ -60,9 +60,10 @@ public class MarketplaceWriteToolsTests
 
         var json = Json(result);
         Assert.Equal(
-            ["status", "orderId", "paymentIds", "amount", "currency", "reason", "message"],
+            ["status", "kind", "orderId", "paymentIds", "amount", "currency", "reason", "message"],
             json.EnumerateObject().Select(property => property.Name));
         Assert.Equal("PendingApproval", json.GetProperty("status").GetString());
+        Assert.Equal("refund", json.GetProperty("kind").GetString());
         Assert.Equal("ord-1001", json.GetProperty("orderId").GetString());
         Assert.Equal(["pay-1001"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
         Assert.Equal(450.00m, json.GetProperty("amount").GetDecimal());
@@ -76,9 +77,159 @@ public class MarketplaceWriteToolsTests
         Assert.Contains("issue_refund", entry.Message);
         Assert.Contains("acme", entry.Message);
         Assert.Contains("proposed", entry.Message);
+        Assert.DoesNotContain("proposed_clawback", entry.Message);
         Assert.DoesNotContain("ord-1001", entry.Message);
         Assert.DoesNotContain("450", entry.Message);
         Assert.DoesNotContain("logo", entry.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task IssueRefund_DisputedOrderWithOnlyReleasedPayments_ProposesClawback()
+    {
+        // Seed acme ord-1008: Disputed (dsp-1003 open), client usr-1003, pay-1008 Released, 250.00 EUR.
+        var (tools, reader, logger) = Create(requesterId: "usr-1003");
+
+        var result = await tools.IssueRefundAsync("ord-1008", Reason, Ct);
+
+        var json = Json(result);
+        Assert.Equal(
+            ["status", "kind", "orderId", "paymentIds", "amount", "currency", "reason", "message"],
+            json.EnumerateObject().Select(property => property.Name));
+        Assert.Equal("PendingApproval", json.GetProperty("status").GetString());
+        Assert.Equal("clawback", json.GetProperty("kind").GetString());
+        Assert.Equal("ord-1008", json.GetProperty("orderId").GetString());
+        Assert.Equal(["pay-1008"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(250.00m, json.GetProperty("amount").GetDecimal());
+        Assert.Equal("EUR", json.GetProperty("currency").GetString());
+        Assert.Equal(Reason, json.GetProperty("reason").GetString());
+        Assert.Equal(MarketplaceWriteTools.ClawbackProposalMessage, json.GetProperty("message").GetString());
+        Assert.Equal(
+            "No money has moved. This payment was already released to the freelancer, so two human approvers must approve taking it back before any refund is issued.",
+            MarketplaceWriteTools.ClawbackProposalMessage);
+
+        Assert.Equal([nameof(reader.GetOrderAsync), nameof(reader.GetOrderPaymentsAsync)], reader.Calls);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("proposed_clawback", entry.Message);
+        Assert.Contains("acme", entry.Message);
+        Assert.DoesNotContain("ord-1008", entry.Message);
+        Assert.DoesNotContain("250", entry.Message);
+        Assert.DoesNotContain("logo", entry.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackListsReleasedPaymentsOldestFirst()
+    {
+        var (tools, _, _) = CreateStub(
+            StubOrder(OrderStatus.Disputed),
+            StubPayment("pay-c", 25.50m, PaymentStatus.Released, 30),
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10),
+            StubPayment("pay-b", 10m, PaymentStatus.Refunded, 20));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("clawback", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-a", "pay-c"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(125.50m, json.GetProperty("amount").GetDecimal());
+    }
+
+    [Fact]
+    public async Task IssueRefund_HeldPaymentsPreferredOverReleased()
+    {
+        // A Disputed order with both a held and a released payment: only the held one is proposed, as a refund.
+        var (tools, _, logger) = CreateStub(
+            StubOrder(OrderStatus.Disputed),
+            StubPayment("pay-released", 200m, PaymentStatus.Released, 10),
+            StubPayment("pay-held", 80m, PaymentStatus.OnHold, 20));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("refund", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-held"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        Assert.Equal(80m, json.GetProperty("amount").GetDecimal());
+        Assert.Equal(MarketplaceWriteTools.ProposalMessage, json.GetProperty("message").GetString());
+        Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("proposed_clawback"));
+    }
+
+    [Fact]
+    public async Task IssueRefund_CompletedOrderReleasedPayment_NotRefundable()
+    {
+        // Seed acme ord-1002: Completed, pay-1002 Released. No open dispute, so no clawback.
+        var (tools, _, logger) = Create();
+
+        var result = await tools.IssueRefundAsync("ord-1002", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+        Assert.Contains(logger.Entries, entry => entry.Message.Contains("not_refundable"));
+    }
+
+    [Theory]
+    [InlineData(OrderStatus.InProgress)]
+    [InlineData(OrderStatus.Delivered)]
+    public async Task IssueRefund_ReleasedPaymentWithoutDispute_NotRefundable(OrderStatus status)
+    {
+        var (tools, _, _) = CreateStub(StubOrder(status), StubPayment("pay-a", 100m, PaymentStatus.Released, 10));
+
+        AssertError(await tools.IssueRefundAsync("ord-stub", Reason, Ct), MarketplaceWriteTools.NotRefundableMessage);
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackFreelancer_IsRejected()
+    {
+        // usr-2001 is the freelancer of acme ord-1008.
+        var (tools, reader, logger) = Create(requesterId: "usr-2001");
+
+        var result = await tools.IssueRefundAsync("ord-1008", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.NotClientMessage);
+        Assert.DoesNotContain(nameof(reader.GetOrderPaymentsAsync), reader.Calls);
+        Assert.Contains(logger.Entries, entry => entry.Message.Contains("not_client"));
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackOfAnotherClientsOrder_IsNotFound()
+    {
+        // usr-1001 is no party to ord-1008.
+        var (tools, _, _) = Create(requesterId: "usr-1001");
+
+        AssertError(await tools.IssueRefundAsync("ord-1008", Reason, Ct), MarketplaceWriteTools.OrderNotFoundMessage);
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackMixedCurrency_NotRefundable()
+    {
+        var (tools, _, logger) = CreateStub(
+            StubOrder(OrderStatus.Disputed, "USD"),
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10),
+            StubPayment("pay-b", 100m, PaymentStatus.Released, 20, "EUR"));
+
+        var result = await tools.IssueRefundAsync("ord-stub", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+        Assert.Contains(logger.Entries, entry => entry.Message.Contains("not_refundable"));
+    }
+
+    [Fact]
+    public async Task IssueRefund_ClawbackPaymentsReadFails_ReturnsBackendError()
+    {
+        var (tools, reader, logger) = Create(requesterId: "usr-1003");
+        reader.ThrowOnCall = new InvalidOperationException("db secret detail");
+        reader.ThrowOnlyOn = nameof(reader.GetOrderPaymentsAsync);
+
+        var result = await tools.IssueRefundAsync("ord-1008", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.BackendErrorMessage);
+        Assert.DoesNotContain("db secret detail", ToolResultText.Of(result));
+        Assert.Equal([nameof(reader.GetOrderAsync), nameof(reader.GetOrderPaymentsAsync)], reader.Calls);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("backend_error", entry.Message);
+        Assert.DoesNotContain("ord-1008", entry.Message);
+    }
+
+    [Fact]
+    public void RefundKinds_AreTheFixedStrings()
+    {
+        Assert.Equal("refund", MarketplaceWriteTools.RefundKind);
+        Assert.Equal("clawback", MarketplaceWriteTools.ClawbackKind);
     }
 
     [Fact]
