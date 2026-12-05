@@ -10,6 +10,8 @@ namespace SupportPilot.Gateway.Refunds;
 /// </summary>
 public sealed class PostgresRefundRequestStore : IRefundRequestStore
 {
+    // Every row is read by column name (ReadAsync), never by position, so adding or reordering a column here cannot
+    // shift another column's value.
     private const string Columns =
         "id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by, kind";
 
@@ -18,7 +20,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
             (SELECT array_agg(d.approver ORDER BY d.decided_at, d.id)
              FROM refund_decisions d
              WHERE d.refund_request_id = r.id AND d.action = 'Approve'),
-            ARRAY[]::text[])
+            ARRAY[]::text[]) AS approved_by
         """;
 
     private const string ListPendingSql = $"""
@@ -78,7 +80,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            requests.Add(await ReadAsync(reader, reader.GetFieldValue<string[]>(13), cancellationToken));
+            requests.Add(await ReadAsync(reader, reader.GetFieldValue<string[]>(reader.GetOrdinal("approved_by")), cancellationToken));
         }
 
         return requests;
@@ -119,7 +121,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
             await using var reader = await approvers.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                approvedBy.Add(reader.GetString(0));
+                approvedBy.Add(reader.GetString(reader.GetOrdinal("approver")));
             }
         }
 
@@ -194,20 +196,30 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
     private static NpgsqlParameter<DateTimeOffset> Timestamp(DateTimeOffset value) =>
         new() { TypedValue = value.ToUniversalTime(), NpgsqlDbType = NpgsqlDbType.TimestampTz };
 
-    private static async Task<RefundRequestView> ReadAsync(
-        NpgsqlDataReader reader, IReadOnlyList<string> approvedBy, CancellationToken cancellationToken) => new(
-        reader.GetGuid(0),
-        reader.GetGuid(1),
-        reader.GetString(2),
-        reader.GetString(3),
-        reader.GetFieldValue<string[]>(4),
-        reader.GetDecimal(5),
-        reader.GetString(6),
-        reader.GetString(7),
-        RefundRequestStatusText.Parse(reader.GetString(8)),
-        RefundRequestKindText.Parse(reader.GetString(12), reader.GetGuid(0)),
-        reader.GetFieldValue<DateTimeOffset>(9),
-        await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(10),
-        await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),
-        approvedBy);
+    /// <summary>
+    /// Reads the current row of <paramref name="reader"/> by column name, so the column order of the query does not
+    /// matter. A missing column throws <see cref="IndexOutOfRangeException"/> instead of reading another column's value.
+    /// </summary>
+    internal static async Task<RefundRequestView> ReadAsync(
+        NpgsqlDataReader reader, IReadOnlyList<string> approvedBy, CancellationToken cancellationToken)
+    {
+        var id = reader.GetGuid(reader.GetOrdinal("id"));
+        var decidedAt = reader.GetOrdinal("decided_at");
+        var decidedBy = reader.GetOrdinal("decided_by");
+        return new RefundRequestView(
+            id,
+            reader.GetGuid(reader.GetOrdinal("ticket_id")),
+            reader.GetString(reader.GetOrdinal("requester_id")),
+            reader.GetString(reader.GetOrdinal("order_id")),
+            reader.GetFieldValue<string[]>(reader.GetOrdinal("payment_ids")),
+            reader.GetDecimal(reader.GetOrdinal("amount")),
+            reader.GetString(reader.GetOrdinal("currency")),
+            reader.GetString(reader.GetOrdinal("reason")),
+            RefundRequestStatusText.Parse(reader.GetString(reader.GetOrdinal("status"))),
+            RefundRequestKindText.Parse(reader.GetString(reader.GetOrdinal("kind")), id),
+            reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("created_at")),
+            await reader.IsDBNullAsync(decidedAt, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(decidedAt),
+            await reader.IsDBNullAsync(decidedBy, cancellationToken) ? null : reader.GetString(decidedBy),
+            approvedBy);
+    }
 }

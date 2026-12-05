@@ -163,6 +163,59 @@ public class RefundRequestStoreIntegrationTests
     }
 
     [Fact]
+    public async Task Read_ByColumnName_WhateverTheColumnOrder()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var createdAt = Utc();
+        var decidedAt = createdAt.AddMinutes(5);
+        var id = await InsertAsync(
+            schema.DataSource, "acme", ticket, "ord-1", "Approved", createdAt, 250.00m, "EUR", decidedAt, "jane", kind: "clawback");
+
+        // The columns reversed, with an extra column first: a positional read would take every value from the wrong column.
+        await using (var command = schema.DataSource.CreateCommand("""
+            SELECT 'extra' AS extra, kind, decided_by, decided_at, created_at, status, reason, currency, amount, payment_ids,
+                order_id, requester_id, ticket_id, id
+            FROM refund_requests WHERE id = $1
+            """))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            var view = await PostgresRefundRequestStore.ReadAsync(reader, ["jane"], Ct);
+
+            Assert.Equal(id, view.Id);
+            Assert.Equal(ticket, view.TicketId);
+            Assert.Equal("usr-1001", view.RequesterId);
+            Assert.Equal("ord-1", view.OrderId);
+            Assert.Equal(["pay-1", "pay-2"], view.PaymentIds);
+            Assert.Equal(250.00m, view.Amount);
+            Assert.Equal("EUR", view.Currency);
+            Assert.Equal("Wrong logo ✓", view.Reason);
+            Assert.Equal(RefundRequestStatus.Approved, view.Status);
+            Assert.Equal(RefundRequestKind.Clawback, view.Kind);
+            Assert.Equal(createdAt, view.CreatedAt);
+            Assert.Equal(decidedAt, view.DecidedAt);
+            Assert.Equal("jane", view.DecidedBy);
+            Assert.Equal(["jane"], view.ApprovedBy);
+        }
+
+        // A column missing from the query fails loudly instead of reading another column's value.
+        await using (var command = schema.DataSource.CreateCommand(
+            "SELECT id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by FROM refund_requests WHERE id = $1"))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            await Assert.ThrowsAsync<IndexOutOfRangeException>(() => PostgresRefundRequestStore.ReadAsync(reader, [], Ct));
+        }
+    }
+
+    [Fact]
     public async Task ListPending_IncludesApproversInOrder()
     {
         SkipUnlessOptedIn();

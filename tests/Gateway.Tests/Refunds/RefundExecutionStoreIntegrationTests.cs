@@ -384,6 +384,51 @@ public class RefundExecutionStoreIntegrationTests
     }
 
     [Fact]
+    public async Task ReadLocked_ByColumnName_WhateverTheColumnOrder()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var nextAttemptAt = Utc().AddMinutes(10);
+        var id = await InsertAsync(
+            schema.DataSource, "acme", ticket, "Approved", Utc(), attemptCount: 2, lastAttemptAt: Utc(), nextAttemptAt: nextAttemptAt,
+            kind: "clawback");
+
+        // The columns reversed, with an extra column first: a positional read would take every value from the wrong column.
+        await using (var command = schema.DataSource.CreateCommand("""
+            SELECT 'extra' AS extra, kind, next_attempt_at, attempt_count, status, currency, amount, payment_ids, order_id,
+                requester_id, ticket_id
+            FROM refund_requests WHERE id = $1
+            """))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            var locked = await PostgresRefundExecutionStore.ReadLockedAsync(reader, id, "acme", Ct);
+
+            var refund = locked.Refund;
+            Assert.Equal(
+                (id, "acme", ticket, "usr-1001", "ord-1001", 450.00m, "USD", RefundRequestKind.Clawback),
+                (refund.Id, refund.TenantId, refund.TicketId, refund.RequesterId, refund.OrderId, refund.Amount, refund.Currency, refund.Kind));
+            Assert.Equal(["pay-1", "pay-2"], refund.PaymentIds);
+            Assert.Equal((RefundRequestStatus.Approved, 2, (DateTimeOffset?)nextAttemptAt), (locked.Status, locked.AttemptCount, locked.NextAttemptAt));
+        }
+
+        // A column missing from the query fails loudly instead of reading another column's value.
+        await using (var command = schema.DataSource.CreateCommand(
+            "SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at FROM refund_requests WHERE id = $1"))
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+
+            await Assert.ThrowsAsync<IndexOutOfRangeException>(() => PostgresRefundExecutionStore.ReadLockedAsync(reader, id, "acme", Ct));
+        }
+    }
+
+    [Fact]
     public async Task Execute_Failed_RecordsFailureReasonAndAuditRow()
     {
         SkipUnlessOptedIn();

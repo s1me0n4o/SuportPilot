@@ -26,7 +26,8 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         LIMIT $2
         """;
 
-    // SKIP LOCKED: a row another executor holds is skipped rather than waited for.
+    // SKIP LOCKED: a row another executor holds is skipped rather than waited for. The row is read by column name
+    // (ReadLockedAsync), so adding or reordering a column here cannot shift another column's value.
     private const string SelectForUpdateSql = """
         SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at, kind
         FROM refund_requests
@@ -77,7 +78,7 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            keys.Add(new ApprovedRefundKey(reader.GetGuid(0), reader.GetString(1)));
+            keys.Add(new ApprovedRefundKey(reader.GetGuid(reader.GetOrdinal("id")), reader.GetString(reader.GetOrdinal("tenant_id"))));
         }
 
         return keys;
@@ -196,26 +197,32 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
         await using var select = new NpgsqlCommand(SelectForUpdateSql, connection, transaction);
         AddIdAndTenant(select, id, tenantId);
         await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-        {
-            return null;
-        }
+        return await reader.ReadAsync(cancellationToken) ? await ReadLockedAsync(reader, id, tenantId, cancellationToken) : null;
+    }
 
+    /// <summary>
+    /// Reads the current row of <paramref name="reader"/> by column name, so the column order of the query does not
+    /// matter. A missing column throws <see cref="IndexOutOfRangeException"/> instead of reading another column's value.
+    /// </summary>
+    internal static async Task<LockedRequest> ReadLockedAsync(
+        NpgsqlDataReader reader, Guid id, string tenantId, CancellationToken cancellationToken)
+    {
         var refund = new ApprovedRefund(
             id,
             tenantId,
-            reader.GetGuid(0),
-            reader.GetString(1),
-            reader.GetString(2),
-            reader.GetFieldValue<string[]>(3),
-            reader.GetDecimal(4),
-            reader.GetString(5),
-            RefundRequestKindText.Parse(reader.GetString(9), id));
+            reader.GetGuid(reader.GetOrdinal("ticket_id")),
+            reader.GetString(reader.GetOrdinal("requester_id")),
+            reader.GetString(reader.GetOrdinal("order_id")),
+            reader.GetFieldValue<string[]>(reader.GetOrdinal("payment_ids")),
+            reader.GetDecimal(reader.GetOrdinal("amount")),
+            reader.GetString(reader.GetOrdinal("currency")),
+            RefundRequestKindText.Parse(reader.GetString(reader.GetOrdinal("kind")), id));
+        var nextAttemptAt = reader.GetOrdinal("next_attempt_at");
         return new LockedRequest(
             refund,
-            RefundRequestStatusText.Parse(reader.GetString(6)),
-            reader.GetInt32(7),
-            await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(8));
+            RefundRequestStatusText.Parse(reader.GetString(reader.GetOrdinal("status"))),
+            reader.GetInt32(reader.GetOrdinal("attempt_count")),
+            await reader.IsDBNullAsync(nextAttemptAt, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(nextAttemptAt));
     }
 
     private static async Task UpdateRequestAsync(
@@ -296,6 +303,6 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
     private static NpgsqlParameter<DateTimeOffset> Timestamp(DateTimeOffset value) =>
         new() { TypedValue = value.ToUniversalTime(), NpgsqlDbType = NpgsqlDbType.TimestampTz };
 
-    private sealed record LockedRequest(
+    internal sealed record LockedRequest(
         ApprovedRefund Refund, RefundRequestStatus Status, int AttemptCount, DateTimeOffset? NextAttemptAt);
 }
