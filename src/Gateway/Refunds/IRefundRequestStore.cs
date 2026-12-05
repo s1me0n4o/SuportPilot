@@ -11,7 +11,8 @@ public interface IRefundRequestStore
     /// <summary>
     /// Applies one approver's decision to the tenant's request with <see cref="RefundDecisionRules"/>, in one
     /// transaction that locks the request: the status change (if any) and its <c>refund_decisions</c> audit row are
-    /// written together, or nothing is. An undefined action or a blank approver or key name throws
+    /// written together, or nothing is. An undefined action, a blank approver or key name, or an invalid
+    /// <see cref="RefundDecisionCommand.Amount"/> (<see cref="RefundDecisionRules.ThrowIfInvalidAmount"/>) throws
     /// <see cref="ArgumentException"/>.
     /// </summary>
     Task<RefundDecisionResult> DecideAsync(RefundDecisionCommand command, CancellationToken cancellationToken);
@@ -19,6 +20,8 @@ public interface IRefundRequestStore
 
 /// <summary>
 /// One approver's decision. The tenant, approver and key name come from the authenticated key, never the request.
+/// <see cref="Amount"/> is the amount an approval approves: null means the full proposed amount, and it must be null for
+/// a reject.
 /// </summary>
 public sealed record RefundDecisionCommand(
     Guid Id,
@@ -26,4 +29,5 @@ public sealed record RefundDecisionCommand(
     RefundAction Action,
     string Approver,
     string KeyName,
-    DateTimeOffset DecidedAt);
+    DateTimeOffset DecidedAt,
+    decimal? Amount);

@@ -26,6 +26,12 @@ public enum RefundDecisionOutcome
 
     /// <summary>The approval is recorded; the request stays Pending until a different approver approves it.</summary>
     AwaitingSecondApproval,
+
+    /// <summary>The approval asks for more than the proposed amount: nothing changes.</summary>
+    AmountTooHigh,
+
+    /// <summary>The approval's amount differs from the first approval's amount: nothing changes.</summary>
+    AmountDiffers,
 }
 
 /// <summary>The approval rules, shared by the store and its test fake.</summary>
@@ -34,14 +40,23 @@ public static class RefundDecisionRules
     /// <summary>
     /// Any approver may reject a Pending request, even after an approval. An approval completes the request once it
     /// has <paramref name="requiredApprovals"/> approvals from different approvers; the same approver cannot approve twice.
-    /// An undefined <paramref name="action"/> throws <see cref="ArgumentOutOfRangeException"/>.
+    /// Each approval approves <paramref name="requestedAmount"/>, or the full <paramref name="proposedAmount"/> when it is
+    /// null: never more than the proposed amount (<see cref="RefundDecisionOutcome.AmountTooHigh"/>), and exactly
+    /// <paramref name="firstApprovedAmount"/> (the first approval's amount, null before any approval) when there is one
+    /// (<see cref="RefundDecisionOutcome.AmountDiffers"/>). <paramref name="requiredApprovals"/> comes from the proposed
+    /// amount, so a partial approval never lowers it. The checks run in this order: already decided, reject, amount too
+    /// high, same approver, amount differs. An undefined <paramref name="action"/> throws
+    /// <see cref="ArgumentOutOfRangeException"/>.
     /// </summary>
     public static RefundDecisionOutcome Decide(
         RefundRequestStatus current,
         IReadOnlyList<string> approvedBy,
         int requiredApprovals,
         RefundAction action,
-        string approver)
+        string approver,
+        decimal proposedAmount,
+        decimal? firstApprovedAmount,
+        decimal? requestedAmount)
     {
         if (!Enum.IsDefined(action))
         {
@@ -58,13 +73,46 @@ public static class RefundDecisionRules
             return RefundDecisionOutcome.Rejected;
         }
 
+        if (requestedAmount > proposedAmount)
+        {
+            return RefundDecisionOutcome.AmountTooHigh;
+        }
+
         if (approvedBy.Contains(approver, StringComparer.Ordinal))
         {
             return RefundDecisionOutcome.SameApprover;
         }
 
+        // An omitted amount means the full amount here too, so after a partial first approval it differs.
+        if (firstApprovedAmount is { } first && (requestedAmount ?? proposedAmount) != first)
+        {
+            return RefundDecisionOutcome.AmountDiffers;
+        }
+
         return approvedBy.Count + 1 >= requiredApprovals
             ? RefundDecisionOutcome.Approved
             : RefundDecisionOutcome.AwaitingSecondApproval;
+    }
+
+    /// <summary>
+    /// Throws <see cref="ArgumentException"/> unless <paramref name="amount"/> can be stored for <paramref name="action"/>:
+    /// null for a reject, and null (the full amount) or more than zero with at most two decimal places for an approval.
+    /// </summary>
+    public static void ThrowIfInvalidAmount(RefundAction action, decimal? amount, string paramName)
+    {
+        if (amount is not { } value)
+        {
+            return;
+        }
+
+        if (action != RefundAction.Approve)
+        {
+            throw new ArgumentException("Only an approval has an amount.", paramName);
+        }
+
+        if (value <= 0 || value != decimal.Round(value, 2))
+        {
+            throw new ArgumentException("An approved amount is more than zero, with at most two decimal places.", paramName);
+        }
     }
 }

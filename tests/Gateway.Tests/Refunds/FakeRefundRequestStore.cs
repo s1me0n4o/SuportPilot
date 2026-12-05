@@ -7,7 +7,10 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 /// <summary>
 /// In-memory <see cref="IRefundRequestStore"/> over a fixed set of requests per tenant. It records calls, applies the
 /// real <see cref="RefundDecisionRules"/> under a lock with <see cref="Policy"/> (when unset: one approval, two for a
-/// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled.
+/// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled. Like the Postgres
+/// store, it throws <see cref="ArgumentException"/> for an invalid amount, takes the first approval's amount from
+/// <see cref="RefundRequestView.ApprovedAmount"/> (a request with approvals but no amount approved the full amount), and
+/// computes the required approvals from the proposed amount.
 /// </summary>
 internal sealed class FakeRefundRequestStore : IRefundRequestStore
 {
@@ -55,6 +58,7 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
     {
         DecideCalls.Enqueue(command);
         await FailIfConfiguredAsync(cancellationToken);
+        RefundDecisionRules.ThrowIfInvalidAmount(command.Action, command.Amount, nameof(command));
 
         lock (_lock)
         {
@@ -66,7 +70,11 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
             var current = entry.Request;
             var required = Policy?.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind)
                 ?? (current.Kind == RefundRequestKind.Clawback ? 2 : 1);
-            var outcome = RefundDecisionRules.Decide(current.Status, current.ApprovedBy, required, command.Action, command.Approver);
+            decimal? firstApprovedAmount = current.ApprovedBy.Count > 0 ? current.ApprovedAmount ?? current.Amount : null;
+            var outcome = RefundDecisionRules.Decide(
+                current.Status, current.ApprovedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount,
+                command.Amount);
+            var approvedAmount = command.Amount ?? current.Amount;
 
             RefundRequestView decided;
             switch (outcome)
@@ -75,8 +83,12 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
                     return new RefundDecisionResult.AlreadyDecided(current.Status);
                 case RefundDecisionOutcome.SameApprover:
                     return new RefundDecisionResult.SameApprover();
+                case RefundDecisionOutcome.AmountTooHigh:
+                    return new RefundDecisionResult.AmountTooHigh();
+                case RefundDecisionOutcome.AmountDiffers:
+                    return new RefundDecisionResult.AmountDiffers();
                 case RefundDecisionOutcome.AwaitingSecondApproval:
-                    decided = current with { ApprovedBy = [.. current.ApprovedBy, command.Approver] };
+                    decided = current with { ApprovedBy = [.. current.ApprovedBy, command.Approver], ApprovedAmount = approvedAmount };
                     break;
                 case RefundDecisionOutcome.Approved:
                     decided = current with
@@ -85,6 +97,7 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
                         DecidedAt = command.DecidedAt,
                         DecidedBy = command.Approver,
                         ApprovedBy = [.. current.ApprovedBy, command.Approver],
+                        ApprovedAmount = approvedAmount,
                     };
                     break;
                 default:

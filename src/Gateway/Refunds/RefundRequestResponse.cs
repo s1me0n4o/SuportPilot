@@ -6,10 +6,12 @@ namespace SupportPilot.Gateway.Refunds;
 /// A refund request as the approval endpoints return it. <see cref="Status"/> is the status name, <see cref="Kind"/>
 /// <c>refund</c> or <c>clawback</c>,
 /// <see cref="ApprovedBy"/> the approvers so far, and <see cref="RequiredApprovals"/> how many different approvers the
-/// request needs under the current <see cref="RefundApprovalPolicy"/>. <see cref="Amount"/> is always the full amount the
-/// McpServer computed from the order's payments, never a part the customer asked for; <see cref="Reason"/> is unchecked
-/// customer text (the customer's request in the model's words), so a partial amount named there is not what an approval
-/// pays out.
+/// request needs under the current <see cref="RefundApprovalPolicy"/> (always computed from the proposed amount).
+/// <see cref="Amount"/> is the proposed amount: the full amount the McpServer computed from the order's payments, never a
+/// part the customer asked for. <see cref="ApprovedAmount"/> is what the approval pays out: the request's approved amount
+/// once Approved, otherwise the first approval's amount, and null before any approval; an approver may approve less than
+/// <see cref="Amount"/>. <see cref="Reason"/> is still unchecked customer text (the customer's request in the model's
+/// words), so a partial amount named there is never paid out by itself.
 /// </summary>
 public sealed record RefundRequestResponse(
     Guid Id,
@@ -18,6 +20,7 @@ public sealed record RefundRequestResponse(
     string OrderId,
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
+    decimal? ApprovedAmount,
     string Currency,
     string Reason,
     string Status,
@@ -29,7 +32,8 @@ public sealed record RefundRequestResponse(
     int RequiredApprovals)
 {
     public static RefundRequestResponse From(RefundRequestView view, string tenantId, RefundApprovalPolicy policy) => new(
-        view.Id, view.TicketId, view.RequesterId, view.OrderId, view.PaymentIds, view.Amount, view.Currency, view.Reason,
+        view.Id, view.TicketId, view.RequesterId, view.OrderId, view.PaymentIds, view.Amount, view.ApprovedAmount, view.Currency,
+        view.Reason,
         view.Status.ToString(), RefundRequestKindText.ToStored(view.Kind), view.CreatedAt, view.DecidedAt, view.DecidedBy,
         view.ApprovedBy.ToArray(), policy.RequiredApprovals(tenantId, view.Currency, view.Amount, view.Kind));
 }
