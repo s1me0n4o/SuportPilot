@@ -167,16 +167,20 @@ public class PostgresTicketAnswerStoreIntegrationTests
         var id = Guid.CreateVersion7();
         await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
         await InsertPendingAsync(schema.DataSource, id, "acme");
-        // Executed on this order: 100.00 and 125.00. Not counted: a Failed and an Approved request of the order, an
-        // Executed request of another order and one of another tenant.
+        // On this order: 100.00 Executed and 125.00 Approved (reserved, not executed yet). Not counted: a Failed, a
+        // DeadLettered and a Rejected request of the order, which freed their amounts, Executed and Approved requests of
+        // another order, and Executed and Approved requests of another tenant.
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 100.00m);
-        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 125.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 125.00m);
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Failed", 50.00m);
-        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 40.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "DeadLettered", 60.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Rejected", 70.00m);
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1002", "Executed", 300.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1002", "Approved", 100.00m);
         var globexTicket = Guid.CreateVersion7();
         await InsertPendingAsync(schema.DataSource, globexTicket, "globex", status: "Answered");
         await InsertDecidedRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1001", "Executed", 400.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1001", "Approved", 50.00m);
         var store = new PostgresTicketAnswerStore(schema.DataSource);
 
         var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
@@ -191,9 +195,12 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Theory]
-    [InlineData(450.00)]
-    [InlineData(500.00)]
-    public async Task SaveAnswerAsync_WithRefund_FullyRefundedOrder_StoresNoRequestAndHandsOff(decimal executed)
+    [InlineData(450.00, "Executed")]
+    [InlineData(500.00, "Executed")]
+    [InlineData(450.00, "Approved")]
+    [InlineData(500.00, "Approved")]
+    public async Task SaveAnswerAsync_WithRefund_FullyRefundedOrReservedOrder_StoresNoRequestAndHandsOff(
+        decimal executed, string secondStatus)
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -202,7 +209,8 @@ public class PostgresTicketAnswerStoreIntegrationTests
         await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
         await InsertPendingAsync(schema.DataSource, id, "acme");
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 200.00m);
-        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", executed - 200.00m);
+        // The second part is refunded already, or approved and not executed yet: either way nothing is left.
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", secondStatus, executed - 200.00m);
         var store = new PostgresTicketAnswerStore(schema.DataSource);
 
         var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
@@ -295,8 +303,8 @@ public class PostgresTicketAnswerStoreIntegrationTests
                 (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind,
                  decided_at, decided_by, approved_amount, executed_at, failure_reason)
             VALUES ($1, $2, $3, 'user-42', $4, ARRAY['pay-1001'], 450.00, 'USD', 'earlier', $5, now(), 'refund',
-                now(), 'jane', $6,
-                CASE WHEN $5 IN ('Executed', 'Failed') THEN now() END,
+                now(), 'jane', CASE WHEN $5 <> 'Rejected' THEN $6 END,
+                CASE WHEN $5 IN ('Executed', 'Failed', 'DeadLettered') THEN now() END,
                 CASE WHEN $5 = 'Failed' THEN 'amount_mismatch' END)
             """);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7() });
