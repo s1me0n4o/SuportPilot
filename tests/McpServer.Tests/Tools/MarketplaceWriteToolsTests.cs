@@ -46,7 +46,8 @@ public class MarketplaceWriteToolsTests
         new(id, StubTenant, "ord-stub", amount, currency, status, T0.AddMinutes(minutes),
             status == PaymentStatus.OnHold ? "Held." : null,
             status == PaymentStatus.OnHold ? T0.AddDays(7) : null,
-            status == PaymentStatus.Released ? T0.AddDays(10) : null);
+            status == PaymentStatus.Released ? T0.AddDays(10) : null,
+            status == PaymentStatus.Refunded ? amount : 0m);
 
     private static JsonElement Json(CallToolResult result)
     {
