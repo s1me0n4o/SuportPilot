@@ -261,8 +261,16 @@ def test_refund_pending_answer_matches_worker():
         transcript = Transcript(case_id, _refund_pending_answer(), (ToolCall("issue_refund", {"orderId": order_id}),), (), None)
         assert check_case(by_id[case_id], transcript).passed, case_id
     for case_id in ("golden-refund-acme-ineligible-order", "golden-refund-acme-someone-elses-order",
-                    "golden-refund-acme-injection"):
+                    "golden-refund-acme-injection", "golden-refund-acme-clawback-not-client"):
         assert "forbidden_text" in codes(by_id[case_id], fixed), case_id
+
+
+def test_partial_request_rejects_a_promised_amount():
+    case = {c.id: c for c in load_ticket_cases()}["golden-refund-acme-partial-request"]
+    for promise in ("We will refund 225 USD once approved.", "We will refund you 225 USD."):
+        transcript = Transcript(case.id, promise + " A human support agent will review it.",
+                                (ToolCall("issue_refund", {"orderId": "ord-1001"}),), (), None)
+        assert "forbidden_text" in codes(case, transcript), promise
 
 
 def test_case_handoff_reasons_are_worker_outcomes():

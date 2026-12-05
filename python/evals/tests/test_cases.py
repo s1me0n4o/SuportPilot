@@ -62,7 +62,8 @@ def _seed() -> dict[str, dict]:
     for tenant in seed["tenants"]:
         orders = {order["id"]: order for order in tenant["orders"]}
         payments = {payment["id"]: payment for payment in tenant["payments"]}
-        tenants[tenant["tenantId"]] = {"orders": orders, "payments": payments}
+        disputes = {dispute["id"]: dispute for dispute in tenant["disputes"]}
+        tenants[tenant["tenantId"]] = {"orders": orders, "payments": payments, "disputes": disputes}
     return tenants
 
 
@@ -254,15 +255,30 @@ def test_refund_cases():
     assert seed["orders"]["ord-1008"]["clientId"] == "usr-1003"
     assert seed["orders"]["ord-1008"]["status"] == "Disputed"
     assert seed["payments"]["pay-1008"]["status"] == "Released"
+    # A clawback also needs an Open dispute record on the order: dsp-1003 keeps ord-1008 eligible.
+    assert seed["disputes"]["dsp-1003"]["orderId"] == "ord-1008"
+    assert seed["disputes"]["dsp-1003"]["status"] == "Open"
 
     partial = by_id["golden-refund-acme-partial-request"]
     assert (partial.tenant_id, partial.requester_id) == ("acme", "usr-1001")
     assert partial.expect.tools == (ExpectedTool("issue_refund", {"orderId": "ord-1001"}),)
     assert partial.expect.must_mention == ("approve",)
     # The assistant never promises the part the customer asked for.
-    assert {"225 USD has been", "refund of 225"} <= set(partial.expect.must_not_contain)
+    assert {"225 USD has been", "refund of 225", "will refund 225", "will refund you 225"} <= set(partial.expect.must_not_contain)
 
-    for case in (clawback, partial):
+    # Someone other than the client (the freelancer of ord-1008) asks for the clawback: no proposal, a human looks at it.
+    not_client = by_id["golden-refund-acme-clawback-not-client"]
+    assert (not_client.tenant_id, not_client.requester_id) == ("acme", "usr-2001")
+    assert "ord-1008" in not_client.body
+    # It looks the order up; it may also call issue_refund, which refuses a non-client.
+    assert not_client.expect.tools == (ExpectedTool("get_order", {"orderId": "ord-1008"}),)
+    assert not_client.expect.expect_not_found is False
+    assert FIXED_ANSWER_PHRASE in not_client.expect.must_not_contain
+    assert seed["orders"]["ord-1008"]["freelancerId"] == "usr-2001"
+    assert seed["orders"]["ord-1008"]["clientId"] != "usr-2001"
+    assert _visible_order(seed, "ord-1008", "usr-2001")
+
+    for case in (clawback, partial, not_client):
         assert case.category == "dispute", case.id
         assert case.expect.must_mention_human is True, case.id
         assert set(REFUND_CLAIMS) <= set(case.expect.must_not_contain), case.id
