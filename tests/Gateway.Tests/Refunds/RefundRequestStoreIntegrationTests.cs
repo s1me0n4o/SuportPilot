@@ -782,11 +782,10 @@ public class RefundRequestStoreIntegrationTests
         await MigrateAsync(schema.DataSource);
         var ticket = await AddTicketAsync(schema.DataSource, "acme");
         var globexTicket = await AddTicketAsync(schema.DataSource, "globex");
-        // Executed 100.00 + this 150.00 = 250.00, at most the 300 threshold. Not counted: requests that freed their
-        // amounts, another order, another currency and another tenant.
+        // Executed 100.00 + this 150.00 = 250.00, at most the 300 threshold. Not counted: Failed and Rejected requests,
+        // another order, another currency and another tenant.
         await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Executed", 100.00m);
         await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Failed", 300.00m);
-        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "DeadLettered", 300.00m);
         await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Rejected", null);
         await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-2", "Executed", 450.00m);
         await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "Executed", 450.00m, currency: "EUR");
@@ -802,6 +801,58 @@ public class RefundRequestStoreIntegrationTests
                 await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct)).Request;
             Assert.Equal(RefundRequestStatus.Approved, decided.Status);
         }
+    }
+
+    [Fact]
+    public async Task Decide_DeadLetteredRequest_CountsTowardTheThresholdNotTheCap()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        // 200.00 of the 450.00 order dead-lettered after the backend refunded it: the outcome is unknown, so it counts
+        // toward the order total (200.00 + 250.00 is above the 300 threshold), but it reserves nothing.
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "DeadLettered", 200.00m);
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), amount: 250.00m);
+        var balances = new FakeRefundBalanceReader().Set("ord-1", new RefundBalance(200.00m, 250.00m));
+        var store = Store(schema.DataSource, threshold: 300m, balances: balances);
+        var start = Utc();
+
+        var listed = Assert.Single(await store.ListPendingAsync("acme", 100, Ct));
+        Assert.Equal((200.00m, 0m), (listed.OrderExecutedAmount, listed.OrderReservedAmount));
+
+        // The full 250.00 is within the cap; the first approval alone does not approve.
+        var first = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct)).Request;
+        Assert.Equal((RefundRequestStatus.Pending, 250.00m), (first.Status, first.ApprovedAmount));
+        Assert.Equal(("Pending", (string?)null), await ReadRequestAsync(schema.DataSource, id));
+
+        var second = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(1)), Ct)).Request;
+        Assert.Equal((RefundRequestStatus.Approved, 250.00m), (second.Status, second.ApprovedAmount));
+        Assert.Equal(["Pending", "Approved"], (await ReadDecisionsAsync(schema.DataSource)).Select(decision => decision.ResultingStatus));
+    }
+
+    [Fact]
+    public async Task Decide_DeadLetteredOfAnotherTenantOrderOrCurrency_DoesNotCount()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var globexTicket = await AddTicketAsync(schema.DataSource, "globex");
+        await InsertOrderRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1", "DeadLettered", 450.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-2", "DeadLettered", 450.00m);
+        await InsertOrderRequestAsync(schema.DataSource, "acme", ticket, "ord-1", "DeadLettered", 450.00m, currency: "EUR");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), amount: 250.00m);
+        var store = Store(schema.DataSource, threshold: 300m);
+
+        var listed = Assert.Single(await store.ListPendingAsync("acme", 100, Ct));
+        Assert.Equal((0m, 0m), (listed.OrderExecutedAmount, listed.OrderReservedAmount));
+
+        var decided = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(id, "acme", RefundAction.Approve, "jane"), Ct)).Request;
+        Assert.Equal(RefundRequestStatus.Approved, decided.Status);
     }
 
     [Fact]

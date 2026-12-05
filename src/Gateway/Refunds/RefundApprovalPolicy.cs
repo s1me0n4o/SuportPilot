@@ -19,7 +19,8 @@ public sealed class RefundApprovalPolicy
     /// <summary>
     /// The approvers <paramref name="request"/> needs, so that splitting an order into several requests cannot dodge
     /// the threshold: the amount compared with the threshold is the order's total refunded-or-requested amount (what
-    /// the tenant's other requests for the order executed and reserved, plus this request's proposed amount), and never
+    /// the tenant's other requests for the order executed, may have executed (DeadLettered) and reserved, plus this
+    /// request's proposed amount), and never
     /// less than the proposed amount. It is read only from stored rows, never from an approval's body, so a partial
     /// approval never lowers it. A clawback always needs two.
     /// </summary>

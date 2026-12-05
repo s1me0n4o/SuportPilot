@@ -10,8 +10,8 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 /// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled. Like the Postgres
 /// store, it throws <see cref="ArgumentException"/> for an invalid amount, takes the first approval's amount from
 /// <see cref="RefundRequestView.ApprovedAmount"/> (a request with approvals but no amount approved the full amount),
-/// fills in the order amounts from its other requests of the same tenant, order and currency (Executed: executed,
-/// Approved: reserved, each by <see cref="RefundRequestView.ApprovedAmount"/> or else its amount), computes the required
+/// fills in the order amounts from its other requests of the same tenant, order and currency (Executed and
+/// DeadLettered: executed, Approved: reserved, each by <see cref="RefundRequestView.ApprovedAmount"/> or else its amount), computes the required
 /// approvals from the order's total, and reads the remaining amount of a Pending request it approves from
 /// <see cref="Balances"/> (when unset: the whole proposed amount remains) less the reserved amount, throwing when the
 /// balance is unknown.
@@ -145,7 +145,7 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
             .ToArray();
         return request with
         {
-            OrderExecutedAmount = Sum(others, RefundRequestStatus.Executed),
+            OrderExecutedAmount = Sum(others, RefundRequestStatus.Executed) + Sum(others, RefundRequestStatus.DeadLettered),
             OrderReservedAmount = Sum(others, RefundRequestStatus.Approved),
         };
 

@@ -33,15 +33,17 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         """;
 
     // What the tenant's other requests for the same order and currency have executed and reserved, each by its approved
-    // amount (an Approved or Executed row written before migration 0010 approved the full amount). Approved covers every
-    // request that is approved but not executed yet: waiting, claimed or retrying. Failed, DeadLettered, Rejected and
-    // Pending requests count for neither.
+    // amount (an Approved or Executed row written before migration 0010 approved the full amount). The executed amount
+    // also counts DeadLettered requests: their outcome is unknown and the backend may have refunded them. It feeds only
+    // the order total that sets the approvers, never the approval cap, which uses the live balance. Approved covers every
+    // request that is approved but not executed yet: waiting, claimed or retrying. Failed, Rejected and Pending requests
+    // count for neither.
     private const string OrderAmountsSql = """
         COALESCE(
             (SELECT SUM(COALESCE(o.approved_amount, o.amount))
              FROM refund_requests o
              WHERE o.tenant_id = r.tenant_id AND o.order_id = r.order_id AND o.currency = r.currency AND o.id <> r.id
-               AND o.status = 'Executed'),
+               AND o.status IN ('Executed', 'DeadLettered')),
             0) AS order_executed_amount,
         COALESCE(
             (SELECT SUM(COALESCE(o.approved_amount, o.amount))

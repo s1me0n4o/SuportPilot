@@ -9,9 +9,10 @@ namespace SupportPilot.Gateway.Refunds;
 /// changes; <see cref="ApprovedAmount"/> is the request's approved amount once it is Approved, otherwise the first
 /// approval's amount, and null while there is no approval. <see cref="OrderExecutedAmount"/> and
 /// <see cref="OrderReservedAmount"/> come from the tenant's other stored requests for the same order and currency: what
-/// their Executed requests refunded, and what their Approved requests (approved, not yet executed: waiting, claimed or
-/// retrying) have reserved, each by its approved amount. Failed, DeadLettered, Rejected and Pending requests count for
-/// neither.
+/// their Executed and DeadLettered requests refunded or may have refunded (a DeadLettered outcome is unknown), and what
+/// their Approved requests (approved, not yet executed: waiting, claimed or retrying) have reserved, each by its approved
+/// amount. <see cref="OrderExecutedAmount"/> feeds only the order total that sets the approvers, never the approval cap.
+/// Failed, Rejected and Pending requests count for neither.
 /// </summary>
 public sealed record RefundRequestView(
     Guid Id,

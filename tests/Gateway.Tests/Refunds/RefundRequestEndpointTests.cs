@@ -1407,12 +1407,11 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
     [Fact]
     public async Task Threshold_RemainderWhoseOrderTotalStaysBelow_NeedsOneApprover()
     {
-        // Executed 100.00 + this 150.00 = 250.00, at most the threshold. The freed requests (Failed, DeadLettered,
-        // Rejected), another order, another currency and another tenant's requests never count.
+        // Executed 100.00 + this 150.00 = 250.00, at most the threshold. The freed requests (Failed, Rejected), another
+        // order, another currency and another tenant's requests never count.
         var store = new FakeRefundRequestStore()
             .Add(Acme, Request(status: RefundRequestStatus.Executed, amount: 100.00m, approvedAmount: 100.00m))
             .Add(Acme, Request(status: RefundRequestStatus.Failed, approvedAmount: 300.00m))
-            .Add(Acme, Request(status: RefundRequestStatus.DeadLettered, approvedAmount: 300.00m))
             .Add(Acme, Request(status: RefundRequestStatus.Rejected))
             .Add(Acme, Request(status: RefundRequestStatus.Executed, orderId: "ord-1002", approvedAmount: 450.00m))
             .Add(Acme, Request(status: RefundRequestStatus.Executed, currency: "EUR", approvedAmount: 450.00m))
@@ -1423,6 +1422,59 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
 
         using var response = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover);
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Approved", 1), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Threshold_DeadLetteredRequest_CountsTowardTheOrderTotalButNotTheCap()
+    {
+        // 200.00 got one approver, the backend refunded it, then the request dead-lettered: its outcome is unknown, so it
+        // counts toward the order total (200.00 + 250.00 is above the threshold). The cap comes from the live balance and
+        // no reservation, so the whole 250.00 can still be approved.
+        var deadLettered = Request(
+            status: RefundRequestStatus.DeadLettered, created: Created, decidedAt: Now, decidedBy: "jane", approvedBy: ["jane"],
+            amount: 200.00m, approvedAmount: 200.00m);
+        var remainder = Request(created: Created.AddHours(1), amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, deadLettered).Add(Acme, remainder);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(200.00m, 250.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal(
+            (2, 0m, 250.00m),
+            (listed.GetProperty("requiredApprovals").GetInt32(), listed.GetProperty("reservedAmount").GetDecimal(),
+                listed.GetProperty("remainingAmount").GetDecimal()));
+
+        using var first = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(
+            ("Pending", 2, 250.00m),
+            (pending.GetProperty("status").GetString(), pending.GetProperty("requiredApprovals").GetInt32(),
+                pending.GetProperty("approvedAmount").GetDecimal()));
+
+        using var second = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeSecondApprover);
+        Assert.Equal("Approved", (await ReadJsonAsync(second)).GetProperty("status").GetString());
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task Threshold_DeadLetteredOfAnotherTenantOrderOrCurrency_NeverCounts()
+    {
+        var store = new FakeRefundRequestStore()
+            .Add(Other, Request(status: RefundRequestStatus.DeadLettered, approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.DeadLettered, orderId: "ord-1002", approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.DeadLettered, currency: "EUR", approvedAmount: 450.00m));
+        var request = Request(amount: 250.00m);
+        store.Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300);
+
+        Assert.Equal(1, (await ListSingleAsync(client)).GetProperty("requiredApprovals").GetInt32());
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
 
         var root = await ReadJsonAsync(response);
         Assert.Equal(("Approved", 1), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
