@@ -17,7 +17,7 @@ namespace SupportPilot.Marketplace;
 /// (<see cref="RefundEligibility.OrderStatusesFor"/>, <see cref="RefundEligibility.PaymentStatusesFor"/>): a
 /// <see cref="PaymentRefundKind.HeldFunds"/> refund never touches a released payment, and a
 /// <see cref="PaymentRefundKind.Clawback"/> touches only released payments of a disputed order that has an Open
-/// dispute record (<see cref="RefundEligibility.HasClawbackDispute"/>). An undefined kind is
+/// dispute record opened by its client (<see cref="RefundEligibility.HasClawbackDispute"/>). An undefined kind is
 /// refused with <see cref="PaymentRefundRefusal.InvalidRequest"/>. The kind is part of the idempotency payload.</item>
 /// <item>A <see cref="PaymentRefund.FencingToken"/> of zero or less throws <see cref="ArgumentOutOfRangeException"/> and
 /// nothing changes.</item>
@@ -124,7 +124,7 @@ public enum PaymentRefundRefusal
 
     /// <summary>
     /// The order's status is not in <see cref="RefundEligibility.OrderStatusesFor"/> the refund's kind (for a clawback:
-    /// the order is no longer disputed), or a clawback's order has no Open dispute record
+    /// the order is no longer disputed), or a clawback's order has no Open dispute record opened by its client
     /// (<see cref="RefundEligibility.HasClawbackDispute"/>).
     /// </summary>
     OrderNotRefundable,

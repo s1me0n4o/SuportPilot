@@ -63,8 +63,8 @@ public sealed partial class MarketplaceWriteTools
         "it returns a refund proposal for the order's paid amount that the platform still holds (pending or on-hold " +
         "payments), and a human must approve it before any refund is issued. Only the client of the order can ask; " +
         "the amount is always computed from the order, never chosen. When the payment was already released to the " +
-        "freelancer, a refund can only be proposed while a dispute on the order is open, and it then needs two " +
-        "approvers. " +
+        "freelancer, a refund can only be proposed while a dispute the client opened on the order is open, and it " +
+        "then needs two approvers. " +
         "Returns 'Order not found.' when the order does not exist or the customer is not a party to it.")]
     public async Task<CallToolResult> IssueRefundAsync(
         [Description("The order id, for example ord-1001.")] string orderId,
@@ -118,8 +118,8 @@ public sealed partial class MarketplaceWriteTools
         if (eligible.Length == 0 && RefundEligibility.ClawbackOrderStatuses.Contains(order.Status))
         {
             var released = payments.Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status)).ToArray();
-            // The Disputed status alone is not enough: the order also needs an Open dispute record. The client's
-            // history holds the disputes on every order of theirs, this one included.
+            // The Disputed status alone is not enough: the order also needs an Open dispute record that its client
+            // opened. The client's history holds the disputes on every order of theirs, this one included.
             UserHistory? history = null;
             if (released.Length > 0)
             {
@@ -134,7 +134,7 @@ public sealed partial class MarketplaceWriteTools
                 }
             }
 
-            if (history is not null && RefundEligibility.HasClawbackDispute(order.Id, history.Disputes))
+            if (history is not null && RefundEligibility.HasClawbackDispute(order.Id, order.ClientId, history.Disputes))
             {
                 kind = ClawbackKind;
                 eligible = released;

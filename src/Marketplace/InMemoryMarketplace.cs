@@ -5,18 +5,20 @@ namespace SupportPilot.Marketplace;
 
 /// <summary>
 /// The sample marketplace backend in memory, over a <see cref="MarketplaceData"/> seed. Every lookup and every refund
-/// first selects the requested tenant, so only that tenant's records are ever read or changed. Users and disputes are
-/// frozen; payments change only through <see cref="RefundPaymentsAsync"/>, and orders change only through a full refund
-/// (every payment of the order <see cref="PaymentStatus.Refunded"/> makes the order <see cref="OrderStatus.Cancelled"/>).
+/// first selects the requested tenant, so only that tenant's records are ever read or changed. Users are frozen;
+/// payments change only through <see cref="RefundPaymentsAsync"/>, orders change only through a full refund (every
+/// payment of the order <see cref="PaymentStatus.Refunded"/> makes the order <see cref="OrderStatus.Cancelled"/>), and
+/// disputes keep their seed values unless a test replaces one (<see cref="ReplaceDispute"/>).
 /// The state, the idempotency records included, lives in this instance only: it is not shared between processes and a
 /// restart resets it to the seed, so it is an <see cref="IProcessLocalRefundWriter"/>. It implements the fencing contract
 /// of <see cref="IMarketplaceRefundWriter"/> with a highest-seen token that also lives in this instance only, so it
 /// fences only the lease re-takes of its own process.
 /// </summary>
 /// <remarks>
-/// Payments and orders are one immutable snapshot per tenant, swapped under a lock together with the idempotency record
-/// after a refund's checks pass. A read takes the current snapshot without the lock, so it sees every completed refund
-/// and never a half-applied one.
+/// Payments, orders and disputes are one immutable snapshot per tenant, swapped under a lock together with the
+/// idempotency record after a refund's checks pass. A refund checks the order, its dispute records and its payments in
+/// the same snapshot. A read takes the current snapshot without the lock, so it sees every completed refund and never a
+/// half-applied one.
 /// </remarks>
 public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLocalRefundWriter
 {
@@ -46,6 +48,10 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             data.Tenants.ToImmutableDictionary(
                 tenant => tenant.Key,
                 tenant => tenant.Value.Orders.ToImmutableDictionary(StringComparer.Ordinal),
+                StringComparer.Ordinal),
+            data.Tenants.ToImmutableDictionary(
+                tenant => tenant.Key,
+                tenant => tenant.Value.Disputes.ToImmutableDictionary(StringComparer.Ordinal),
                 StringComparer.Ordinal));
     }
 
@@ -118,14 +124,15 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             return Task.FromResult<UserHistory?>(null);
         }
 
-        var orders = _state.Orders[tenantId].Values
+        var state = _state;
+        var orders = state.Orders[tenantId].Values
             .Where(order => string.Equals(order.ClientId, userId, StringComparison.Ordinal)
                 || string.Equals(order.FreelancerId, userId, StringComparison.Ordinal))
             .OrderByDescending(order => order.CreatedAt)
             .ThenBy(order => order.Id, StringComparer.Ordinal)
             .ToArray();
         var orderIds = orders.Select(order => order.Id).ToHashSet(StringComparer.Ordinal);
-        var disputes = tenant.Disputes.Values
+        var disputes = state.Disputes[tenantId].Values
             .Where(dispute => orderIds.Contains(dispute.OrderId))
             .OrderByDescending(dispute => dispute.OpenedAt)
             .ThenBy(dispute => dispute.Id, StringComparer.Ordinal)
@@ -201,9 +208,10 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             return Refused(PaymentRefundRefusal.OrderNotRefundable);
         }
 
-        // A clawback also needs an Open dispute record on the order, not only the Disputed status.
+        // A clawback also needs an Open dispute record on the order that its client opened, not only the Disputed
+        // status. It is read from the same snapshot as the order and the payments.
         if (refund.Kind == PaymentRefundKind.Clawback
-            && !RefundEligibility.HasClawbackDispute(order.Id, FindTenant(refund.TenantId)?.Disputes.Values ?? []))
+            && !RefundEligibility.HasClawbackDispute(order.Id, order.ClientId, state.Disputes[refund.TenantId].Values))
         {
             return Refused(PaymentRefundRefusal.OrderNotRefundable);
         }
@@ -246,7 +254,11 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         // The idempotency record, the payments and the order change in one step under the lock.
         var remembered = refund with { PaymentIds = Array.AsReadOnly(refund.PaymentIds.ToArray()) };
         _refunds[key] = remembered;
-        _state = new LiveState(state.Payments.SetItem(refund.TenantId, refunded), state.Orders.SetItem(refund.TenantId, orders));
+        _state = state with
+        {
+            Payments = state.Payments.SetItem(refund.TenantId, refunded),
+            Orders = state.Orders.SetItem(refund.TenantId, orders),
+        };
 
         return new PaymentRefundResult.Refunded(remembered.PaymentIds, refund.Amount, refund.Currency, Replayed: false);
     }
@@ -273,12 +285,34 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
 
     private static PaymentRefundResult Refused(PaymentRefundRefusal reason) => new PaymentRefundResult.Refused(reason);
 
+    /// <summary>
+    /// Replaces the dispute with the same tenant and id as <paramref name="dispute"/>, under the refund lock. The sample
+    /// backend has no dispute workflow; this lets tests change a dispute (for example resolve it) in the live state.
+    /// </summary>
+    /// <exception cref="KeyNotFoundException">The tenant has no dispute with that id.</exception>
+    internal void ReplaceDispute(Dispute dispute)
+    {
+        ArgumentNullException.ThrowIfNull(dispute);
+        lock (_refundLock)
+        {
+            var state = _state;
+            var disputes = state.Disputes.GetValueOrDefault(dispute.TenantId);
+            if (disputes is null || !disputes.ContainsKey(dispute.Id))
+            {
+                throw new KeyNotFoundException($"Tenant '{dispute.TenantId}' has no dispute '{dispute.Id}'.");
+            }
+
+            _state = state with { Disputes = state.Disputes.SetItem(dispute.TenantId, disputes.SetItem(dispute.Id, dispute)) };
+        }
+    }
+
     private MarketplaceTenant? FindTenant(string tenantId) => _data.Tenants.GetValueOrDefault(tenantId);
 
     /// <summary>The records that change, per tenant and id; replaced as a whole so a read never sees half a refund.</summary>
     private sealed record LiveState(
         ImmutableDictionary<string, ImmutableDictionary<string, Payment>> Payments,
-        ImmutableDictionary<string, ImmutableDictionary<string, Order>> Orders);
+        ImmutableDictionary<string, ImmutableDictionary<string, Order>> Orders,
+        ImmutableDictionary<string, ImmutableDictionary<string, Dispute>> Disputes);
 
     // \z rather than $: $ also matches before a trailing newline.
     [GeneratedRegex(@"^[A-Z]{3}\z", RegexOptions.CultureInvariant)]

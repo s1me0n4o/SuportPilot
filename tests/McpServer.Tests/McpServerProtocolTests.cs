@@ -105,7 +105,7 @@ public class McpServerProtocolTests
         Assert.False(string.IsNullOrWhiteSpace(refund.Description));
         Assert.Contains("does not move money", refund.Description, StringComparison.Ordinal);
         Assert.Contains("already released to the freelancer", refund.Description, StringComparison.Ordinal);
-        Assert.Contains("while a dispute on the order is open", refund.Description, StringComparison.Ordinal);
+        Assert.Contains("while a dispute the client opened on the order is open", refund.Description, StringComparison.Ordinal);
         Assert.Contains("two approvers", refund.Description, StringComparison.Ordinal);
         Assert.Equal(["orderId", "reason"], PropertyNames(refund.JsonSchema).Order(StringComparer.Ordinal));
         Assert.Equal(["orderId", "reason"], Required(refund.JsonSchema).Order(StringComparer.Ordinal));

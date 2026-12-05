@@ -109,6 +109,8 @@ public class InMemoryMarketplaceRefundTests
     [InlineData("o-resolved")]
     // The tenant's Open dispute is on another order (o-open).
     [InlineData("o-elsewhere")]
+    // The Open dispute on the order was opened by the freelancer, not the client.
+    [InlineData("o-freelancer")]
     public async Task Refund_Clawback_NoOpenDisputeRecord_RefusedWithoutChange(string orderId)
     {
         var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
@@ -135,6 +137,57 @@ public class InMemoryMarketplaceRefundTests
         Assert.Equal(new PaymentRefundResult.Refunded(["p-o-open"], 40m, "USD", Replayed: false), result, RefundedComparer);
         Assert.Equal(PaymentStatus.Refunded, (await marketplace.GetPaymentAsync("k", "p-o-open", Ct))?.Status);
         Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("k", "o-open", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_DisputeResolvedInTheState_IsRefusedWithoutChange()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+        var dispute = (await marketplace.GetUserHistoryAsync("k", "c1", Ct))!.Disputes.Single(d => d.Id == "d-open");
+        marketplace.ReplaceDispute(dispute with
+        {
+            Status = DisputeStatus.Resolved,
+            ResolvedAt = dispute.OpenedAt.AddDays(1),
+            Resolution = "Kept as delivered.",
+        });
+        var order = await marketplace.GetOrderAsync("k", "o-open", Ct);
+        var payment = await marketplace.GetPaymentAsync("k", "p-o-open", Ct);
+
+        var result = await marketplace.RefundPaymentsAsync(KClawback("o-open"), Ct);
+
+        // The check sees the resolved dispute in the state, not the Open one of the seed.
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable), result);
+        Assert.Equal(order, await marketplace.GetOrderAsync("k", "o-open", Ct));
+        Assert.Equal(payment, await marketplace.GetPaymentAsync("k", "p-o-open", Ct));
+        Assert.Equal(
+            DisputeStatus.Resolved,
+            (await marketplace.GetUserHistoryAsync("k", "c1", Ct))!.Disputes.Single(d => d.Id == "d-open").Status);
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_DisputeOpenedInTheState_Refunds()
+    {
+        // o-review's dispute is UnderReview in the seed; reopened in the state, the clawback goes through.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+        Assert.IsType<PaymentRefundResult.Refused>(await marketplace.RefundPaymentsAsync(KClawback("o-review") with { IdempotencyKey = "first" }, Ct));
+        var dispute = (await marketplace.GetUserHistoryAsync("k", "c1", Ct))!.Disputes.Single(d => d.Id == "d-review");
+        marketplace.ReplaceDispute(dispute with { Status = DisputeStatus.Open });
+
+        var result = await marketplace.RefundPaymentsAsync(KClawback("o-review"), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refunded(["p-o-review"], 40m, "USD", Replayed: false), result, RefundedComparer);
+        Assert.Equal(OrderStatus.Cancelled, (await marketplace.GetOrderAsync("k", "o-review", Ct))?.Status);
+    }
+
+    [Fact]
+    public void ReplaceDispute_UnknownDispute_Throws()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.Parse(SeedJson.Clawbacks));
+        var unknown = new Dispute("d-missing", "k", "o-open", "c1", "Reason", DisputeStatus.Open, DateTimeOffset.UnixEpoch, null, null);
+
+        Assert.Throws<KeyNotFoundException>(() => marketplace.ReplaceDispute(unknown));
+        Assert.Throws<KeyNotFoundException>(() => marketplace.ReplaceDispute(unknown with { Id = "d-open", TenantId = "nope" }));
+        Assert.Throws<ArgumentNullException>(() => marketplace.ReplaceDispute(null!));
     }
 
     [Fact]
@@ -892,29 +945,36 @@ public class InMemoryMarketplaceRefundTests
         Assert.Equal([DisputeStatus.Open], RefundEligibility.ClawbackDisputeStatuses);
     }
 
-    private static Dispute EligibilityDispute(string orderId, DisputeStatus status) =>
-        new("d-" + orderId, "t", orderId, "c1", "Reason", status, DateTimeOffset.UnixEpoch, null, null);
+    private static Dispute EligibilityDispute(string orderId, DisputeStatus status, string openedById = "c1") =>
+        new("d-" + orderId, "t", orderId, openedById, "Reason", status, DateTimeOffset.UnixEpoch, null, null);
 
     [Fact]
-    public void HasClawbackDispute_OnlyAnOpenDisputeOnThatOrder()
+    public void HasClawbackDispute_OnlyAnOpenDisputeOnThatOrderOpenedByItsClient()
     {
-        Assert.True(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.Open)]));
+        Assert.True(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.Open)]));
         Assert.True(RefundEligibility.HasClawbackDispute(
-            "o-1", [EligibilityDispute("o-1", DisputeStatus.Resolved), EligibilityDispute("o-1", DisputeStatus.Open)]));
+            "o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.Resolved), EligibilityDispute("o-1", DisputeStatus.Open)]));
+        Assert.True(RefundEligibility.HasClawbackDispute(
+            "o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.Open, "f1"), EligibilityDispute("o-1", DisputeStatus.Open)]));
 
-        Assert.False(RefundEligibility.HasClawbackDispute("o-1", []));
-        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.UnderReview)]));
-        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-1", DisputeStatus.Resolved)]));
-        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("o-2", DisputeStatus.Open)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", []));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.UnderReview)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.Resolved)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("o-2", DisputeStatus.Open)]));
+        // Opened by someone other than the client: the freelancer, or anyone else.
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("o-1", DisputeStatus.Open, "f1")]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c2", [EligibilityDispute("o-1", DisputeStatus.Open)]));
         // Ids compare ordinally and case-sensitively.
-        Assert.False(RefundEligibility.HasClawbackDispute("o-1", [EligibilityDispute("O-1", DisputeStatus.Open)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "c1", [EligibilityDispute("O-1", DisputeStatus.Open)]));
+        Assert.False(RefundEligibility.HasClawbackDispute("o-1", "C1", [EligibilityDispute("o-1", DisputeStatus.Open)]));
     }
 
     [Fact]
     public void HasClawbackDispute_NullArguments_Throw()
     {
-        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute(null!, []));
-        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute("o-1", null!));
+        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute(null!, "c1", []));
+        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute("o-1", null!, []));
+        Assert.Throws<ArgumentNullException>(() => RefundEligibility.HasClawbackDispute("o-1", "c1", null!));
     }
 
     [Fact]

@@ -31,15 +31,18 @@ public static class RefundEligibility
         Array.AsReadOnly(new[] { DisputeStatus.Open });
 
     /// <summary>
-    /// Whether <paramref name="disputes"/> holds a dispute record on the order <paramref name="orderId"/> (compared
-    /// ordinally) whose status is in <see cref="ClawbackDisputeStatuses"/>. A clawback needs one, so an order whose
-    /// status no longer matches its dispute records cannot be clawed back.
+    /// Whether <paramref name="disputes"/> holds a dispute record on the order <paramref name="orderId"/>, opened by the
+    /// order's client <paramref name="clientId"/> (both compared ordinally), whose status is in
+    /// <see cref="ClawbackDisputeStatuses"/>. A clawback needs one, so an order whose status no longer matches its
+    /// dispute records cannot be clawed back, and a dispute opened by the freelancer never leads to one.
     /// </summary>
-    public static bool HasClawbackDispute(string orderId, IEnumerable<Dispute> disputes)
+    public static bool HasClawbackDispute(string orderId, string clientId, IEnumerable<Dispute> disputes)
     {
         ArgumentNullException.ThrowIfNull(orderId);
+        ArgumentNullException.ThrowIfNull(clientId);
         ArgumentNullException.ThrowIfNull(disputes);
         return disputes.Any(dispute => string.Equals(dispute.OrderId, orderId, StringComparison.Ordinal)
+            && string.Equals(dispute.OpenedById, clientId, StringComparison.Ordinal)
             && ClawbackDisputeStatuses.Contains(dispute.Status));
     }
 

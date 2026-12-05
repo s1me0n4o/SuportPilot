@@ -129,10 +129,11 @@ internal static class SeedJson
         """;
 
     /// <summary>
-    /// Clawback dispute records. Tenant <c>k</c>: client <c>c1</c>, freelancer <c>f1</c>; five Disputed orders of 40 USD,
-    /// each with one Released payment <c>p-&lt;order&gt;</c>. o-open has the Open dispute d-open; o-review an UnderReview
-    /// and o-resolved a Resolved one; o-none and o-elsewhere have none (d-open is on another order). Tenant <c>k2</c> has
-    /// an order with the same id o-none and an Open dispute on it.
+    /// Clawback dispute records. Tenant <c>k</c>: client <c>c1</c>, freelancer <c>f1</c>; six Disputed orders of 40 USD,
+    /// each with one Released payment <c>p-&lt;order&gt;</c>. o-open has the Open dispute d-open, opened by the client;
+    /// o-review an UnderReview and o-resolved a Resolved one; o-freelancer has the Open dispute d-freelancer, opened by
+    /// the freelancer; o-none and o-elsewhere have none (d-open is on another order). Tenant <c>k2</c> has an order with
+    /// the same id o-none and an Open dispute on it.
     /// </summary>
     public const string Clawbacks = """
         {
@@ -148,19 +149,22 @@ internal static class SeedJson
                 { "id": "o-review", "clientId": "c1", "freelancerId": "f1", "title": "Under review", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
                 { "id": "o-resolved", "clientId": "c1", "freelancerId": "f1", "title": "Resolved", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
                 { "id": "o-none", "clientId": "c1", "freelancerId": "f1", "title": "No dispute", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
-                { "id": "o-elsewhere", "clientId": "c1", "freelancerId": "f1", "title": "Dispute elsewhere", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" }
+                { "id": "o-elsewhere", "clientId": "c1", "freelancerId": "f1", "title": "Dispute elsewhere", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" },
+                { "id": "o-freelancer", "clientId": "c1", "freelancerId": "f1", "title": "Freelancer's dispute", "amount": 40, "currency": "USD", "status": "Disputed", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z" }
               ],
               "payments": [
                 { "id": "p-o-open", "orderId": "o-open", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
                 { "id": "p-o-review", "orderId": "o-review", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
                 { "id": "p-o-resolved", "orderId": "o-resolved", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
                 { "id": "p-o-none", "orderId": "o-none", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
-                { "id": "p-o-elsewhere", "orderId": "o-elsewhere", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" }
+                { "id": "p-o-elsewhere", "orderId": "o-elsewhere", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" },
+                { "id": "p-o-freelancer", "orderId": "o-freelancer", "amount": 40, "currency": "USD", "status": "Released", "createdAt": "2026-01-10T00:00:00Z", "releasedAt": "2026-01-21T00:00:00Z" }
               ],
               "disputes": [
                 { "id": "d-open", "orderId": "o-open", "openedById": "c1", "reason": "Not as agreed", "status": "Open", "openedAt": "2026-01-22T00:00:00Z" },
                 { "id": "d-review", "orderId": "o-review", "openedById": "c1", "reason": "Not as agreed", "status": "UnderReview", "openedAt": "2026-01-22T00:00:00Z" },
-                { "id": "d-resolved", "orderId": "o-resolved", "openedById": "c1", "reason": "Not as agreed", "status": "Resolved", "openedAt": "2026-01-22T00:00:00Z", "resolvedAt": "2026-01-25T00:00:00Z", "resolution": "Kept as delivered." }
+                { "id": "d-resolved", "orderId": "o-resolved", "openedById": "c1", "reason": "Not as agreed", "status": "Resolved", "openedAt": "2026-01-22T00:00:00Z", "resolvedAt": "2026-01-25T00:00:00Z", "resolution": "Kept as delivered." },
+                { "id": "d-freelancer", "orderId": "o-freelancer", "openedById": "f1", "reason": "The client will not accept the delivery", "status": "Open", "openedAt": "2026-01-22T00:00:00Z" }
               ]
             },
             {

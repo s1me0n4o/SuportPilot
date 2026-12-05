@@ -33,8 +33,9 @@ public class MarketplaceWriteToolsTests
         IReadOnlyList<Order> orders, IReadOnlyList<Dispute> disputes, params Payment[] payments) =>
         Create(StubTenant, StubClient, new StubMarketplaceReader(StubTenant, orders, payments, disputes));
 
-    private static Dispute StubDispute(DisputeStatus status = DisputeStatus.Open, string orderId = "ord-stub") =>
-        new("dsp-stub-" + orderId, StubTenant, orderId, StubClient, "Not as agreed.", status, T0.AddDays(11),
+    private static Dispute StubDispute(
+        DisputeStatus status = DisputeStatus.Open, string orderId = "ord-stub", string openedById = StubClient) =>
+        new("dsp-stub-" + orderId + "-" + openedById, StubTenant, orderId, openedById, "Not as agreed.", status, T0.AddDays(11),
             status == DisputeStatus.Resolved ? T0.AddDays(12) : null,
             status == DisputeStatus.Resolved ? "Resolved." : null);
 
@@ -141,7 +142,9 @@ public class MarketplaceWriteToolsTests
         Assert.All(await reader.GetOrderPaymentsAsync("acme", "ord-1008", Ct), payment => Assert.Equal(PaymentStatus.Released, payment.Status));
         var dispute = Assert.Single(history!.Disputes, dispute => dispute.OrderId == "ord-1008");
         Assert.Equal(("dsp-1003", DisputeStatus.Open), (dispute.Id, dispute.Status));
-        Assert.True(RefundEligibility.HasClawbackDispute("ord-1008", history.Disputes));
+        // dsp-1003 was opened by the order's client.
+        Assert.Equal(order!.ClientId, dispute.OpenedById);
+        Assert.True(RefundEligibility.HasClawbackDispute("ord-1008", order.ClientId, history.Disputes));
     }
 
     public static TheoryData<string, DisputeStatus?, string> DisputesThatDoNotAllowAClawback() => new()
@@ -176,6 +179,40 @@ public class MarketplaceWriteToolsTests
         var entry = Assert.Single(logger.Entries);
         Assert.Contains("not_refundable", entry.Message);
         Assert.DoesNotContain("proposed", entry.Message);
+    }
+
+    [Theory]
+    // The order's freelancer opened the Open dispute.
+    [InlineData(StubFreelancer)]
+    // Someone who is neither party opened it.
+    [InlineData("usr-stranger")]
+    public async Task IssueRefund_OpenDisputeNotOpenedByTheClient_NotRefundable(string openedById)
+    {
+        var (tools, reader, logger) = CreateStub(
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute(DisputeStatus.Open, openedById: openedById)],
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10));
+
+        var result = await tools.IssueRefundAsync("ord-stub", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.NotRefundableMessage);
+        Assert.Contains(nameof(reader.GetUserHistoryAsync), reader.Calls);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("not_refundable", entry.Message);
+    }
+
+    [Fact]
+    public async Task IssueRefund_OpenDisputesOfBothParties_TheClientsAllowsAClawback()
+    {
+        var (tools, _, _) = CreateStub(
+            [StubOrder(OrderStatus.Disputed)],
+            [StubDispute(DisputeStatus.Open, openedById: StubFreelancer), StubDispute(DisputeStatus.Open)],
+            StubPayment("pay-a", 100m, PaymentStatus.Released, 10));
+
+        var json = Json(await tools.IssueRefundAsync("ord-stub", Reason, Ct));
+
+        Assert.Equal("clawback", json.GetProperty("kind").GetString());
+        Assert.Equal(["pay-a"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
     }
 
     [Fact]
