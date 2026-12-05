@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -93,6 +93,122 @@ public class PostgresMigrationRunnerIntegrationTests
         Assert.True(await ColumnExistsAsync(schema.DataSource, "kind", "refund_requests"));
         await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[8].Sql);
         Assert.True(await ColumnExistsAsync(schema.DataSource, "kind", "refund_requests"));
+
+        // And the approved amount migration's: the columns stay, the constraints are dropped and added again.
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[9].Sql);
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "approved_amount", "refund_requests"));
+        Assert.True(await ColumnExistsAsync(schema.DataSource, "approved_amount", "refund_decisions"));
+    }
+
+    [Fact]
+    public async Task RefundApprovedAmountMigration_BackfillsDecidedRowsThenRequiresTheAmount()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await NewRunner(schema.DataSource, MigrationCatalog.Embedded.Take(9).ToArray()).MigrateAsync(Ct);
+        var ticketId = Guid.CreateVersion7();
+        await ExecuteAsync(
+            schema.DataSource,
+            $"INSERT INTO tickets (id, tenant_id, requester_id, subject, body, status, created_at) VALUES ('{ticketId}', 'acme', 'usr-1001', 's', 'b', 'Answered', now())");
+        var byStatus = new Dictionary<string, Guid>();
+        foreach (var status in new[] { "Pending", "Approved", "Rejected", "Executed", "Failed", "DeadLettered" })
+        {
+            byStatus[status] = await InsertLegacyRequestAsync(schema.DataSource, ticketId, status);
+        }
+
+        // A legacy Approve and a Reject decision, written before 0010.
+        var legacyApprove = Guid.CreateVersion7();
+        await ExecuteAsync(schema.DataSource, InsertDecision(legacyApprove, byStatus["Approved"], "Approve", approvedAmount: null, withColumn: false));
+        await ExecuteAsync(schema.DataSource, InsertDecision(Guid.CreateVersion7(), byStatus["Rejected"], "Reject", approvedAmount: null, withColumn: false));
+
+        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        Assert.Equal([10], applied.Select(migration => migration.Version));
+        foreach (var (status, id) in byStatus)
+        {
+            await using var read = schema.DataSource.CreateCommand($"SELECT approved_amount FROM refund_requests WHERE id = '{id}'");
+            var expected = status is "Pending" or "Rejected" ? (object)DBNull.Value : 450.00m;
+            Assert.Equal(expected, await read.ExecuteScalarAsync(Ct));
+        }
+
+        // The pre-existing Approve row is accepted with a NULL amount (read as the full amount).
+        await using (var legacy = schema.DataSource.CreateCommand($"SELECT approved_amount FROM refund_decisions WHERE id = '{legacyApprove}'"))
+        {
+            Assert.Equal(DBNull.Value, await legacy.ExecuteScalarAsync(Ct));
+        }
+
+        // An Approved row without approved_amount is refused, and so is an approved_amount above amount or of zero.
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            $"UPDATE refund_requests SET approved_amount = NULL WHERE id = '{byStatus["Approved"]}'",
+            "refund_requests_approved_amount_status_check");
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            $"UPDATE refund_requests SET approved_amount = 450.01 WHERE id = '{byStatus["Approved"]}'",
+            "refund_requests_approved_amount_check");
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            $"UPDATE refund_requests SET approved_amount = 0 WHERE id = '{byStatus["Executed"]}'",
+            "refund_requests_approved_amount_check");
+        // A Pending row with an approved amount is refused too.
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            $"UPDATE refund_requests SET approved_amount = 100 WHERE id = '{byStatus["Pending"]}'",
+            "refund_requests_approved_amount_status_check");
+        await ExecuteAsync(schema.DataSource, $"UPDATE refund_requests SET approved_amount = 225.00 WHERE id = '{byStatus["Approved"]}'");
+
+        // A new Approve decision must carry its amount, within the proposed amount; a Reject decision must not.
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            InsertDecision(Guid.CreateVersion7(), byStatus["Approved"], "Approve", approvedAmount: null),
+            "refund_decisions_approve_amount_required");
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            InsertDecision(Guid.CreateVersion7(), byStatus["Approved"], "Approve", approvedAmount: 450.01m),
+            "refund_decisions_approved_amount_check");
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            InsertDecision(Guid.CreateVersion7(), byStatus["Rejected"], "Reject", approvedAmount: 100m),
+            "refund_decisions_approve_amount_required",
+            "refund_decisions_approved_amount_check");
+        await ExecuteAsync(schema.DataSource, InsertDecision(Guid.CreateVersion7(), byStatus["Approved"], "Approve", approvedAmount: 225.00m));
+        await ExecuteAsync(schema.DataSource, InsertDecision(Guid.CreateVersion7(), byStatus["Rejected"], "Reject", approvedAmount: null));
+
+        // Re-running the SQL keeps the pre-existing row and every constraint.
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[9].Sql);
+        await AssertCheckViolationAsync(
+            schema.DataSource,
+            InsertDecision(Guid.CreateVersion7(), byStatus["Approved"], "Approve", approvedAmount: null),
+            "refund_decisions_approve_amount_required");
+    }
+
+    // A 450.00 USD request for acme ord-1001 in the given status, as written before 0010 (no approved_amount).
+    private static async Task<Guid> InsertLegacyRequestAsync(NpgsqlDataSource dataSource, Guid ticketId, string status)
+    {
+        var id = Guid.CreateVersion7();
+        var decided = status == "Pending" ? "NULL, NULL" : "now(), 'key-a'";
+        var executedAt = status is "Executed" or "Failed" or "DeadLettered" ? "now()" : "NULL";
+        var failure = status == "Failed" ? "'not_client'" : "NULL";
+        await ExecuteAsync(
+            dataSource,
+            "INSERT INTO refund_requests (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by, executed_at, failure_reason, kind) "
+            + $"VALUES ('{id}', 'acme', '{ticketId}', 'usr-1001', 'ord-1001', ARRAY['pay-1001'], 450.00, 'USD', 'r', '{status}', now(), {decided}, {executedAt}, {failure}, 'refund')");
+        return id;
+    }
+
+    private static string InsertDecision(Guid id, Guid requestId, string action, decimal? approvedAmount, bool withColumn = true) =>
+        "INSERT INTO refund_decisions (id, tenant_id, refund_request_id, action, approver, key_name, decided_at, amount, currency, resulting_status"
+        + (withColumn ? ", approved_amount" : "")
+        + $") VALUES ('{id}', 'acme', '{requestId}', '{action}', 'key-a', 'key-a', now(), 450.00, 'USD', '{(action == "Approve" ? "Approved" : "Rejected")}'"
+        + (withColumn ? ", " + (approvedAmount?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "NULL") : "")
+        + ")";
+
+    // A row that breaks several checks is refused by whichever PostgreSQL evaluates first.
+    private static async Task AssertCheckViolationAsync(NpgsqlDataSource dataSource, string sql, params string[] constraints)
+    {
+        var refused = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(dataSource, sql));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, refused.SqlState);
+        Assert.Contains(refused.ConstraintName, constraints);
     }
 
     [Fact]
@@ -110,7 +226,7 @@ public class PostgresMigrationRunnerIntegrationTests
             VALUES ('{existingId}', 'acme', '{ticketId}', 'usr-1001', 'ord-1001', ARRAY['pay-1001'], 450.00, 'USD', 'r', 'Pending', now());
             """);
 
-        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+        var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded.Take(9).ToArray()).MigrateAsync(Ct);
 
         Assert.Equal([9], applied.Select(migration => migration.Version));
         await using (var read = schema.DataSource.CreateCommand($"SELECT kind FROM refund_requests WHERE id = '{existingId}'"))
@@ -164,9 +280,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -216,8 +332,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 

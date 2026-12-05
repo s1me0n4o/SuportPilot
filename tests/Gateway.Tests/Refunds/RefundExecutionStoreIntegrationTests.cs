@@ -103,7 +103,7 @@ public class RefundExecutionStoreIntegrationTests
             await InsertAsync(schema.DataSource, "acme", ticket, "Failed", Utc(), executedAt: Utc(), failureReason: "not_client", legacy: true),
         };
 
-        Assert.Equal([7, 8, 9], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
+        Assert.Equal([7, 8, 9, 10], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
 
         foreach (var id in ids)
         {
@@ -383,6 +383,85 @@ public class RefundExecutionStoreIntegrationTests
         Assert.Equal(RefundRequestKind.Clawback, seen?.Kind);
     }
 
+    [Theory]
+    [InlineData("Executed")]
+    [InlineData("Failed")]
+    public async Task Execute_PartialApproval_SendsAndRecordsTheApprovedAmount(string outcome)
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "Approved", Utc(), approvedAmount: 225.00m);
+        var store = new PostgresRefundExecutionStore(schema.DataSource);
+        var attempt = await ClaimAsync(store, id);
+        var executedAt = Utc();
+        ApprovedRefund? seen = null;
+        var record = outcome == "Executed"
+            ? new RefundExecutionRecord(RefundRequestStatus.Executed, RefundBackendResult.Refunded, null, executedAt, "Your refund of 225.00 USD for order ord-1001 has been issued.")
+            : new RefundExecutionRecord(RefundRequestStatus.Failed, RefundBackendResult.Refused, "amount_mismatch", executedAt, RefundExecutionAnswers.Failed("ord-1001"));
+
+        await store.ExecuteAsync(id, "acme", attempt, (refund, _) =>
+        {
+            seen = refund;
+            return Task.FromResult(record);
+        }, Ct);
+
+        // The callback gets both amounts; the audit row carries the approved one.
+        Assert.Equal((450.00m, 225.00m), (seen?.Amount, seen?.ApprovedAmount));
+        var row = Assert.Single(await ReadExecutionsAsync(schema.DataSource, id));
+        Assert.Equal((outcome, 225.00m, "USD"), (row.Outcome, row.Amount, row.Currency));
+        Assert.Equal((record.TicketAnswer, executedAt), await ReadTicketAsync(schema.DataSource, ticket));
+    }
+
+    [Fact]
+    public async Task Claim_PartialApprovalDeadLettered_RecordsTheApprovedAmount()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "Approved", Utc(), attemptCount: 3, approvedAmount: 225.00m);
+        var now = Utc();
+
+        Assert.IsType<RefundClaimResult.DeadLettered>(await new PostgresRefundExecutionStore(schema.DataSource).ClaimAsync(id, "acme", now, Policy, Ct));
+
+        Assert.Equal(
+            [("executor", 3, now, "DeadLettered", null, null, 225.00m, "USD", "acme")],
+            await ReadExecutionsAsync(schema.DataSource, id));
+    }
+
+    [Fact]
+    public async Task Execute_ApprovedRowWithoutApprovedAmount_ThrowsBeforeTheCallback()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var id = await InsertAsync(schema.DataSource, "acme", ticket, "Approved", Utc());
+        var store = new PostgresRefundExecutionStore(schema.DataSource);
+        var attempt = await ClaimAsync(store, id);
+        var attempts = await ReadAttemptsAsync(schema.DataSource, id);
+
+        // Impossible after migration 0010; forced here by dropping the check in this temporary schema.
+        await ExecuteAsync(schema.DataSource, "ALTER TABLE refund_requests DROP CONSTRAINT refund_requests_approved_amount_status_check");
+        await ExecuteAsync(schema.DataSource, $"UPDATE refund_requests SET approved_amount = NULL WHERE id = '{id}'");
+        var called = false;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ExecuteAsync(id, "acme", attempt, (_, _) =>
+        {
+            called = true;
+            throw new InvalidOperationException("must not be called");
+        }, Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ClaimAsync(id, "acme", Utc(), Policy, Ct));
+
+        Assert.False(called);
+        Assert.Equal(("Approved", null, null), await ReadRequestAsync(schema.DataSource, id));
+        Assert.Equal(attempts, await ReadAttemptsAsync(schema.DataSource, id));
+        Assert.Equal(0L, await CountExecutionsAsync(schema.DataSource, id));
+        Assert.Equal((null, null), await ReadTicketAsync(schema.DataSource, ticket));
+    }
+
     [Fact]
     public async Task ReadLocked_ByColumnName_WhateverTheColumnOrder()
     {
@@ -393,11 +472,11 @@ public class RefundExecutionStoreIntegrationTests
         var nextAttemptAt = Utc().AddMinutes(10);
         var id = await InsertAsync(
             schema.DataSource, "acme", ticket, "Approved", Utc(), attemptCount: 2, lastAttemptAt: Utc(), nextAttemptAt: nextAttemptAt,
-            kind: "clawback");
+            kind: "clawback", approvedAmount: 225.00m);
 
         // The columns reversed, with an extra column first: a positional read would take every value from the wrong column.
         await using (var command = schema.DataSource.CreateCommand("""
-            SELECT 'extra' AS extra, kind, next_attempt_at, attempt_count, status, currency, amount, payment_ids, order_id,
+            SELECT 'extra' AS extra, approved_amount, kind, next_attempt_at, attempt_count, status, currency, amount, payment_ids, order_id,
                 requester_id, ticket_id
             FROM refund_requests WHERE id = $1
             """))
@@ -413,6 +492,7 @@ public class RefundExecutionStoreIntegrationTests
                 (id, "acme", ticket, "usr-1001", "ord-1001", 450.00m, "USD", RefundRequestKind.Clawback),
                 (refund.Id, refund.TenantId, refund.TicketId, refund.RequesterId, refund.OrderId, refund.Amount, refund.Currency, refund.Kind));
             Assert.Equal(["pay-1", "pay-2"], refund.PaymentIds);
+            Assert.Equal(225.00m, refund.ApprovedAmount);
             Assert.Equal((RefundRequestStatus.Approved, 2, (DateTimeOffset?)nextAttemptAt), (locked.Status, locked.AttemptCount, locked.NextAttemptAt));
         }
 
@@ -745,9 +825,12 @@ public class RefundExecutionStoreIntegrationTests
         DateTimeOffset? lastAttemptAt = null,
         DateTimeOffset? nextAttemptAt = null,
         bool legacy = false,
-        string kind = "refund")
+        string kind = "refund",
+        decimal? approvedAmount = null)
     {
         var id = Guid.CreateVersion7();
+        // An approved row (Approved and later) has an approved amount: the full 450.00 unless given.
+        approvedAmount ??= status is "Approved" or "Executed" or "Failed" or "DeadLettered" ? 450.00m : null;
         await using var command = dataSource.CreateCommand(legacy
             ? """
                 INSERT INTO refund_requests
@@ -759,9 +842,10 @@ public class RefundExecutionStoreIntegrationTests
             : """
                 INSERT INTO refund_requests
                     (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at,
-                     decided_at, decided_by, executed_at, failure_reason, kind, attempt_count, last_attempt_at, next_attempt_at)
+                     decided_at, decided_by, executed_at, failure_reason, kind, attempt_count, last_attempt_at, next_attempt_at,
+                     approved_amount)
                 VALUES ($1, $2, $3, 'usr-1001', 'ord-1001', ARRAY['pay-1', 'pay-2'], 450.00, 'USD', 'Wrong logo', $4, now(),
-                     $5, $6, $7, $8, $9, $10, $11, $12)
+                     $5, $6, $7, $8, $9, $10, $11, $12, $13)
                 """);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
@@ -777,6 +861,7 @@ public class RefundExecutionStoreIntegrationTests
             command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = attemptCount });
             command.Parameters.Add(new NpgsqlParameter { Value = (object?)lastAttemptAt ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.TimestampTz });
             command.Parameters.Add(new NpgsqlParameter { Value = (object?)nextAttemptAt ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.TimestampTz });
+            command.Parameters.Add(new NpgsqlParameter { Value = (object?)approvedAmount ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
         }
 
         await command.ExecuteNonQueryAsync(Ct);

@@ -18,6 +18,7 @@ public sealed partial class AnsweringTicketHandler : ITicketHandler
 {
     public const string RefundRequestCreated = "refund_request_created";
     public const string RefundRequestExists = "refund_request_exists";
+    public const string RefundNothingLeft = "refund_nothing_left";
 
     private readonly ITicketAnswerStore _store;
     private readonly ITicketAnswerer _answerer;
@@ -77,6 +78,10 @@ public sealed partial class AnsweringTicketHandler : ITicketHandler
             case AnswerSaveResult.RefundAlreadyPending:
                 LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
                 LogRefundRequest(_logger, ticket.TicketId, ticket.TenantId, RefundRequestExists);
+                break;
+            case AnswerSaveResult.NothingLeftToRefund:
+                LogAnswered(_logger, ticket.TicketId, ticket.TenantId);
+                LogRefundRequest(_logger, ticket.TicketId, ticket.TenantId, RefundNothingLeft);
                 break;
             default:
                 LogAnswered(_logger, ticket.TicketId, ticket.TenantId);

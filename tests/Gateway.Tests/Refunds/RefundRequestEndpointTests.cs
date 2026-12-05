@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -105,13 +106,17 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
 
         var first = items[0];
         Assert.Equal(
-            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "currency", "reason", "status", "kind", "createdAt", "decidedAt", "decidedBy", "approvedBy", "requiredApprovals"],
+            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "approvedAmount", "refundedAmount", "reservedAmount", "remainingAmount", "currency", "reason", "status", "kind", "createdAt", "decidedAt", "decidedBy", "approvedBy", "requiredApprovals"],
             first.EnumerateObject().Select(property => property.Name));
         Assert.Equal(older.TicketId, first.GetProperty("ticketId").GetGuid());
         Assert.Equal("usr-1001", first.GetProperty("requesterId").GetString());
         Assert.Equal("ord-older", first.GetProperty("orderId").GetString());
         Assert.Equal(["pay-1001"], first.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
         Assert.Equal(450.00m, first.GetProperty("amount").GetDecimal());
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("approvedAmount").ValueKind);
+        Assert.Equal(0m, first.GetProperty("refundedAmount").GetDecimal());
+        Assert.Equal(0m, first.GetProperty("reservedAmount").GetDecimal());
+        Assert.Equal(450.00m, first.GetProperty("remainingAmount").GetDecimal());
         Assert.Equal("USD", first.GetProperty("currency").GetString());
         Assert.Equal(Reason, first.GetProperty("reason").GetString());
         Assert.Equal("refund", first.GetProperty("kind").GetString());
@@ -184,7 +189,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal(1, root.GetProperty("requiredApprovals").GetInt32());
 
         Assert.Equal(
-            new RefundDecisionCommand(request.Id, Acme, expectedAction, TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeApproverName, Now),
+            new RefundDecisionCommand(request.Id, Acme, expectedAction, TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeApproverName, Now, null),
             Assert.Single(store.DecideCalls));
         Assert.Equal(expected, Assert.Single(store.Decisions).ResultingStatus);
 
@@ -521,6 +526,403 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal([1, 2], items.Select(item => item.GetProperty("requiredApprovals").GetInt32()));
     }
 
+    [Fact]
+    public async Task Approve_PartialAmount_RecordsApprovedAmount()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 225.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal("Approved", root.GetProperty("status").GetString());
+        Assert.Equal(450.00m, root.GetProperty("amount").GetDecimal());
+        Assert.Equal(225.00m, root.GetProperty("approvedAmount").GetDecimal());
+        Assert.Equal(1, root.GetProperty("requiredApprovals").GetInt32());
+        Assert.Equal(225.00m, Assert.Single(store.DecideCalls).Amount);
+        Assert.Equal((RefundRequestStatus.Approved, 225.00m), (store.Get(request.Id).Status, store.Get(request.Id).ApprovedAmount));
+        // The amount is never logged.
+        Assert.DoesNotContain("225", logs.AllText);
+        Assert.DoesNotContain("450", logs.AllText);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{}")]
+    [InlineData("""{"amount": 450.00}""")]
+    [InlineData("""{"amount": 450}""")]
+    [InlineData(" { } ")]
+    public async Task Approve_NoBody_ApprovesFullAmount(string? json)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, json);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal("Approved", root.GetProperty("status").GetString());
+        Assert.Equal(root.GetProperty("amount").GetDecimal(), root.GetProperty("approvedAmount").GetDecimal());
+        Assert.Equal(450.00m, store.Get(request.Id).ApprovedAmount);
+    }
+
+    [Fact]
+    public async Task Approve_EmptyBodyWithoutContentType_ApprovesFullAmount()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(
+            client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover, new ByteArrayContent([]));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Null(Assert.Single(store.DecideCalls).Amount);
+        Assert.Equal(450.00m, store.Get(request.Id).ApprovedAmount);
+    }
+
+    [Theory]
+    [InlineData("""{"amount": 0}""")]
+    [InlineData("""{"amount": 0.00}""")]
+    [InlineData("""{"amount": -1}""")]
+    [InlineData("""{"amount": 225.001}""")]
+    [InlineData("""{"amount": 0.001}""")]
+    [InlineData("""{"amount": 225.0001}""")]
+    [InlineData("""{"amount": 225.00100}""")]
+    [InlineData("""{"amount": "225"}""")]
+    [InlineData("""{"amount": null}""")]
+    [InlineData("""{"amount": true}""")]
+    [InlineData("""{"amount": {}}""")]
+    [InlineData("""{"amount": [225]}""")]
+    [InlineData("""{"amount": 1e400}""")]
+    [InlineData("""{"amount": 1, "currency": "USD"}""")]
+    [InlineData("""{"Amount": 225}""")]
+    [InlineData("""{"amount": 225, "amount": 100}""")]
+    [InlineData("""[]""")]
+    [InlineData("""225""")]
+    [InlineData("""null""")]
+    [InlineData("""{"amount": 225""")]
+    [InlineData("""not json""")]
+    [InlineData("""{"amount": 225} {}""")]
+    public async Task Approve_InvalidAmountBody_400(string json)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, json);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(["amount"], root.GetProperty("errors").EnumerateObject().Select(property => property.Name));
+        Assert.Empty(store.DecideCalls);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+    }
+
+    [Theory]
+    [InlineData("450.01")]
+    [InlineData("1000")]
+    [InlineData("9999999999999.99")]
+    public async Task Approve_AmountAboveRequested_400(string amount)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, $$"""{"amount": {{amount}}}""");
+
+        await AssertProblemAsync(response, HttpStatusCode.BadRequest, RefundRequestEndpoints.AmountTooHighTitle);
+        Assert.Equal(
+            "The approved amount must be more than zero and at most the requested amount.", RefundRequestEndpoints.AmountTooHighTitle);
+        Assert.Single(store.DecideCalls);
+        Assert.Empty(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+        Assert.Contains(logs.Lines, line => line.Contains("amount_too_high", StringComparison.Ordinal));
+        Assert.DoesNotContain(amount, logs.AllText);
+    }
+
+    [Fact]
+    public async Task Approve_BodyTooLarge_413()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+        var json = $$"""{"amount": 225.00{{new string(' ', RefundRequestEndpoints.MaxApproveBodySize)}}}""";
+        Assert.Equal(1024, RefundRequestEndpoints.MaxApproveBodySize);
+
+        // With a Content-Length, and streamed without one.
+        using var declared = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, json);
+        using var streamed = await SendAsync(
+            client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover,
+            new UnknownLengthContent(Encoding.UTF8.GetBytes(json)));
+
+        await AssertProblemAsync(declared, HttpStatusCode.RequestEntityTooLarge, RequestBodySizeLimitMiddleware.TooLargeTitle);
+        await AssertProblemAsync(streamed, HttpStatusCode.RequestEntityTooLarge, RequestBodySizeLimitMiddleware.TooLargeTitle);
+        Assert.Empty(store.DecideCalls);
+
+        // A body of exactly the limit is accepted.
+        var padded = """{"amount": 225.00}""";
+        padded = padded[..^1] + new string(' ', RefundRequestEndpoints.MaxApproveBodySize - padded.Length) + "}";
+        Assert.Equal(RefundRequestEndpoints.MaxApproveBodySize, Encoding.UTF8.GetByteCount(padded));
+        using var atLimit = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, padded);
+        Assert.Equal(HttpStatusCode.OK, atLimit.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("text/plain")]
+    [InlineData("application/x-www-form-urlencoded")]
+    [InlineData("application/xml")]
+    public async Task Approve_NonJsonContentType_415(string mediaType)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(
+            client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", TestApiKeys.AcmeApprover,
+            new StringContent("""{"amount": 225.00}""", Encoding.UTF8, mediaType));
+
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+        Assert.Empty(store.DecideCalls);
+    }
+
+    [Fact]
+    public async Task Approve_InvalidBody_AuthenticationAndRateLimitComeFirst()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: RateLimitOfTwo);
+
+        using var noKey = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/approve", null, Json("[]"));
+        using var wrongRole = await ApproveAsync(client, request.Id, TestApiKeys.Acme, "[]");
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, "[]");
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, "[]");
+        using var limited = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, "[]");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, noKey.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, wrongRole.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, first.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, second.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        Assert.Empty(store.DecideCalls);
+    }
+
+    [Fact]
+    public async Task TwoApprovers_MustApproveSameAmount()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, settings: AcmeUsdThreshold);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 300.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal("Pending", pending.GetProperty("status").GetString());
+        Assert.Equal(300.00m, pending.GetProperty("approvedAmount").GetDecimal());
+        Assert.Equal(450.00m, pending.GetProperty("amount").GetDecimal());
+        Assert.Equal(2, pending.GetProperty("requiredApprovals").GetInt32());
+
+        // The list shows the first approval's amount too.
+        using (var list = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeSecondApprover))
+        {
+            var item = Assert.Single((await ReadJsonAsync(list)).GetProperty("items").EnumerateArray());
+            Assert.Equal(300.00m, item.GetProperty("approvedAmount").GetDecimal());
+        }
+
+        // An omitted amount is the full amount, and 250.00 is another amount: both get 409 and change nothing.
+        foreach (var json in new string?[] { null, "{}", """{"amount": 250.00}""", """{"amount": 300.01}""" })
+        {
+            using var differs = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, json);
+            await AssertProblemAsync(differs, HttpStatusCode.Conflict, RefundRequestEndpoints.AmountDiffersTitle);
+        }
+
+        Assert.Equal(
+            "Every approval must approve the same amount. Approve the amount of the first approval, or reject the request.",
+            RefundRequestEndpoints.AmountDiffersTitle);
+        Assert.Single(store.Decisions);
+        Assert.Equal((RefundRequestStatus.Pending, 300.00m), (store.Get(request.Id).Status, store.Get(request.Id).ApprovedAmount));
+        Assert.Contains(logs.Lines, line => line.Contains("amount_differs", StringComparison.Ordinal));
+        Assert.DoesNotContain("300", logs.AllText);
+        Assert.DoesNotContain("250", logs.AllText);
+
+        using var same = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 300}""");
+
+        Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+        var approved = await ReadJsonAsync(same);
+        Assert.Equal("Approved", approved.GetProperty("status").GetString());
+        Assert.Equal(300.00m, approved.GetProperty("approvedAmount").GetDecimal());
+        Assert.Equal(
+            [TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeSecondApproverPerson],
+            approved.GetProperty("approvedBy").EnumerateArray().Select(item => item.GetString()));
+        Assert.Equal(300.00m, store.Get(request.Id).ApprovedAmount);
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task TwoApprovers_FullFirstApproval_SecondWithoutBodyApproves()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+        using var partial = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 225.00}""");
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(450.00m, (await ReadJsonAsync(first)).GetProperty("approvedAmount").GetDecimal());
+        await AssertProblemAsync(partial, HttpStatusCode.Conflict, RefundRequestEndpoints.AmountDiffersTitle);
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        Assert.Equal(450.00m, (await ReadJsonAsync(second)).GetProperty("approvedAmount").GetDecimal());
+    }
+
+    [Fact]
+    public async Task TwoApprovers_SameApproverWithAnotherAmount_IsSameApprover()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 300.00}""");
+        using var again = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 250.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        await AssertProblemAsync(again, HttpStatusCode.Conflict, RefundRequestEndpoints.SameApproverTitle);
+        Assert.Single(store.Decisions);
+    }
+
+    [Fact]
+    public async Task PartialApproval_DoesNotLowerRequiredApprovals()
+    {
+        // 450.00 USD is above the 400 USD threshold; approving 100.00 of it still needs two approvers.
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 100.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var root = await ReadJsonAsync(first);
+        Assert.Equal("Pending", root.GetProperty("status").GetString());
+        Assert.Equal(2, root.GetProperty("requiredApprovals").GetInt32());
+        Assert.Equal(100.00m, root.GetProperty("approvedAmount").GetDecimal());
+
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 100.00}""");
+        Assert.Equal("Approved", (await ReadJsonAsync(second)).GetProperty("status").GetString());
+        Assert.Equal(100.00m, store.Get(request.Id).ApprovedAmount);
+    }
+
+    [Fact]
+    public async Task Clawback_PartialAmount_NeedsTwoApprovers()
+    {
+        var request = Request(orderId: "ord-1008", amount: 250.00m, currency: "EUR", kind: RefundRequestKind.Clawback);
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: [new("Refunds:SecondApprovalThresholds:acme:EUR", "1000")]);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 100.00}""");
+
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(("Pending", 2, 100.00m), (
+            pending.GetProperty("status").GetString(),
+            pending.GetProperty("requiredApprovals").GetInt32(),
+            pending.GetProperty("approvedAmount").GetDecimal()));
+
+        using var differs = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover);
+        await AssertProblemAsync(differs, HttpStatusCode.Conflict, RefundRequestEndpoints.AmountDiffersTitle);
+
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 100.00}""");
+        var approved = await ReadJsonAsync(second);
+        Assert.Equal(("Approved", "clawback", 100.00m), (
+            approved.GetProperty("status").GetString(),
+            approved.GetProperty("kind").GetString(),
+            approved.GetProperty("approvedAmount").GetDecimal()));
+    }
+
+    [Fact]
+    public async Task Approve_UnknownIdWithAmount_404()
+    {
+        var otherTenants = Request();
+        var store = new FakeRefundRequestStore().Add(Other, otherTenants);
+        using var client = CreateClient(store);
+
+        // A valid amount, and one above the other tenant's amount: neither reveals the request.
+        foreach (var json in new[] { """{"amount": 225.00}""", """{"amount": 9999.00}""" })
+        {
+            using var unknown = await ApproveAsync(client, Guid.CreateVersion7(), TestApiKeys.AcmeApprover, json);
+            using var foreign = await ApproveAsync(client, otherTenants.Id, TestApiKeys.AcmeApprover, json);
+
+            Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+            Assert.Equal(string.Empty, await unknown.Content.ReadAsStringAsync(Ct));
+            Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+            Assert.Equal(string.Empty, await foreign.Content.ReadAsStringAsync(Ct));
+        }
+
+        Assert.Empty(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(otherTenants.Id).Status);
+    }
+
+    [Theory]
+    [InlineData("""{"amount": 225.00}""", "application/json")]
+    [InlineData("""{"amount": -1}""", "application/json")]
+    [InlineData("not json", "text/plain")]
+    public async Task Reject_WithBody_IgnoresBody(string body, string mediaType)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(
+            client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/reject", TestApiKeys.AcmeApprover,
+            new StringContent(body, Encoding.UTF8, mediaType));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal("Rejected", root.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("approvedAmount").ValueKind);
+        Assert.Null(Assert.Single(store.DecideCalls).Amount);
+        Assert.Equal(RefundRequestStatus.Rejected, store.Get(request.Id).Status);
+    }
+
+    [Fact]
+    public async Task Approve_PartialAmount_StoreFailure_Gets503()
+    {
+        var logs = new CapturingLoggerProvider();
+        var store = new FakeRefundRequestStore { ExceptionToThrow = new InvalidOperationException(SecretDetail) }.Add(Acme, Request());
+        using var client = CreateClient(store, loggerProvider: logs);
+
+        using var response = await ApproveAsync(client, Guid.CreateVersion7(), TestApiKeys.AcmeApprover, """{"amount": 225.00}""");
+
+        await AssertUnavailableAsync(response);
+        Assert.Equal(225.00m, Assert.Single(store.DecideCalls).Amount);
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+        Assert.DoesNotContain("225", logs.AllText);
+    }
+
+    [Theory]
+    [InlineData(RefundAction.Reject, "225.00")]
+    [InlineData(RefundAction.Approve, "0")]
+    [InlineData(RefundAction.Approve, "-5")]
+    [InlineData(RefundAction.Approve, "225.001")]
+    public async Task FakeStore_InvalidAmount_Throws(RefundAction action, string amount)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var command = new RefundDecisionCommand(
+            request.Id, Acme, action, "jane", "jane-key", Now, decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DecideAsync(command, Ct));
+
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+        Assert.Empty(store.Decisions);
+    }
+
     [Theory]
     [InlineData("Refunds:SecondApprovalThresholds:ACME:USD", "400")]
     [InlineData("Refunds:SecondApprovalThresholds:acme:usd", "400")]
@@ -681,6 +1083,593 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal((60, TimeSpan.FromMinutes(1)), (rateLimit.PermitLimit, rateLimit.Window));
     }
 
+    [Fact]
+    public async Task List_ShowsRefundedAndRemainingAmounts()
+    {
+        var none = Request(created: Created, orderId: "ord-none");
+        var partial = Request(created: Created.AddMinutes(1), orderId: "ord-partial");
+        var full = Request(created: Created.AddMinutes(2), orderId: "ord-full");
+        var unknown = Request(created: Created.AddMinutes(3), orderId: "ord-unknown");
+        var store = new FakeRefundRequestStore().Add(Acme, none).Add(Acme, partial).Add(Acme, full).Add(Acme, unknown);
+        var balances = new FakeRefundBalanceReader()
+            .Set("ord-partial", new RefundBalance(225.00m, 225.00m))
+            .Set("ord-full", new RefundBalance(450.00m, 0.00m))
+            .Set("ord-unknown", null);
+        using var client = CreateClient(store, balances: balances);
+
+        using var response = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var items = (await ReadJsonAsync(response)).GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal([none.Id, partial.Id, full.Id, unknown.Id], items.Select(item => item.GetProperty("id").GetGuid()));
+        Assert.Equal((0m, 450.00m), Balance(items[0]));
+        Assert.Equal((225.00m, 225.00m), Balance(items[1]));
+        Assert.Equal((450.00m, 0.00m), Balance(items[2]));
+        Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (items[3].GetProperty("refundedAmount").ValueKind, items[3].GetProperty("remainingAmount").ValueKind));
+        Assert.All(balances.Calls, call => Assert.Equal(Acme, call.TenantId));
+    }
+
+    [Fact]
+    public async Task List_BalanceReadFails_StillListsWithUnknownAmounts()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader { ExceptionToThrow = new InvalidOperationException(SecretDetail) };
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, balances: balances);
+
+        using var response = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var item = Assert.Single((await ReadJsonAsync(response)).GetProperty("items").EnumerateArray());
+        Assert.Equal(request.Id, item.GetProperty("id").GetGuid());
+        Assert.Equal(450.00m, item.GetProperty("amount").GetDecimal());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("refundedAmount").ValueKind);
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("remainingAmount").ValueKind);
+        Assert.Contains(logs.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal)
+            && line.Contains(request.Id.ToString(), StringComparison.Ordinal)
+            && line.Contains("InvalidOperationException", StringComparison.Ordinal));
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+    }
+
+    [Fact]
+    public async Task List_RealMarketplace_ShowsTheLiveRefundedAmount()
+    {
+        // acme ord-1001 has one held payment, pay-1001, of 450.00 USD.
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        IServiceProvider? services = null;
+        using var client = CreateClient(store, realMarketplace: true, onCreated: provider => services = provider);
+        var writer = services!.GetRequiredService<SupportPilot.Marketplace.IMarketplaceRefundWriter>();
+
+        Assert.Equal((0m, 450.00m), Balance(await ListSingleAsync(client)));
+
+        await writer.RefundPaymentsAsync(Refund("key-1", 225.00m), Ct);
+        Assert.Equal((225.00m, 225.00m), Balance(await ListSingleAsync(client)));
+
+        await writer.RefundPaymentsAsync(Refund("key-2", 225.00m), Ct);
+        Assert.Equal((450.00m, 0.00m), Balance(await ListSingleAsync(client)));
+    }
+
+    [Fact]
+    public async Task Approve_AboveRemaining_409AndTheRemainingAmountApproves()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(225.00m, 225.00m));
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, balances: balances);
+
+        // The full default and anything above 225.00 are refused, and nothing is written.
+        foreach (var json in new string?[] { null, "{}", """{"amount": 450.00}""", """{"amount": 225.01}""" })
+        {
+            using var refused = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, json);
+            await AssertExceedsRemainingAsync(refused, 225.00m);
+        }
+
+        Assert.Empty(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+        Assert.Contains(logs.Lines, line => line.Contains(RefundRequestEndpoints.AmountExceedsRemainingCode, StringComparison.Ordinal));
+        Assert.DoesNotContain("225", logs.AllText);
+
+        using var approved = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 225.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, approved.StatusCode);
+        var root = await ReadJsonAsync(approved);
+        Assert.Equal("Approved", root.GetProperty("status").GetString());
+        Assert.Equal(225.00m, root.GetProperty("approvedAmount").GetDecimal());
+        Assert.Equal((225.00m, 225.00m), Balance(root));
+        Assert.Equal((RefundRequestStatus.Approved, 225.00m), (store.Get(request.Id).Status, store.Get(request.Id).ApprovedAmount));
+        Assert.Single(store.Decisions);
+    }
+
+    [Fact]
+    public async Task Approve_FullyRefundedOrder_CanOnlyBeRejected()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(450.00m, 0.00m));
+        using var client = CreateClient(store, balances: balances);
+
+        foreach (var json in new string?[] { null, """{"amount": 0.01}""" })
+        {
+            using var refused = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, json);
+            await AssertExceedsRemainingAsync(refused, 0.00m);
+        }
+
+        Assert.Empty(store.Decisions);
+
+        using var rejected = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/reject", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        var root = await ReadJsonAsync(rejected);
+        Assert.Equal("Rejected", root.GetProperty("status").GetString());
+        Assert.Equal((450.00m, 0.00m), Balance(root));
+        Assert.Equal(RefundRequestStatus.Rejected, store.Get(request.Id).Status);
+    }
+
+    [Fact]
+    public async Task TwoApprovers_BothApproveTheRemainingAmount()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(150.00m, 300.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold, balances: balances);
+
+        // The threshold still applies to the proposed 450.00, so two approvers are needed.
+        using (var full = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover))
+        {
+            await AssertExceedsRemainingAsync(full, 300.00m);
+        }
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 300.00}""");
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal("Pending", (await ReadJsonAsync(first)).GetProperty("status").GetString());
+
+        using (var full = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover))
+        {
+            // The omitted amount (450.00) differs from the first approval's amount, which comes first.
+            await AssertProblemAsync(full, HttpStatusCode.Conflict, RefundRequestEndpoints.AmountDiffersTitle);
+        }
+
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 300.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        var root = await ReadJsonAsync(second);
+        Assert.Equal(("Approved", 300.00m), (root.GetProperty("status").GetString(), root.GetProperty("approvedAmount").GetDecimal()));
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task TwoApprovers_RemainingShrinksAfterTheFirstApproval_SecondGets409()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader();
+        using var client = CreateClient(store, settings: AcmeUsdThreshold, balances: balances);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+
+        // Another request for the order was executed in between: only 225.00 is left.
+        balances.Set("ord-1001", new RefundBalance(225.00m, 225.00m));
+        foreach (var json in new string?[] { null, """{"amount": 450.00}""" })
+        {
+            using var refused = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, json);
+            await AssertExceedsRemainingAsync(refused, 225.00m);
+        }
+
+        Assert.Single(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+
+        using var rejected = await SendAsync(
+            client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/reject", TestApiKeys.AcmeSecondApprover);
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        Assert.Equal(RefundRequestStatus.Rejected, store.Get(request.Id).Status);
+    }
+
+    [Fact]
+    public async Task Approve_RealMarketplace_FullDefaultAfterAPartialRefund_409()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        IServiceProvider? services = null;
+        using var client = CreateClient(store, realMarketplace: true, onCreated: provider => services = provider);
+        await services!.GetRequiredService<SupportPilot.Marketplace.IMarketplaceRefundWriter>()
+            .RefundPaymentsAsync(Refund("earlier", 225.00m), Ct);
+
+        using (var full = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover))
+        {
+            await AssertExceedsRemainingAsync(full, 225.00m);
+        }
+
+        using var exact = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 225.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, exact.StatusCode);
+        var root = await ReadJsonAsync(exact);
+        Assert.Equal(("Approved", 225.00m), (root.GetProperty("status").GetString(), root.GetProperty("approvedAmount").GetDecimal()));
+        Assert.Equal((225.00m, 225.00m), Balance(root));
+    }
+
+    [Fact]
+    public async Task Approve_BalanceReadFailsOrUnknown_503AndWritesNothing()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        var balances = new FakeRefundBalanceReader { ExceptionToThrow = new InvalidOperationException(SecretDetail) };
+        var logs = new CapturingLoggerProvider();
+        using var client = CreateClient(store, loggerProvider: logs, balances: balances);
+
+        using (var failed = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 100.00}"""))
+        {
+            await AssertUnavailableAsync(failed);
+        }
+
+        balances.ExceptionToThrow = null;
+        balances.Set("ord-1001", null);
+        using (var unknown = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover))
+        {
+            await AssertUnavailableAsync(unknown);
+        }
+
+        Assert.Empty(store.Decisions);
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+
+        // A reject does not need the balance.
+        balances.ExceptionToThrow = new InvalidOperationException(SecretDetail);
+        using var rejected = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{request.Id}/reject", TestApiKeys.AcmeApprover);
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        Assert.Equal(JsonValueKind.Null, (await ReadJsonAsync(rejected)).GetProperty("remainingAmount").ValueKind);
+        Assert.Equal(RefundRequestStatus.Rejected, store.Get(request.Id).Status);
+    }
+
+    [Fact]
+    public async Task Approve_UnknownOrOtherTenantId_404WithoutReadingTheBalance()
+    {
+        var other = Request(orderId: "ord-other");
+        var store = new FakeRefundRequestStore().Add(Other, other);
+        var balances = new FakeRefundBalanceReader();
+        using var client = CreateClient(store, balances: balances);
+
+        foreach (var id in new[] { Guid.CreateVersion7(), other.Id })
+        {
+            using var response = await ApproveAsync(client, id, TestApiKeys.AcmeApprover, """{"amount": 1.00}""");
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        }
+
+        Assert.Empty(balances.Calls);
+    }
+
+    [Theory]
+    [InlineData("225.000")]
+    [InlineData("225.0")]
+    [InlineData("225.00000")]
+    [InlineData("225")]
+    public async Task Approve_TrailingZeros_ApprovedWithTwoDecimals(string amount)
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, $$"""{"amount": {{amount}}}""");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("\"approvedAmount\":225.00,", await response.Content.ReadAsStringAsync(Ct));
+        var stored = Assert.Single(store.DecideCalls).Amount;
+        Assert.Equal("225.00", stored?.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // An order of 450.00 USD with a 300 USD threshold.
+    private static KeyValuePair<string, string?>[] AcmeUsdThreshold300 => [new("Refunds:SecondApprovalThresholds:acme:USD", "300")];
+
+    [Fact]
+    public async Task Threshold_SplitOrder_RemainderStillNeedsTwoApprovers()
+    {
+        // 200.00 of the 450.00 order was executed with two approvers; the 250.00 remainder alone is below the threshold,
+        // but the order's total (200.00 + 250.00) is above it.
+        var executed = Request(
+            status: RefundRequestStatus.Executed, created: Created, decidedAt: Now, decidedBy: "john", approvedBy: ["jane", "john"],
+            approvedAmount: 200.00m);
+        var remainder = Request(created: Created.AddHours(1), amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, executed).Add(Acme, remainder);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(200.00m, 250.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal((remainder.Id, 2), (listed.GetProperty("id").GetGuid(), listed.GetProperty("requiredApprovals").GetInt32()));
+
+        using var first = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(("Pending", 2), (pending.GetProperty("status").GetString(), pending.GetProperty("requiredApprovals").GetInt32()));
+
+        using var second = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeSecondApprover);
+        Assert.Equal("Approved", (await ReadJsonAsync(second)).GetProperty("status").GetString());
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task Threshold_FirstRequestBelowTheThreshold_NeedsOneApprover()
+    {
+        var request = Request(amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Approved", 1), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Threshold_RemainderWhoseOrderTotalStaysBelow_NeedsOneApprover()
+    {
+        // Executed 100.00 + this 150.00 = 250.00, at most the threshold. The freed requests (Failed, Rejected), another
+        // order, another currency and another tenant's requests never count.
+        var store = new FakeRefundRequestStore()
+            .Add(Acme, Request(status: RefundRequestStatus.Executed, amount: 100.00m, approvedAmount: 100.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.Failed, approvedAmount: 300.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.Rejected))
+            .Add(Acme, Request(status: RefundRequestStatus.Executed, orderId: "ord-1002", approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.Executed, currency: "EUR", approvedAmount: 450.00m))
+            .Add(Other, Request(status: RefundRequestStatus.Executed, approvedAmount: 450.00m));
+        var remainder = Request(amount: 150.00m);
+        store.Add(Acme, remainder);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(100.00m, 350.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        using var response = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover);
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Approved", 1), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Threshold_DeadLetteredRequest_CountsTowardTheOrderTotalButNotTheCap()
+    {
+        // 200.00 got one approver, the backend refunded it, then the request dead-lettered: its outcome is unknown, so it
+        // counts toward the order total (200.00 + 250.00 is above the threshold). The cap comes from the live balance and
+        // no reservation, so the whole 250.00 can still be approved.
+        var deadLettered = Request(
+            status: RefundRequestStatus.DeadLettered, created: Created, decidedAt: Now, decidedBy: "jane", approvedBy: ["jane"],
+            amount: 200.00m, approvedAmount: 200.00m);
+        var remainder = Request(created: Created.AddHours(1), amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, deadLettered).Add(Acme, remainder);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(200.00m, 250.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal(
+            (2, 0m, 250.00m),
+            (listed.GetProperty("requiredApprovals").GetInt32(), listed.GetProperty("reservedAmount").GetDecimal(),
+                listed.GetProperty("remainingAmount").GetDecimal()));
+
+        using var first = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(
+            ("Pending", 2, 250.00m),
+            (pending.GetProperty("status").GetString(), pending.GetProperty("requiredApprovals").GetInt32(),
+                pending.GetProperty("approvedAmount").GetDecimal()));
+
+        using var second = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeSecondApprover);
+        Assert.Equal("Approved", (await ReadJsonAsync(second)).GetProperty("status").GetString());
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task Threshold_ApprovedSiblingFailsBetweenTwoApprovals_CountDropsAndTheNextApprovalCompletes()
+    {
+        // 200.00 approved and reserved + this 250.00 is above the threshold; once the sibling fails, 250.00 alone is not.
+        var sibling = Request(
+            status: RefundRequestStatus.Approved, created: Created, decidedAt: Now, decidedBy: "jane", amount: 200.00m,
+            approvedAmount: 200.00m);
+        var request = Request(created: Created.AddHours(1), amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, sibling).Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(0m, 450.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(("Pending", 2), (pending.GetProperty("status").GetString(), pending.GetProperty("requiredApprovals").GetInt32()));
+
+        store.Add(Acme, sibling with { Status = RefundRequestStatus.Failed });
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal(
+            ("Pending", 1, 1),
+            (listed.GetProperty("status").GetString(), listed.GetProperty("requiredApprovals").GetInt32(),
+                listed.GetProperty("approvedBy").GetArrayLength()));
+
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover);
+        var approved = await ReadJsonAsync(second);
+        Assert.Equal(
+            ("Approved", 1, 2),
+            (approved.GetProperty("status").GetString(), approved.GetProperty("requiredApprovals").GetInt32(),
+                approved.GetProperty("approvedBy").GetArrayLength()));
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
+    public async Task Threshold_DeadLetteredOfAnotherTenantOrderOrCurrency_NeverCounts()
+    {
+        var store = new FakeRefundRequestStore()
+            .Add(Other, Request(status: RefundRequestStatus.DeadLettered, approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.DeadLettered, orderId: "ord-1002", approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.DeadLettered, currency: "EUR", approvedAmount: 450.00m));
+        var request = Request(amount: 250.00m);
+        store.Add(Acme, request);
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300);
+
+        Assert.Equal(1, (await ListSingleAsync(client)).GetProperty("requiredApprovals").GetInt32());
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Approved", 1), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Threshold_ComesFromStoredRows_NeverFromTheBody()
+    {
+        // A small partial amount in the body does not lower the order total: 200.00 executed + 250.00 proposed.
+        var store = new FakeRefundRequestStore()
+            .Add(Acme, Request(status: RefundRequestStatus.Executed, approvedAmount: 200.00m));
+        var remainder = Request(amount: 250.00m);
+        store.Add(Acme, remainder);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(200.00m, 250.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        using var response = await ApproveAsync(client, remainder.Id, TestApiKeys.AcmeApprover, """{"amount": 10.00}""");
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Pending", 2), (root.GetProperty("status").GetString(), root.GetProperty("requiredApprovals").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Approve_AmountReservedByAnApprovedRequest_409AndTheRestApproves()
+    {
+        // 300.00 of the order is approved and not executed yet, so the marketplace still shows 450.00 refundable.
+        var approved = Request(
+            status: RefundRequestStatus.Approved, created: Created, decidedAt: Now, decidedBy: "jane", approvedAmount: 300.00m);
+        var second = Request(created: Created.AddHours(1));
+        var store = new FakeRefundRequestStore().Add(Acme, approved).Add(Acme, second);
+        using var client = CreateClient(store);
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal(
+            (0m, 300.00m, 150.00m),
+            (listed.GetProperty("refundedAmount").GetDecimal(), listed.GetProperty("reservedAmount").GetDecimal(),
+                listed.GetProperty("remainingAmount").GetDecimal()));
+
+        foreach (var json in new string?[] { null, """{"amount": 150.01}""" })
+        {
+            using var refused = await ApproveAsync(client, second.Id, TestApiKeys.AcmeApprover, json);
+            await AssertExceedsRemainingAsync(refused, 150.00m);
+        }
+
+        Assert.Empty(store.Decisions);
+
+        using var rest = await ApproveAsync(client, second.Id, TestApiKeys.AcmeApprover, """{"amount": 150.00}""");
+
+        Assert.Equal(HttpStatusCode.OK, rest.StatusCode);
+        var root = await ReadJsonAsync(rest);
+        Assert.Equal(("Approved", 150.00m, 300.00m), (
+            root.GetProperty("status").GetString(), root.GetProperty("approvedAmount").GetDecimal(),
+            root.GetProperty("reservedAmount").GetDecimal()));
+    }
+
+    [Fact]
+    public async Task Approve_EverythingReserved_CanOnlyBeRejected()
+    {
+        var store = new FakeRefundRequestStore()
+            .Add(Acme, Request(status: RefundRequestStatus.Approved, approvedAmount: 200.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.Approved, approvedAmount: 250.00m));
+        var request = Request();
+        store.Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var refused = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 0.01}""");
+
+        await AssertExceedsRemainingAsync(refused, 0.00m);
+        Assert.Empty(store.Decisions);
+    }
+
+    [Theory]
+    [InlineData(RefundRequestStatus.Failed)]
+    [InlineData(RefundRequestStatus.DeadLettered)]
+    [InlineData(RefundRequestStatus.Rejected)]
+    public async Task Approve_FailedDeadLetteredOrRejectedRequest_FreesItsReservation(RefundRequestStatus status)
+    {
+        var freed = Request(status: status, approvedAmount: status == RefundRequestStatus.Rejected ? null : 300.00m);
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, freed).Add(Acme, request);
+        using var client = CreateClient(store);
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(("Approved", 450.00m, 0m), (
+            root.GetProperty("status").GetString(), root.GetProperty("approvedAmount").GetDecimal(),
+            root.GetProperty("reservedAmount").GetDecimal()));
+    }
+
+    [Fact]
+    public async Task Approve_AnotherTenantsOrOrdersReservation_NeverCounts()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore()
+            .Add(Other, Request(status: RefundRequestStatus.Approved, approvedAmount: 450.00m))
+            .Add(Acme, Request(status: RefundRequestStatus.Approved, orderId: "ord-1002", approvedAmount: 450.00m))
+            .Add(Acme, request);
+        using var client = CreateClient(store);
+
+        Assert.Equal(0m, (await ListSingleAsync(client)).GetProperty("reservedAmount").GetDecimal());
+
+        using var response = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+
+        Assert.Equal("Approved", (await ReadJsonAsync(response)).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task List_ReservedAmountShownWhenTheBalanceIsUnknown()
+    {
+        var store = new FakeRefundRequestStore().Add(Acme, Request(status: RefundRequestStatus.Approved, approvedAmount: 100.00m));
+        var request = Request();
+        store.Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", null);
+        using var client = CreateClient(store, balances: balances);
+
+        var listed = await ListSingleAsync(client);
+
+        Assert.Equal(100.00m, listed.GetProperty("reservedAmount").GetDecimal());
+        Assert.Equal(JsonValueKind.Null, listed.GetProperty("remainingAmount").ValueKind);
+    }
+
+    private async Task<JsonElement> ListSingleAsync(HttpClient client)
+    {
+        using var response = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return Assert.Single((await ReadJsonAsync(response)).GetProperty("items").EnumerateArray());
+    }
+
+    private static (decimal Refunded, decimal Remaining) Balance(JsonElement item) =>
+        (item.GetProperty("refundedAmount").GetDecimal(), item.GetProperty("remainingAmount").GetDecimal());
+
+    private static SupportPilot.Marketplace.PaymentRefund Refund(string key, decimal amount) =>
+        new("acme", key, "ord-1001", "usr-1001", ["pay-1001"], amount, "USD");
+
+    private async Task AssertExceedsRemainingAsync(HttpResponseMessage response, decimal remaining)
+    {
+        await AssertProblemAsync(response, HttpStatusCode.Conflict, RefundRequestEndpoints.AmountExceedsRemainingTitle);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal("amount_exceeds_remaining", root.GetProperty("code").GetString());
+        Assert.Equal(remaining, root.GetProperty("remainingAmount").GetDecimal());
+    }
+
+    private static StringContent Json(string json) => new(json, Encoding.UTF8, "application/json");
+
+    private static Task<HttpResponseMessage> ApproveAsync(HttpClient client, Guid id, string apiKey, string? json = null) =>
+        SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{id}/approve", apiKey, json is null ? null : Json(json));
+
+    private async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        return document.RootElement.Clone();
+    }
+
+    private async Task AssertProblemAsync(HttpResponseMessage response, HttpStatusCode status, string title)
+    {
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(title, (await ReadJsonAsync(response)).GetProperty("title").GetString());
+    }
+
     private static KeyValuePair<string, string?>[] AcmeUsdThreshold => [new("Refunds:SecondApprovalThresholds:acme:USD", "400")];
 
     private static KeyValuePair<string, string?>[] RateLimitOfTwo => [new("Refunds:RateLimit:PermitLimit", "2")];
@@ -689,7 +1678,10 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         FakeRefundRequestStore store,
         TimeSpan? dependencyTimeout = null,
         ILoggerProvider? loggerProvider = null,
-        IEnumerable<KeyValuePair<string, string?>>? settings = null)
+        IEnumerable<KeyValuePair<string, string?>>? settings = null,
+        FakeRefundBalanceReader? balances = null,
+        bool realMarketplace = false,
+        Action<IServiceProvider>? onCreated = null)
     {
         var factory = _factory.WithWebHostBuilder(builder =>
         {
@@ -706,6 +1698,12 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
                 }
 
                 services.AddSingleton<IRefundRequestStore>(store);
+                // By default nothing of an order has been refunded; realMarketplace keeps the app's live marketplace.
+                if (!realMarketplace)
+                {
+                    services.AddSingleton<IRefundBalanceReader>(balances ?? new FakeRefundBalanceReader());
+                }
+
                 services.AddSingleton<TimeProvider>(new FixedTimeProvider(Now));
                 if (dependencyTimeout is { } timeout)
                 {
@@ -714,14 +1712,17 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
             });
         });
         var client = factory.CreateClient();
-        // The fake applies the same thresholds as the app.
+        // The fake applies the same thresholds and reads the same balances as the app.
         store.Policy = factory.Services.GetRequiredService<RefundApprovalPolicy>();
+        store.Balances = factory.Services.GetRequiredService<IRefundBalanceReader>();
+        onCreated?.Invoke(factory.Services);
         return client;
     }
 
-    private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string method, string path, string? apiKey)
+    private static async Task<HttpResponseMessage> SendAsync(
+        HttpClient client, string method, string path, string? apiKey, HttpContent? content = null)
     {
-        using var request = new HttpRequestMessage(new HttpMethod(method), path);
+        using var request = new HttpRequestMessage(new HttpMethod(method), path) { Content = content };
         if (apiKey is not null)
         {
             request.Headers.TryAddWithoutValidation(ApiKeyAuthenticationHandler.HeaderName, apiKey);
@@ -749,12 +1750,26 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         decimal amount = 450.00m,
         string currency = "USD",
         string[]? approvedBy = null,
-        RefundRequestKind kind = RefundRequestKind.Refund) =>
+        RefundRequestKind kind = RefundRequestKind.Refund,
+        decimal? approvedAmount = null) =>
         new(Guid.CreateVersion7(), Guid.CreateVersion7(), "usr-1001", orderId, ["pay-1001"], amount, currency, Reason, status,
-            kind, created ?? Created, decidedAt, decidedBy, approvedBy ?? []);
+            kind, created ?? Created, decidedAt, decidedBy, approvedBy ?? [], approvedAmount, 0m, 0m);
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    /// <summary>Content without a Content-Length, so the body is streamed (chunked).</summary>
+    private sealed class UnknownLengthContent(byte[] bytes) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            stream.WriteAsync(bytes).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 }

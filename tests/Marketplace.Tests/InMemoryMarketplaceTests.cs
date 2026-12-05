@@ -46,7 +46,7 @@ public class InMemoryMarketplaceTests
 
         Assert.Equal(
             new Payment("pay-1001", "globex", "ord-1001", 1200.00m, "GBP", PaymentStatus.Released,
-                Utc(2026, 8, 3, 9, 5), null, null, Utc(2026, 8, 29, 10, 0)),
+                Utc(2026, 8, 3, 9, 5), null, null, Utc(2026, 8, 29, 10, 0), 0m),
             payment);
     }
 
@@ -63,7 +63,7 @@ public class InMemoryMarketplaceTests
             order);
         Assert.Equal(
             new Payment("pay-1008", "acme", "ord-1008", 250.00m, "EUR", PaymentStatus.Released,
-                Utc(2026, 11, 3, 10, 5), null, null, Utc(2026, 11, 17, 14, 0)),
+                Utc(2026, 11, 3, 10, 5), null, null, Utc(2026, 11, 17, 14, 0), 0m),
             payment);
         Assert.Equal(["pay-1008"], (await _reader.GetOrderPaymentsAsync("acme", "ord-1008", Ct)).Select(p => p.Id));
         Assert.NotNull(history);

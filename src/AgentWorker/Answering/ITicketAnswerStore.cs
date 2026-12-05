@@ -23,6 +23,13 @@ public enum AnswerSaveResult
 
     /// <summary>The answer was saved; the order already had a Pending refund request, so no row was added.</summary>
     RefundAlreadyPending,
+
+    /// <summary>
+    /// The order's Executed and Approved refund requests already refunded or reserved the proposed amount: no row was
+    /// added, and the hand-off
+    /// answer was saved instead of the given one.
+    /// </summary>
+    NothingLeftToRefund,
 }
 
 public interface ITicketAnswerStore
@@ -33,7 +40,11 @@ public interface ITicketAnswerStore
     /// <summary>
     /// Stores the answer and marks the ticket Answered, only while it is still Pending, and, when
     /// <paramref name="refund"/> is set, stores it as a Pending refund request in the same transaction. The request's
-    /// tenant, ticket and requester come from the stored ticket row. Failures roll back and propagate.
+    /// tenant, ticket and requester come from the stored ticket row. Its amount is the proposed amount minus what the
+    /// order's Executed refund requests already refunded and its Approved ones reserved; when nothing is left, no request
+    /// is stored and the hand-off
+    /// answer replaces <paramref name="answer"/> (<see cref="AnswerSaveResult.NothingLeftToRefund"/>). Failures roll back
+    /// and propagate.
     /// </summary>
     Task<AnswerSaveResult> SaveAnswerAsync(
         Guid ticketId,

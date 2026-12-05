@@ -186,4 +186,31 @@ internal static class SeedJson
           ]
         }
         """;
+
+    /// <summary>
+    /// Multi-payment refunds. Tenant <c>p</c>: client <c>c1</c>, freelancer <c>f1</c>; o-three (Delivered, 60 USD) with
+    /// three held payments: p-1 OnHold 10 USD, p-2 OnHold 20 USD and p-3 Pending 30 USD (oldest first).
+    /// </summary>
+    public const string ThreePayments = """
+        {
+          "tenants": [
+            {
+              "tenantId": "p",
+              "users": [
+                { "id": "c1", "displayName": "Client A", "role": "Client", "country": "IE", "joinedAt": "2025-01-01T00:00:00Z" },
+                { "id": "f1", "displayName": "Freelancer A", "role": "Freelancer", "country": "FR", "joinedAt": "2025-01-01T00:00:00Z" }
+              ],
+              "orders": [
+                { "id": "o-three", "clientId": "c1", "freelancerId": "f1", "title": "Three payments", "amount": 60, "currency": "USD", "status": "Delivered", "createdAt": "2026-01-10T00:00:00Z", "dueAt": "2026-01-20T00:00:00Z", "deliveredAt": "2026-01-19T00:00:00Z" }
+              ],
+              "payments": [
+                { "id": "p-1", "orderId": "o-three", "amount": 10, "currency": "USD", "status": "OnHold", "createdAt": "2026-01-10T00:00:00Z", "holdReason": "Review window", "expectedReleaseAt": "2026-01-25T00:00:00Z" },
+                { "id": "p-2", "orderId": "o-three", "amount": 20, "currency": "USD", "status": "OnHold", "createdAt": "2026-01-11T00:00:00Z", "holdReason": "Review window", "expectedReleaseAt": "2026-01-26T00:00:00Z" },
+                { "id": "p-3", "orderId": "o-three", "amount": 30, "currency": "USD", "status": "Pending", "createdAt": "2026-01-12T00:00:00Z" }
+              ],
+              "disputes": []
+            }
+          ]
+        }
+        """;
 }

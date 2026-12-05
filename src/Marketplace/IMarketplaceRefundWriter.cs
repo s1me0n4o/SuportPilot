@@ -54,7 +54,11 @@ public interface IProcessLocalRefundWriter : IMarketplaceRefundWriter
 }
 
 /// <summary>
-/// A full refund of the listed payments of one order, asked for by the order's client. <see cref="FencingToken"/> is the
+/// A refund of up to the listed payments' remaining amounts (<see cref="Payment.RemainingAmount"/>), filled in the
+/// listed order, of one order, asked for by the order's client. Each payment takes the smaller of its remaining amount
+/// and what is still to refund; a payment whose refunded amount reaches its amount becomes
+/// <see cref="PaymentStatus.Refunded"/>, a partly refunded one keeps its status with a higher
+/// <see cref="Payment.RefundedAmount"/>, and one that takes nothing is unchanged. <see cref="FencingToken"/> is the
 /// caller's executor lease token (null when it holds none); it is not part of the idempotency payload.
 /// <see cref="Kind"/> says whether the payments are held funds or a clawback of released payments; it defaults to the
 /// safe <see cref="PaymentRefundKind.HeldFunds"/>, so a caller can never claw back by accident, and it is part of the
@@ -93,7 +97,8 @@ public abstract record PaymentRefundResult
     }
 
     /// <summary>
-    /// Every listed payment is now <see cref="PaymentStatus.Refunded"/>. <see cref="Replayed"/> is true when this is
+    /// <see cref="Amount"/> was refunded from the listed payments, filled in the listed order (a payment refunded in full
+    /// is now <see cref="PaymentStatus.Refunded"/>). <see cref="Replayed"/> is true when this is
     /// the remembered result of an earlier call with the same key and payload, and nothing changed now.
     /// </summary>
     public sealed record Refunded(IReadOnlyList<string> PaymentIds, decimal Amount, string Currency, bool Replayed) : PaymentRefundResult;
@@ -111,8 +116,8 @@ public abstract record PaymentRefundResult
 public enum PaymentRefundRefusal
 {
     /// <summary>
-    /// Empty or duplicate payment ids, a blank payment id, an amount of zero or less, a malformed currency or an undefined
-    /// kind.
+    /// Empty or duplicate payment ids, a blank payment id, an amount of zero or less or with more than two decimal places,
+    /// a malformed currency or an undefined kind.
     /// </summary>
     InvalidRequest,
 
@@ -135,7 +140,7 @@ public enum PaymentRefundRefusal
     /// </summary>
     PaymentNotRefundable,
 
-    /// <summary>The payments' current amounts do not add up to the amount exactly.</summary>
+    /// <summary>The amount is more than the listed payments' remaining amounts.</summary>
     AmountMismatch,
 
     /// <summary>A payment's currency or the order's currency differs from the currency.</summary>

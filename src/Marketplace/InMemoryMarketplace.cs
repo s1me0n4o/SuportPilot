@@ -6,8 +6,9 @@ namespace SupportPilot.Marketplace;
 /// <summary>
 /// The sample marketplace backend in memory, over a <see cref="MarketplaceData"/> seed. Every lookup and every refund
 /// first selects the requested tenant, so only that tenant's records are ever read or changed. Users are frozen;
-/// payments change only through <see cref="RefundPaymentsAsync"/>, orders change only through a full refund (every
-/// payment of the order <see cref="PaymentStatus.Refunded"/> makes the order <see cref="OrderStatus.Cancelled"/>), and
+/// payments change only through refunds, fully or partly (<see cref="RefundPaymentsAsync"/>), orders change only through
+/// a full refund (every payment of the order <see cref="PaymentStatus.Refunded"/> makes the order
+/// <see cref="OrderStatus.Cancelled"/>), and
 /// disputes keep their seed values unless a test replaces one (<see cref="ReplaceDispute"/>).
 /// The state, the idempotency records included, lives in this instance only: it is not shared between processes and a
 /// restart resets it to the seed, so it is an <see cref="IProcessLocalRefundWriter"/>. It implements the fencing contract
@@ -237,14 +238,39 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             return Refused(PaymentRefundRefusal.CurrencyMismatch);
         }
 
-        if (payments.Sum(payment => payment.Amount) != refund.Amount)
+        if (payments.Sum(payment => payment.RemainingAmount) < refund.Amount)
         {
             return Refused(PaymentRefundRefusal.AmountMismatch);
         }
 
-        var refunded = tenantPayments.SetItems(payments.Select(payment => KeyValuePair.Create(
-            payment.Id,
-            payment with { Status = PaymentStatus.Refunded, HoldReason = null, ExpectedReleaseAt = null, ReleasedAt = null })));
+        // Filled in the listed order: each payment takes the smaller of its remaining amount and what is still to refund.
+        var changed = new List<KeyValuePair<string, Payment>>(payments.Count);
+        var toRefund = refund.Amount;
+        foreach (var payment in payments)
+        {
+            var share = Math.Min(payment.RemainingAmount, toRefund);
+            if (share <= 0)
+            {
+                continue;
+            }
+
+            toRefund -= share;
+            var refundedAmount = payment.RefundedAmount + share;
+            changed.Add(KeyValuePair.Create(
+                payment.Id,
+                refundedAmount == payment.Amount
+                    ? payment with
+                    {
+                        Status = PaymentStatus.Refunded,
+                        HoldReason = null,
+                        ExpectedReleaseAt = null,
+                        ReleasedAt = null,
+                        RefundedAmount = refundedAmount,
+                    }
+                    : payment with { RefundedAmount = refundedAmount }));
+        }
+
+        var refunded = tenantPayments.SetItems(changed);
         // A full refund (every payment of the order now Refunded) cancels the order; a partial one leaves it as it is.
         var fullyRefunded = refunded.Values
             .Where(payment => string.Equals(payment.OrderId, order.Id, StringComparison.Ordinal))
@@ -264,7 +290,8 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
     }
 
     /// <summary>
-    /// At least one payment id, none blank or repeated, a positive amount, a three-letter currency and a defined kind.
+    /// At least one payment id, none blank or repeated, a positive amount with at most two decimal places, a three-letter
+    /// currency and a defined kind.
     /// </summary>
     private static bool IsWellFormed(PaymentRefund refund) =>
         Enum.IsDefined(refund.Kind)
@@ -272,6 +299,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         && paymentIds.All(paymentId => !string.IsNullOrWhiteSpace(paymentId))
         && paymentIds.Distinct(StringComparer.Ordinal).Count() == paymentIds.Count
         && refund.Amount > 0
+        && refund.Amount == decimal.Round(refund.Amount, 2)
         && refund.Currency is not null
         && CurrencyPattern().IsMatch(refund.Currency);
 

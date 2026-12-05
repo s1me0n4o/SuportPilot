@@ -11,7 +11,8 @@ namespace SupportPilot.Gateway.Tests.Refunds.Execution;
 /// executor (<see cref="Lock"/>) or of another tenant is skipped; only an Approved request with the claimed attempt
 /// reaches the callback, and nothing is written unless the callback returns and the commit succeeds.
 /// <see cref="FailNextCommit"/> makes the next commit throw after the callback ran, like a crash between the backend
-/// call and the commit. <see cref="MissingTickets"/> makes ticket updates change no row.
+/// call and the commit. <see cref="MissingTickets"/> makes ticket updates change no row. Each execution row carries the
+/// approved amount, like <c>refund_executions.amount</c>.
 /// </summary>
 internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
 {
@@ -147,7 +148,7 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
                 entry.Status = RefundRequestStatus.DeadLettered;
                 var updated = UpdateTicket(entry.Refund.TicketId, RefundExecutionAnswers.DeadLettered, now);
                 Executions.Enqueue(new ExecutionRow(
-                    id, tenantId, entry.AttemptCount, now, RefundRequestStatus.DeadLettered, null, null, entry.Refund.Amount, entry.Refund.Currency));
+                    id, tenantId, entry.AttemptCount, now, RefundRequestStatus.DeadLettered, null, null, entry.Refund.ApprovedAmount, entry.Refund.Currency));
                 return Task.FromResult<RefundClaimResult>(new RefundClaimResult.DeadLettered(entry.Refund.TicketId, updated, entry.AttemptCount));
             }
 
@@ -207,7 +208,7 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
                 var updated = UpdateTicket(entry.Refund.TicketId, record.TicketAnswer, record.ExecutedAt);
                 Executions.Enqueue(new ExecutionRow(
                     id, tenantId, attempt, record.ExecutedAt, record.Status, RefundBackendResultText.For(record.BackendResult),
-                    record.FailureCode, entry.Refund.Amount, entry.Refund.Currency));
+                    record.FailureCode, entry.Refund.ApprovedAmount, entry.Refund.Currency));
                 return new RefundExecutionStoreResult.Recorded(record.Status, entry.Refund.TicketId, updated);
             }
         }
