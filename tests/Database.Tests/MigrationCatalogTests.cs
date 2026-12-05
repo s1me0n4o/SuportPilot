@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -258,6 +258,40 @@ public class MigrationCatalogTests
         Assert.True(
             ninth.Sql.IndexOf("DEFAULT 'refund'", StringComparison.Ordinal) < ninth.Sql.IndexOf("DROP DEFAULT", StringComparison.Ordinal));
         Assert.DoesNotContain("public.", ninth.Sql);
+    }
+
+    [Fact]
+    public void Embedded_TenthMigrationAddsRefundApprovedAmount()
+    {
+        var tenth = MigrationCatalog.Embedded[9];
+
+        Assert.Equal(10, tenth.Version);
+        Assert.Equal("add_refund_approved_amount", tenth.Name);
+        Assert.Contains("ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS approved_amount numeric(12,2) NULL;", tenth.Sql);
+        Assert.Contains("ALTER TABLE refund_decisions ADD COLUMN IF NOT EXISTS approved_amount numeric(12,2) NULL;", tenth.Sql);
+        Assert.Contains(
+            "WHERE status IN ('Approved', 'Executed', 'Failed', 'DeadLettered') AND approved_amount IS NULL;", tenth.Sql);
+        foreach (var constraint in new[]
+        {
+            "refund_requests DROP CONSTRAINT IF EXISTS refund_requests_approved_amount_check",
+            "refund_requests DROP CONSTRAINT IF EXISTS refund_requests_approved_amount_status_check",
+            "refund_decisions DROP CONSTRAINT IF EXISTS refund_decisions_approved_amount_check",
+            "refund_decisions DROP CONSTRAINT IF EXISTS refund_decisions_approve_amount_required",
+        })
+        {
+            Assert.Contains(constraint, tenth.Sql);
+        }
+
+        Assert.Contains("CHECK (approved_amount IS NULL OR (approved_amount > 0 AND approved_amount <= amount))", tenth.Sql);
+        Assert.Contains("CHECK ((status IN ('Approved', 'Executed', 'Failed', 'DeadLettered')) = (approved_amount IS NOT NULL))", tenth.Sql);
+        Assert.Contains("CHECK ((action = 'Approve') = (approved_amount IS NOT NULL)) NOT VALID;", tenth.Sql);
+        // The backfill runs before the status check is added, never after.
+        Assert.True(
+            tenth.Sql.IndexOf("UPDATE refund_requests", StringComparison.Ordinal)
+                < tenth.Sql.IndexOf("ADD CONSTRAINT refund_requests_approved_amount_status_check", StringComparison.Ordinal));
+        // refund_decisions is append-only: never updated.
+        Assert.DoesNotContain("UPDATE refund_decisions", tenth.Sql);
+        Assert.DoesNotContain("public.", tenth.Sql);
     }
 
     [Fact]
