@@ -196,18 +196,19 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             return Refused(PaymentRefundRefusal.NotClient);
         }
 
-        if (!RefundEligibility.OrderStatuses.Contains(order.Status))
+        if (!RefundEligibility.OrderStatusesFor(refund.Kind).Contains(order.Status))
         {
             return Refused(PaymentRefundRefusal.OrderNotRefundable);
         }
 
+        var paymentStatuses = RefundEligibility.PaymentStatusesFor(refund.Kind);
         var tenantPayments = state.Payments[refund.TenantId];
         var payments = new List<Payment>(refund.PaymentIds.Count);
         foreach (var paymentId in refund.PaymentIds)
         {
             if (!tenantPayments.TryGetValue(paymentId, out var payment)
                 || !string.Equals(payment.OrderId, order.Id, StringComparison.Ordinal)
-                || !RefundEligibility.PaymentStatuses.Contains(payment.Status))
+                || !paymentStatuses.Contains(payment.Status))
             {
                 return Refused(PaymentRefundRefusal.PaymentNotRefundable);
             }
@@ -243,9 +244,12 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         return new PaymentRefundResult.Refunded(remembered.PaymentIds, refund.Amount, refund.Currency, Replayed: false);
     }
 
-    /// <summary>At least one payment id, none blank or repeated, a positive amount and a three-letter currency.</summary>
+    /// <summary>
+    /// At least one payment id, none blank or repeated, a positive amount, a three-letter currency and a defined kind.
+    /// </summary>
     private static bool IsWellFormed(PaymentRefund refund) =>
-        refund.PaymentIds is { Count: > 0 } paymentIds
+        Enum.IsDefined(refund.Kind)
+        && refund.PaymentIds is { Count: > 0 } paymentIds
         && paymentIds.All(paymentId => !string.IsNullOrWhiteSpace(paymentId))
         && paymentIds.Distinct(StringComparer.Ordinal).Count() == paymentIds.Count
         && refund.Amount > 0
@@ -257,7 +261,8 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         && string.Equals(earlier.RequesterId, refund.RequesterId, StringComparison.Ordinal)
         && earlier.PaymentIds.SequenceEqual(refund.PaymentIds, StringComparer.Ordinal)
         && earlier.Amount == refund.Amount
-        && string.Equals(earlier.Currency, refund.Currency, StringComparison.Ordinal);
+        && string.Equals(earlier.Currency, refund.Currency, StringComparison.Ordinal)
+        && earlier.Kind == refund.Kind;
 
     private static PaymentRefundResult Refused(PaymentRefundRefusal reason) => new PaymentRefundResult.Refused(reason);
 

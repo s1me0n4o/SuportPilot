@@ -13,6 +13,11 @@ namespace SupportPilot.Marketplace;
 /// (<see cref="PaymentRefundResult.Refunded.Replayed"/>), the same key with another payload is refused with
 /// <see cref="PaymentRefundRefusal.IdempotencyConflict"/>. Refusals are not remembered.</item>
 /// <item>A refusal changes nothing.</item>
+/// <item>The <see cref="PaymentRefund.Kind"/> decides which orders and payments qualify
+/// (<see cref="RefundEligibility.OrderStatusesFor"/>, <see cref="RefundEligibility.PaymentStatusesFor"/>): a
+/// <see cref="PaymentRefundKind.HeldFunds"/> refund never touches a released payment, and a
+/// <see cref="PaymentRefundKind.Clawback"/> touches only released payments of a disputed order. An undefined kind is
+/// refused with <see cref="PaymentRefundRefusal.InvalidRequest"/>. The kind is part of the idempotency payload.</item>
 /// <item>A <see cref="PaymentRefund.FencingToken"/> of zero or less throws <see cref="ArgumentOutOfRangeException"/> and
 /// nothing changes.</item>
 /// </list>
@@ -50,6 +55,9 @@ public interface IProcessLocalRefundWriter : IMarketplaceRefundWriter
 /// <summary>
 /// A full refund of the listed payments of one order, asked for by the order's client. <see cref="FencingToken"/> is the
 /// caller's executor lease token (null when it holds none); it is not part of the idempotency payload.
+/// <see cref="Kind"/> says whether the payments are held funds or a clawback of released payments; it defaults to the
+/// safe <see cref="PaymentRefundKind.HeldFunds"/>, so a caller can never claw back by accident, and it is part of the
+/// idempotency payload.
 /// </summary>
 public sealed record PaymentRefund(
     string TenantId,
@@ -59,7 +67,21 @@ public sealed record PaymentRefund(
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
     string Currency,
-    long? FencingToken = null);
+    long? FencingToken = null,
+    PaymentRefundKind Kind = PaymentRefundKind.HeldFunds);
+
+/// <summary>What a <see cref="PaymentRefund"/> takes back.</summary>
+public enum PaymentRefundKind
+{
+    /// <summary>Payments the platform still holds (<see cref="RefundEligibility.PaymentStatuses"/>).</summary>
+    HeldFunds,
+
+    /// <summary>
+    /// Payments already released to the freelancer, taken back while a dispute on the order is open
+    /// (<see cref="RefundEligibility.ClawbackOrderStatuses"/>, <see cref="RefundEligibility.ClawbackPaymentStatuses"/>).
+    /// </summary>
+    Clawback,
+}
 
 /// <summary>The outcome of <see cref="IMarketplaceRefundWriter.RefundPaymentsAsync"/>.</summary>
 public abstract record PaymentRefundResult
@@ -86,7 +108,10 @@ public abstract record PaymentRefundResult
 
 public enum PaymentRefundRefusal
 {
-    /// <summary>Empty or duplicate payment ids, a blank payment id, an amount of zero or less, or a malformed currency.</summary>
+    /// <summary>
+    /// Empty or duplicate payment ids, a blank payment id, an amount of zero or less, a malformed currency or an undefined
+    /// kind.
+    /// </summary>
     InvalidRequest,
 
     /// <summary>No such order in this tenant (an unknown tenant and another tenant's order included).</summary>
@@ -95,10 +120,16 @@ public enum PaymentRefundRefusal
     /// <summary>The requester is not the order's client.</summary>
     NotClient,
 
-    /// <summary>The order's status is not in <see cref="RefundEligibility.OrderStatuses"/>.</summary>
+    /// <summary>
+    /// The order's status is not in <see cref="RefundEligibility.OrderStatusesFor"/> the refund's kind (for a clawback:
+    /// the order is no longer disputed).
+    /// </summary>
     OrderNotRefundable,
 
-    /// <summary>A payment is not of this order, or is not in <see cref="RefundEligibility.PaymentStatuses"/>.</summary>
+    /// <summary>
+    /// A payment is not of this order, or is not in <see cref="RefundEligibility.PaymentStatusesFor"/> the refund's kind
+    /// (a held-funds refund of a released payment, or a clawback of a pending or on-hold payment).
+    /// </summary>
     PaymentNotRefundable,
 
     /// <summary>The payments' current amounts do not add up to the amount exactly.</summary>

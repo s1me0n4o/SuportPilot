@@ -2,7 +2,10 @@ namespace SupportPilot.Marketplace;
 
 /// <summary>
 /// Which orders and payments can be refunded through support: shared by the <c>issue_refund</c> proposal and the
-/// <see cref="IMarketplaceRefundWriter"/> that executes an approved refund.
+/// <see cref="IMarketplaceRefundWriter"/> that executes an approved refund. A held-funds refund
+/// (<see cref="PaymentRefundKind.HeldFunds"/>) uses <see cref="OrderStatuses"/> and <see cref="PaymentStatuses"/>; a
+/// clawback (<see cref="PaymentRefundKind.Clawback"/>) uses <see cref="ClawbackOrderStatuses"/> and
+/// <see cref="ClawbackPaymentStatuses"/>.
 /// </summary>
 public static class RefundEligibility
 {
@@ -13,4 +16,30 @@ public static class RefundEligibility
     /// <summary>A payment the platform still holds: not yet released and not already refunded.</summary>
     public static IReadOnlyList<PaymentStatus> PaymentStatuses { get; } =
         Array.AsReadOnly(new[] { PaymentStatus.Pending, PaymentStatus.OnHold });
+
+    /// <summary>An order with an open dispute: the only time a released payment can be taken back.</summary>
+    public static IReadOnlyList<OrderStatus> ClawbackOrderStatuses { get; } =
+        Array.AsReadOnly(new[] { OrderStatus.Disputed });
+
+    /// <summary>A payment already released to the freelancer.</summary>
+    public static IReadOnlyList<PaymentStatus> ClawbackPaymentStatuses { get; } =
+        Array.AsReadOnly(new[] { PaymentStatus.Released });
+
+    /// <summary>The order statuses a refund of <paramref name="kind"/> accepts.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="kind"/> is not a defined kind.</exception>
+    public static IReadOnlyList<OrderStatus> OrderStatusesFor(PaymentRefundKind kind) => kind switch
+    {
+        PaymentRefundKind.HeldFunds => OrderStatuses,
+        PaymentRefundKind.Clawback => ClawbackOrderStatuses,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown refund kind."),
+    };
+
+    /// <summary>The payment statuses a refund of <paramref name="kind"/> accepts.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="kind"/> is not a defined kind.</exception>
+    public static IReadOnlyList<PaymentStatus> PaymentStatusesFor(PaymentRefundKind kind) => kind switch
+    {
+        PaymentRefundKind.HeldFunds => PaymentStatuses,
+        PaymentRefundKind.Clawback => ClawbackPaymentStatuses,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown refund kind."),
+    };
 }

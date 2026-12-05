@@ -11,6 +11,8 @@ public partial class MarketplaceSeedTests
         var data = MarketplaceSeed.LoadEmbedded();
 
         Assert.Equal(["acme", "globex"], data.Tenants.Keys.Order(StringComparer.Ordinal));
+        // acme has a second open dispute: dsp-1003 on ord-1008, whose payment was already released (a clawback).
+        var openDisputes = new Dictionary<string, int> { ["acme"] = 2, ["globex"] = 1 };
         foreach (var tenant in data.Tenants.Values)
         {
             var users = tenant.Users.Values;
@@ -33,7 +35,7 @@ public partial class MarketplaceSeedTests
             Assert.Contains(payments, payment => payment.Status == PaymentStatus.Refunded);
 
             var disputes = tenant.Disputes.Values;
-            Assert.Single(disputes, dispute => dispute.Status == DisputeStatus.Open);
+            Assert.Equal(openDisputes[tenant.TenantId], disputes.Count(dispute => dispute.Status == DisputeStatus.Open));
             var resolved = Assert.Single(disputes, dispute => dispute.Status == DisputeStatus.Resolved);
             Assert.False(string.IsNullOrWhiteSpace(resolved.Resolution));
             Assert.NotNull(resolved.ResolvedAt);

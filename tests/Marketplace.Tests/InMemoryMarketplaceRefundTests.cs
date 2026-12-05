@@ -18,6 +18,167 @@ public class InMemoryMarketplaceRefundTests
         long? fencingToken = null) =>
         new(tenantId, key, orderId, requesterId, paymentIds ?? ["pay-1001"], amount, currency, fencingToken);
 
+    // ord-1008 of acme: Disputed (dsp-1003 open), usr-1003 is the client, pay-1008 is Released, 250.00 EUR.
+    private static PaymentRefund AcmeClawback(
+        string key = "claw-1",
+        string orderId = "ord-1008",
+        string requesterId = "usr-1003",
+        string[]? paymentIds = null,
+        decimal amount = 250.00m,
+        string currency = "EUR",
+        long? fencingToken = null) =>
+        new("acme", key, orderId, requesterId, paymentIds ?? ["pay-1008"], amount, currency, fencingToken, PaymentRefundKind.Clawback);
+
+    [Fact]
+    public async Task Refund_HeldFundsKind_ReleasedPayment_Refused()
+    {
+        // The same order, payment and amount as a valid clawback, but with the default (held-funds) kind.
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+        var order = await marketplace.GetOrderAsync("acme", "ord-1008", Ct);
+        var heldFunds = AcmeClawback() with { Kind = default };
+        Assert.Equal(PaymentRefundKind.HeldFunds, heldFunds.Kind);
+
+        var result = await marketplace.RefundPaymentsAsync(heldFunds, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.PaymentNotRefundable), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(order, await marketplace.GetOrderAsync("acme", "ord-1008", Ct));
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_DisputedOrderReleasedPayment_Refunds()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var before = await marketplace.GetPaymentAsync("acme", "pay-1008", Ct);
+        var orderBefore = await marketplace.GetOrderAsync("acme", "ord-1008", Ct);
+
+        var result = await marketplace.RefundPaymentsAsync(AcmeClawback(), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refunded(["pay-1008"], 250.00m, "EUR", Replayed: false), result, RefundedComparer);
+        Assert.Equal(
+            before! with { Status = PaymentStatus.Refunded, HoldReason = null, ExpectedReleaseAt = null, ReleasedAt = null },
+            await marketplace.GetPaymentAsync("acme", "pay-1008", Ct));
+        Assert.Equal(orderBefore! with { Status = OrderStatus.Cancelled }, await marketplace.GetOrderAsync("acme", "ord-1008", Ct));
+        // Nothing else moved: the held payments of acme are untouched.
+        Assert.Equal(PaymentStatus.OnHold, (await marketplace.GetPaymentAsync("acme", "pay-1001", Ct))?.Status);
+        Assert.Equal(PaymentStatus.Released, (await marketplace.GetPaymentAsync("acme", "pay-1002", Ct))?.Status);
+    }
+
+    [Theory]
+    [MemberData(nameof(IneligibleClawbacks))]
+    public async Task Refund_Clawback_Ineligible_RefusedWithoutChange(PaymentRefund refund, PaymentRefundRefusal expected)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+        var order = await marketplace.GetOrderAsync("acme", refund.OrderId, Ct);
+
+        var result = await marketplace.RefundPaymentsAsync(refund, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(expected), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(order, await marketplace.GetOrderAsync("acme", refund.OrderId, Ct));
+    }
+
+    public static TheoryData<PaymentRefund, PaymentRefundRefusal> IneligibleClawbacks() => new()
+    {
+        // ord-1003 is Disputed, but its pay-1003 is still OnHold: a clawback never takes held funds.
+        { AcmeClawback(orderId: "ord-1003", requesterId: "usr-1002", paymentIds: ["pay-1003"], amount: 300.00m), PaymentRefundRefusal.PaymentNotRefundable },
+        // ord-1004 is InProgress and its pay-1004 Pending: the order check comes first.
+        { AcmeClawback(orderId: "ord-1004", requesterId: "usr-1002", paymentIds: ["pay-1004"], amount: 800.00m), PaymentRefundRefusal.OrderNotRefundable },
+        // ord-1002 is Completed with a Released pay-1002: no open dispute, so no clawback.
+        { AcmeClawback(orderId: "ord-1002", requesterId: "usr-1001", paymentIds: ["pay-1002"], amount: 200.00m, currency: "USD"), PaymentRefundRefusal.OrderNotRefundable },
+        // usr-2001 is the freelancer of ord-1008; usr-1001 is another client.
+        { AcmeClawback(requesterId: "usr-2001"), PaymentRefundRefusal.NotClient },
+        { AcmeClawback(requesterId: "usr-1001"), PaymentRefundRefusal.NotClient },
+        { AcmeClawback(amount: 200.00m), PaymentRefundRefusal.AmountMismatch },
+        { AcmeClawback(currency: "USD"), PaymentRefundRefusal.CurrencyMismatch },
+        // pay-1002 is Released, but of another order.
+        { AcmeClawback(paymentIds: ["pay-1008", "pay-1002"], amount: 450.00m), PaymentRefundRefusal.PaymentNotRefundable },
+    };
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    [InlineData(int.MaxValue)]
+    public async Task Refund_UndefinedKind_InvalidRequest(int kind)
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var clawback = await marketplace.RefundPaymentsAsync(AcmeClawback() with { Kind = (PaymentRefundKind)kind }, Ct);
+        var heldFunds = await marketplace.RefundPaymentsAsync(Acme() with { Kind = (PaymentRefundKind)kind }, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.InvalidRequest), clawback);
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.InvalidRequest), heldFunds);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(OrderStatus.Disputed, (await marketplace.GetOrderAsync("acme", "ord-1008", Ct))?.Status);
+    }
+
+    [Fact]
+    public async Task Refund_SameKeyDifferentKind_Conflict()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(Acme(), Ct);
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(AcmeClawback(), Ct));
+        var snapshot = await SnapshotAsync(marketplace);
+
+        // Each key with the other kind and otherwise the same payload.
+        var heldAsClawback = await marketplace.RefundPaymentsAsync(Acme() with { Kind = PaymentRefundKind.Clawback }, Ct);
+        var clawbackAsHeld = await marketplace.RefundPaymentsAsync(AcmeClawback() with { Kind = PaymentRefundKind.HeldFunds }, Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.IdempotencyConflict), heldAsClawback);
+        Assert.Equal(new PaymentRefundResult.Refused(PaymentRefundRefusal.IdempotencyConflict), clawbackAsHeld);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_SameKey_Replays()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        await marketplace.RefundPaymentsAsync(AcmeClawback(), Ct);
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(AcmeClawback(), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Refunded(["pay-1008"], 250.00m, "EUR", Replayed: true), result, RefundedComparer);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        // A new key now finds the order cancelled: no open dispute is left to claw back under.
+        Assert.Equal(
+            new PaymentRefundResult.Refused(PaymentRefundRefusal.OrderNotRefundable),
+            await marketplace.RefundPaymentsAsync(AcmeClawback(key: "claw-2"), Ct));
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_CancelledTokenThrowsWithoutChange()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        var snapshot = await SnapshotAsync(marketplace);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => marketplace.RefundPaymentsAsync(AcmeClawback(), new CancellationToken(canceled: true)));
+
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(OrderStatus.Disputed, (await marketplace.GetOrderAsync("acme", "ord-1008", Ct))?.Status);
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(AcmeClawback(), Ct)).Replayed);
+    }
+
+    [Fact]
+    public async Task Refund_Clawback_OlderFencingToken_IsFencedAndChangesNothing()
+    {
+        var marketplace = new InMemoryMarketplace(MarketplaceSeed.LoadEmbedded());
+        Assert.IsType<PaymentRefundResult.Refunded>(await marketplace.RefundPaymentsAsync(Acme(fencingToken: 5), Ct));
+        var snapshot = await SnapshotAsync(marketplace);
+
+        var result = await marketplace.RefundPaymentsAsync(AcmeClawback(fencingToken: 4), Ct);
+
+        Assert.Equal(new PaymentRefundResult.Fenced(), result);
+        Assert.Equal(snapshot, await SnapshotAsync(marketplace));
+        Assert.Equal(OrderStatus.Disputed, (await marketplace.GetOrderAsync("acme", "ord-1008", Ct))?.Status);
+        Assert.False(Assert.IsType<PaymentRefundResult.Refunded>(
+            await marketplace.RefundPaymentsAsync(AcmeClawback(fencingToken: 5), Ct)).Replayed);
+    }
+
     [Fact]
     public async Task Refund_EligiblePayment_MarksRefunded()
     {
@@ -657,6 +818,26 @@ public class InMemoryMarketplaceRefundTests
     {
         Assert.Equal([OrderStatus.InProgress, OrderStatus.Delivered, OrderStatus.Disputed], RefundEligibility.OrderStatuses);
         Assert.Equal([PaymentStatus.Pending, PaymentStatus.OnHold], RefundEligibility.PaymentStatuses);
+        Assert.Equal([OrderStatus.Disputed], RefundEligibility.ClawbackOrderStatuses);
+        Assert.Equal([PaymentStatus.Released], RefundEligibility.ClawbackPaymentStatuses);
+        Assert.Same(RefundEligibility.OrderStatuses, RefundEligibility.OrderStatusesFor(PaymentRefundKind.HeldFunds));
+        Assert.Same(RefundEligibility.PaymentStatuses, RefundEligibility.PaymentStatusesFor(PaymentRefundKind.HeldFunds));
+        Assert.Same(RefundEligibility.ClawbackOrderStatuses, RefundEligibility.OrderStatusesFor(PaymentRefundKind.Clawback));
+        Assert.Same(RefundEligibility.ClawbackPaymentStatuses, RefundEligibility.PaymentStatusesFor(PaymentRefundKind.Clawback));
+    }
+
+    [Fact]
+    public void Eligibility_UndefinedKind_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => RefundEligibility.OrderStatusesFor((PaymentRefundKind)2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RefundEligibility.PaymentStatusesFor((PaymentRefundKind)(-1)));
+    }
+
+    [Fact]
+    public void PaymentRefund_DefaultKind_IsHeldFunds()
+    {
+        Assert.Equal(PaymentRefundKind.HeldFunds, Acme().Kind);
+        Assert.Equal(PaymentRefundKind.HeldFunds, default(PaymentRefundKind));
     }
 
     /// <summary>Tenant <c>m</c>: client c1, and <paramref name="orders"/> Delivered orders o-i, each with one Pending 1 USD payment p-i.</summary>
@@ -694,7 +875,7 @@ public class InMemoryMarketplaceRefundTests
         var snapshot = new List<Payment?>();
         foreach (var tenant in tenants.Length == 0 ? SeedTenants : tenants)
         {
-            for (var number = 1001; number <= 1006; number++)
+            for (var number = 1001; number <= 1008; number++)
             {
                 snapshot.Add(await marketplace.GetPaymentAsync(tenant, $"pay-{number}", Ct));
             }
