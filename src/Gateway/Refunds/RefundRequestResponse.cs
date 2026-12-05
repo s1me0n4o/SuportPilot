@@ -10,7 +10,10 @@ namespace SupportPilot.Gateway.Refunds;
 /// <see cref="Amount"/> is the proposed amount: the full amount the McpServer computed from the order's payments, never a
 /// part the customer asked for. <see cref="ApprovedAmount"/> is what the approval pays out: the request's approved amount
 /// once Approved, otherwise the first approval's amount, and null before any approval; an approver may approve less than
-/// <see cref="Amount"/>. <see cref="Reason"/> is still unchecked customer text (the customer's request in the model's
+/// <see cref="Amount"/>. <see cref="RefundedAmount"/> (what the order has already been refunded) and
+/// <see cref="RemainingAmount"/> (what is still refundable on the request's payments, the most an approval can approve)
+/// come from the live marketplace when the response is made, and are null when they cannot be read.
+/// <see cref="Reason"/> is still unchecked customer text (the customer's request in the model's
 /// words), so a partial amount named there is never paid out by itself.
 /// </summary>
 public sealed record RefundRequestResponse(
@@ -21,6 +24,8 @@ public sealed record RefundRequestResponse(
     IReadOnlyList<string> PaymentIds,
     decimal Amount,
     decimal? ApprovedAmount,
+    decimal? RefundedAmount,
+    decimal? RemainingAmount,
     string Currency,
     string Reason,
     string Status,
@@ -31,8 +36,10 @@ public sealed record RefundRequestResponse(
     IReadOnlyList<string> ApprovedBy,
     int RequiredApprovals)
 {
-    public static RefundRequestResponse From(RefundRequestView view, string tenantId, RefundApprovalPolicy policy) => new(
-        view.Id, view.TicketId, view.RequesterId, view.OrderId, view.PaymentIds, view.Amount, view.ApprovedAmount, view.Currency,
+    public static RefundRequestResponse From(
+        RefundRequestView view, string tenantId, RefundApprovalPolicy policy, RefundBalance? balance) => new(
+        view.Id, view.TicketId, view.RequesterId, view.OrderId, view.PaymentIds, view.Amount, view.ApprovedAmount,
+        balance?.RefundedAmount, balance?.RemainingAmount, view.Currency,
         view.Reason,
         view.Status.ToString(), RefundRequestKindText.ToStored(view.Kind), view.CreatedAt, view.DecidedAt, view.DecidedBy,
         view.ApprovedBy.ToArray(), policy.RequiredApprovals(tenantId, view.Currency, view.Amount, view.Kind));

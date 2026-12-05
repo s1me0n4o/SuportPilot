@@ -53,4 +53,10 @@ public abstract record RefundDecisionResult
 
     /// <summary>The approval's amount differs from the first approval's amount; nothing changed.</summary>
     public sealed record AmountDiffers : RefundDecisionResult;
+
+    /// <summary>
+    /// The approval's amount is more than <paramref name="RemainingAmount"/>, what the order still has to refund on the
+    /// request's payments; nothing changed.
+    /// </summary>
+    public sealed record AmountExceedsRemaining(decimal RemainingAmount) : RefundDecisionResult;
 }

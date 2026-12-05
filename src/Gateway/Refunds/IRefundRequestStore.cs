@@ -11,7 +11,10 @@ public interface IRefundRequestStore
     /// <summary>
     /// Applies one approver's decision to the tenant's request with <see cref="RefundDecisionRules"/>, in one
     /// transaction that locks the request: the status change (if any) and its <c>refund_decisions</c> audit row are
-    /// written together, or nothing is. An undefined action, a blank approver or key name, or an invalid
+    /// written together, or nothing is. An approval of a Pending request first reads the order's
+    /// <see cref="RefundBalance"/> with <see cref="IRefundBalanceReader"/> and is refused when it asks for more than the
+    /// remaining amount; an unknown balance or a failed read throws, and nothing is written. An undefined action, a blank
+    /// approver or key name, or an invalid
     /// <see cref="RefundDecisionCommand.Amount"/> (<see cref="RefundDecisionRules.ThrowIfInvalidAmount"/>) throws
     /// <see cref="ArgumentException"/>.
     /// </summary>

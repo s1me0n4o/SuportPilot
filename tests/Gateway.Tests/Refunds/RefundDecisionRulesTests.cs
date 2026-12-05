@@ -129,7 +129,69 @@ public class RefundDecisionRulesTests
     {
         Assert.Equal(
             expected,
-            RefundDecisionRules.Decide(current, approvedBy, required, action, approver, Proposed, firstApprovedAmount, requestedAmount));
+            RefundDecisionRules.Decide(
+                current, approvedBy, required, action, approver, Proposed, firstApprovedAmount, requestedAmount, Proposed));
+    }
+
+    public static TheoryData<string[], int, decimal?, decimal?, decimal, RefundDecisionOutcome> Remaining() => new()
+    {
+        // Nothing refunded yet, part refunded, everything refunded.
+        { [], 1, null, null, 450.00m, RefundDecisionOutcome.Approved },
+        { [], 1, null, null, 225.00m, RefundDecisionOutcome.AmountExceedsRemaining },
+        { [], 1, null, 225.00m, 225.00m, RefundDecisionOutcome.Approved },
+        { [], 1, null, 225.01m, 225.00m, RefundDecisionOutcome.AmountExceedsRemaining },
+        { [], 1, null, 0.01m, 0.00m, RefundDecisionOutcome.AmountExceedsRemaining },
+        { [], 1, null, null, 0.00m, RefundDecisionOutcome.AmountExceedsRemaining },
+        { [], 2, null, 225.00m, 225.00m, RefundDecisionOutcome.AwaitingSecondApproval },
+        { [], 2, null, null, 225.00m, RefundDecisionOutcome.AmountExceedsRemaining },
+        // The second approval is checked against what remains now, after the first approval's amount must match.
+        { ["jane"], 2, 300.00m, 300.00m, 300.00m, RefundDecisionOutcome.Approved },
+        { ["jane"], 2, 300.00m, 300.00m, 299.99m, RefundDecisionOutcome.AmountExceedsRemaining },
+        { ["jane"], 2, 300.00m, 200.00m, 200.00m, RefundDecisionOutcome.AmountDiffers },
+        // Amount too high and same approver come first.
+        { [], 1, null, 450.01m, 0.00m, RefundDecisionOutcome.AmountTooHigh },
+        { ["jane"], 2, 300.00m, null, 0.00m, RefundDecisionOutcome.AmountDiffers },
+    };
+
+    [Theory]
+    [MemberData(nameof(Remaining))]
+    public void Decide_RemainingAmount(
+        string[] approvedBy, int required, decimal? firstApprovedAmount, decimal? requestedAmount, decimal remaining,
+        RefundDecisionOutcome expected)
+    {
+        var approver = approvedBy.Length == 0 ? "jane" : "john";
+        Assert.Equal(
+            expected,
+            RefundDecisionRules.Decide(
+                RefundRequestStatus.Pending, approvedBy, required, RefundAction.Approve, approver, Proposed, firstApprovedAmount,
+                requestedAmount, remaining));
+    }
+
+    [Fact]
+    public void Decide_SameApproverComesBeforeTheRemainingAmount()
+    {
+        Assert.Equal(
+            RefundDecisionOutcome.SameApprover,
+            RefundDecisionRules.Decide(
+                RefundRequestStatus.Pending, ["jane"], 2, RefundAction.Approve, "jane", Proposed, Proposed, null, 0.00m));
+    }
+
+    [Fact]
+    public void Decide_ApprovalWithoutRemainingAmount_Throws()
+    {
+        var exception = Assert.Throws<ArgumentNullException>(() => RefundDecisionRules.Decide(
+            RefundRequestStatus.Pending, [], 1, RefundAction.Approve, "jane", Proposed, null, null, null));
+        Assert.Equal("remainingAmount", exception.ParamName);
+    }
+
+    [Theory]
+    [InlineData(RefundRequestStatus.Pending, RefundAction.Reject, RefundDecisionOutcome.Rejected)]
+    [InlineData(RefundRequestStatus.Approved, RefundAction.Approve, RefundDecisionOutcome.AlreadyDecided)]
+    [InlineData(RefundRequestStatus.Executed, RefundAction.Approve, RefundDecisionOutcome.AlreadyDecided)]
+    public void Decide_RejectOrDecided_DoesNotNeedTheRemainingAmount(
+        RefundRequestStatus current, RefundAction action, RefundDecisionOutcome expected)
+    {
+        Assert.Equal(expected, RefundDecisionRules.Decide(current, [], 1, action, "jane", Proposed, null, null, null));
     }
 
     [Theory]
@@ -162,5 +224,5 @@ public class RefundDecisionRulesTests
     private static RefundDecisionOutcome Decide(
         RefundRequestStatus current, IReadOnlyList<string> approvedBy, int requiredApprovals, RefundAction action, string approver) =>
         RefundDecisionRules.Decide(
-            current, approvedBy, requiredApprovals, action, approver, Proposed, approvedBy.Count > 0 ? Proposed : null, null);
+            current, approvedBy, requiredApprovals, action, approver, Proposed, approvedBy.Count > 0 ? Proposed : null, null, Proposed);
 }

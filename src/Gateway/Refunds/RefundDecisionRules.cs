@@ -32,6 +32,9 @@ public enum RefundDecisionOutcome
 
     /// <summary>The approval's amount differs from the first approval's amount: nothing changes.</summary>
     AmountDiffers,
+
+    /// <summary>The approval asks for more than the order still has to refund: nothing changes.</summary>
+    AmountExceedsRemaining,
 }
 
 /// <summary>The approval rules, shared by the store and its test fake.</summary>
@@ -43,10 +46,14 @@ public static class RefundDecisionRules
     /// Each approval approves <paramref name="requestedAmount"/>, or the full <paramref name="proposedAmount"/> when it is
     /// null: never more than the proposed amount (<see cref="RefundDecisionOutcome.AmountTooHigh"/>), and exactly
     /// <paramref name="firstApprovedAmount"/> (the first approval's amount, null before any approval) when there is one
-    /// (<see cref="RefundDecisionOutcome.AmountDiffers"/>). <paramref name="requiredApprovals"/> comes from the proposed
-    /// amount, so a partial approval never lowers it. The checks run in this order: already decided, reject, amount too
-    /// high, same approver, amount differs. An undefined <paramref name="action"/> throws
-    /// <see cref="ArgumentOutOfRangeException"/>.
+    /// (<see cref="RefundDecisionOutcome.AmountDiffers"/>), and never more than <paramref name="remainingAmount"/>, what the
+    /// order still has to refund on the request's payments (<see cref="RefundDecisionOutcome.AmountExceedsRemaining"/>;
+    /// a request whose order is already fully refunded can only be rejected). <paramref name="requiredApprovals"/> comes
+    /// from the proposed amount, so a partial approval never lowers it. The checks run in this order: already decided,
+    /// reject, amount too high, same approver, amount differs, amount exceeds remaining. An undefined
+    /// <paramref name="action"/> throws <see cref="ArgumentOutOfRangeException"/>. An approval that reaches the remaining
+    /// check with a null <paramref name="remainingAmount"/> throws <see cref="ArgumentNullException"/>, so an unknown
+    /// remaining amount never approves; a reject or an already decided request does not need it.
     /// </summary>
     public static RefundDecisionOutcome Decide(
         RefundRequestStatus current,
@@ -56,7 +63,8 @@ public static class RefundDecisionRules
         string approver,
         decimal proposedAmount,
         decimal? firstApprovedAmount,
-        decimal? requestedAmount)
+        decimal? requestedAmount,
+        decimal? remainingAmount)
     {
         if (!Enum.IsDefined(action))
         {
@@ -84,9 +92,20 @@ public static class RefundDecisionRules
         }
 
         // An omitted amount means the full amount here too, so after a partial first approval it differs.
-        if (firstApprovedAmount is { } first && (requestedAmount ?? proposedAmount) != first)
+        var amount = requestedAmount ?? proposedAmount;
+        if (firstApprovedAmount is { } first && amount != first)
         {
             return RefundDecisionOutcome.AmountDiffers;
+        }
+
+        if (remainingAmount is not { } remaining)
+        {
+            throw new ArgumentNullException(nameof(remainingAmount), "An approval needs the order's remaining refundable amount.");
+        }
+
+        if (amount > remaining)
+        {
+            return RefundDecisionOutcome.AmountExceedsRemaining;
         }
 
         return approvedBy.Count + 1 >= requiredApprovals

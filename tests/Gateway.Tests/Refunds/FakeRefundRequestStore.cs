@@ -9,8 +9,9 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 /// real <see cref="RefundDecisionRules"/> under a lock with <see cref="Policy"/> (when unset: one approval, two for a
 /// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled. Like the Postgres
 /// store, it throws <see cref="ArgumentException"/> for an invalid amount, takes the first approval's amount from
-/// <see cref="RefundRequestView.ApprovedAmount"/> (a request with approvals but no amount approved the full amount), and
-/// computes the required approvals from the proposed amount.
+/// <see cref="RefundRequestView.ApprovedAmount"/> (a request with approvals but no amount approved the full amount),
+/// computes the required approvals from the proposed amount, and reads the remaining amount of a Pending request it
+/// approves from <see cref="Balances"/> (when unset: the whole proposed amount remains), throwing when it is unknown.
 /// </summary>
 internal sealed class FakeRefundRequestStore : IRefundRequestStore
 {
@@ -25,6 +26,9 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
 
     /// <summary>The app's policy; set by the test after the host starts so the fake uses the configured thresholds.</summary>
     public RefundApprovalPolicy? Policy { get; set; }
+
+    /// <summary>The app's balance reader; set by the test after the host starts, like <see cref="Policy"/>.</summary>
+    public IRefundBalanceReader? Balances { get; set; }
 
     public ConcurrentQueue<(string TenantId, int Limit)> ListCalls { get; } = new();
 
@@ -60,6 +64,19 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
         await FailIfConfiguredAsync(cancellationToken);
         RefundDecisionRules.ThrowIfInvalidAmount(command.Action, command.Amount, nameof(command));
 
+        // Like the Postgres store: an approval of a Pending request reads the remaining amount first, and fails without it.
+        decimal? remaining = null;
+        if (command.Action == RefundAction.Approve
+            && _requests.TryGetValue(command.Id, out var peek)
+            && peek.TenantId == command.TenantId
+            && peek.Request.Status == RefundRequestStatus.Pending)
+        {
+            var balance = Balances is null
+                ? new RefundBalance(0m, peek.Request.Amount)
+                : await Balances.ReadAsync(command.TenantId, peek.Request, cancellationToken);
+            remaining = balance?.RemainingAmount ?? throw new InvalidOperationException("The refundable amount of the order is unknown.");
+        }
+
         lock (_lock)
         {
             if (!_requests.TryGetValue(command.Id, out var entry) || entry.TenantId != command.TenantId)
@@ -73,7 +90,7 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
             decimal? firstApprovedAmount = current.ApprovedBy.Count > 0 ? current.ApprovedAmount ?? current.Amount : null;
             var outcome = RefundDecisionRules.Decide(
                 current.Status, current.ApprovedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount,
-                command.Amount);
+                command.Amount, remaining);
             var approvedAmount = command.Amount ?? current.Amount;
 
             RefundRequestView decided;
@@ -87,6 +104,8 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
                     return new RefundDecisionResult.AmountTooHigh();
                 case RefundDecisionOutcome.AmountDiffers:
                     return new RefundDecisionResult.AmountDiffers();
+                case RefundDecisionOutcome.AmountExceedsRemaining:
+                    return new RefundDecisionResult.AmountExceedsRemaining(remaining!.Value);
                 case RefundDecisionOutcome.AwaitingSecondApproval:
                     decided = current with { ApprovedBy = [.. current.ApprovedBy, command.Approver], ApprovedAmount = approvedAmount };
                     break;

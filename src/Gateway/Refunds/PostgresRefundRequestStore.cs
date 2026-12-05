@@ -19,7 +19,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         COALESCE(
             (SELECT array_agg(d.approver ORDER BY d.decided_at, d.id)
              FROM refund_decisions d
-             WHERE d.refund_request_id = r.id AND d.action = 'Approve'),
+             WHERE d.refund_request_id = r.id AND d.tenant_id = r.tenant_id AND d.action = 'Approve'),
             ARRAY[]::text[]) AS approved_by
         """;
 
@@ -27,7 +27,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
     private const string ApprovedAmountSoFarSql = """
         (SELECT COALESCE(d.approved_amount, d.amount)
          FROM refund_decisions d
-         WHERE d.refund_request_id = r.id AND d.action = 'Approve'
+         WHERE d.refund_request_id = r.id AND d.tenant_id = r.tenant_id AND d.action = 'Approve'
          ORDER BY d.decided_at, d.id
          LIMIT 1) AS approved_amount_so_far
         """;
@@ -48,11 +48,12 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         FOR UPDATE
         """;
 
-    // A legacy Approve row (before migration 0010) has no approved_amount: it approved the full amount.
+    // A legacy Approve row (before migration 0010) has no approved_amount: it approved the full amount. The tenant
+    // filter is defence in depth: the request row was already read for this tenant.
     private const string ApproversSql = """
         SELECT approver, COALESCE(approved_amount, amount) AS approved_amount
         FROM refund_decisions
-        WHERE refund_request_id = $1 AND action = 'Approve'
+        WHERE refund_request_id = $1 AND tenant_id = $2 AND action = 'Approve'
         ORDER BY decided_at, id
         """;
 
@@ -72,11 +73,13 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
 
     private readonly NpgsqlDataSource _dataSource;
     private readonly RefundApprovalPolicy _policy;
+    private readonly IRefundBalanceReader _balances;
 
-    public PostgresRefundRequestStore(NpgsqlDataSource dataSource, RefundApprovalPolicy policy)
+    public PostgresRefundRequestStore(NpgsqlDataSource dataSource, RefundApprovalPolicy policy, IRefundBalanceReader balances)
     {
         _dataSource = dataSource;
         _policy = policy;
+        _balances = balances;
     }
 
     public async Task<IReadOnlyList<RefundRequestView>> ListPendingAsync(string tenantId, int limit, CancellationToken cancellationToken)
@@ -135,7 +138,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         decimal? firstApprovedAmount = null;
         await using (var approvers = new NpgsqlCommand(ApproversSql, connection, transaction))
         {
-            approvers.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = command.Id, NpgsqlDbType = NpgsqlDbType.Uuid });
+            AddIdAndTenant(approvers, command.Id, command.TenantId);
             await using var reader = await approvers.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -146,8 +149,10 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
 
         // The threshold applies to the proposed amount, so a partial approval never lowers the required approvers.
         var required = _policy.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind);
+        var remaining = await ReadRemainingAsync(command, current, cancellationToken);
         var outcome = RefundDecisionRules.Decide(
-            current.Status, approvedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount, command.Amount);
+            current.Status, approvedBy, required, command.Action, command.Approver, current.Amount, firstApprovedAmount, command.Amount,
+            remaining);
         decimal? approvedAmount = command.Action == RefundAction.Approve ? command.Amount ?? current.Amount : null;
 
         RefundRequestView decided;
@@ -161,6 +166,8 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
                 return new RefundDecisionResult.AmountTooHigh();
             case RefundDecisionOutcome.AmountDiffers:
                 return new RefundDecisionResult.AmountDiffers();
+            case RefundDecisionOutcome.AmountExceedsRemaining:
+                return new RefundDecisionResult.AmountExceedsRemaining(remaining!.Value);
             case RefundDecisionOutcome.AwaitingSecondApproval:
                 decided = current with { ApprovedBy = [.. approvedBy, command.Approver], ApprovedAmount = approvedAmount };
                 break;
@@ -192,6 +199,24 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
 
         await transaction.CommitAsync(cancellationToken);
         return new RefundDecisionResult.Decided(decided);
+    }
+
+    /// <summary>
+    /// What the order still has to refund, read from the live marketplace before an approval of a Pending request, while
+    /// the row is locked; null for a reject or a decided request, which do not need it. An unknown balance throws
+    /// <see cref="InvalidOperationException"/>, so the approval is never written without it.
+    /// </summary>
+    private async Task<decimal?> ReadRemainingAsync(
+        RefundDecisionCommand command, RefundRequestView current, CancellationToken cancellationToken)
+    {
+        if (command.Action != RefundAction.Approve || current.Status != RefundRequestStatus.Pending)
+        {
+            return null;
+        }
+
+        var balance = await _balances.ReadAsync(command.TenantId, current, cancellationToken)
+            ?? throw new InvalidOperationException("The refundable amount of the order is unknown.");
+        return balance.RemainingAmount;
     }
 
     private static async Task<RefundRequestView> UpdateAsync(
