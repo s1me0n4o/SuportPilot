@@ -1462,6 +1462,39 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
+    public async Task Threshold_ApprovedSiblingFailsBetweenTwoApprovals_CountDropsAndTheNextApprovalCompletes()
+    {
+        // 200.00 approved and reserved + this 250.00 is above the threshold; once the sibling fails, 250.00 alone is not.
+        var sibling = Request(
+            status: RefundRequestStatus.Approved, created: Created, decidedAt: Now, decidedBy: "jane", amount: 200.00m,
+            approvedAmount: 200.00m);
+        var request = Request(created: Created.AddHours(1), amount: 250.00m);
+        var store = new FakeRefundRequestStore().Add(Acme, sibling).Add(Acme, request);
+        var balances = new FakeRefundBalanceReader().Set("ord-1001", new RefundBalance(0m, 450.00m));
+        using var client = CreateClient(store, settings: AcmeUsdThreshold300, balances: balances);
+
+        using var first = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover);
+        var pending = await ReadJsonAsync(first);
+        Assert.Equal(("Pending", 2), (pending.GetProperty("status").GetString(), pending.GetProperty("requiredApprovals").GetInt32()));
+
+        store.Add(Acme, sibling with { Status = RefundRequestStatus.Failed });
+
+        var listed = await ListSingleAsync(client);
+        Assert.Equal(
+            ("Pending", 1, 1),
+            (listed.GetProperty("status").GetString(), listed.GetProperty("requiredApprovals").GetInt32(),
+                listed.GetProperty("approvedBy").GetArrayLength()));
+
+        using var second = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover);
+        var approved = await ReadJsonAsync(second);
+        Assert.Equal(
+            ("Approved", 1, 2),
+            (approved.GetProperty("status").GetString(), approved.GetProperty("requiredApprovals").GetInt32(),
+                approved.GetProperty("approvedBy").GetArrayLength()));
+        Assert.Equal(2, store.Decisions.Count);
+    }
+
+    [Fact]
     public async Task Threshold_DeadLetteredOfAnotherTenantOrderOrCurrency_NeverCounts()
     {
         var store = new FakeRefundRequestStore()
