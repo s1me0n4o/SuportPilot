@@ -51,6 +51,30 @@ public partial class MarketplaceSeedTests
     }
 
     [Fact]
+    public void Seed_RefundedAmount_DerivedFromStatus()
+    {
+        var data = MarketplaceSeed.LoadEmbedded();
+
+        foreach (var tenant in data.Tenants.Values)
+        {
+            // pay-1005 is the only Refunded payment of each tenant: refunded in full, nothing left.
+            var refunded = Assert.Single(tenant.Payments.Values, payment => payment.Status == PaymentStatus.Refunded);
+            Assert.Equal("pay-1005", refunded.Id);
+            Assert.Equal(refunded.Amount, refunded.RefundedAmount);
+            Assert.Equal(0m, refunded.RemainingAmount);
+
+            Assert.All(tenant.Payments.Values.Where(payment => payment.Status != PaymentStatus.Refunded), payment =>
+            {
+                Assert.Equal(0m, payment.RefundedAmount);
+                Assert.Equal(payment.Amount, payment.RemainingAmount);
+            });
+        }
+
+        // An inline seed derives it the same way.
+        Assert.Equal(0m, MarketplaceSeed.Parse(SeedJson.MinimalValid).Tenants["t1"].Payments["p-1"].RefundedAmount);
+    }
+
+    [Fact]
     public void EmbeddedSeed_HasNoEmailOrPhoneFields()
     {
         using var document = JsonDocument.Parse(MarketplaceSeed.ReadEmbeddedJson());
@@ -97,7 +121,7 @@ public partial class MarketplaceSeedTests
                 Utc(2026, 2, 1), Utc(2026, 2, 10), Utc(2026, 2, 9)),
             t1.Orders["o-1"]);
         Assert.Equal(
-            new Payment("p-1", "t1", "o-1", 10.50m, "USD", PaymentStatus.OnHold, Utc(2026, 2, 1), "Review window", Utc(2026, 2, 16), null),
+            new Payment("p-1", "t1", "o-1", 10.50m, "USD", PaymentStatus.OnHold, Utc(2026, 2, 1), "Review window", Utc(2026, 2, 16), null, 0m),
             t1.Payments["p-1"]);
         Assert.Equal(
             new Dispute("d-1", "t1", "o-1", "u-c", "Late", DisputeStatus.Resolved, Utc(2026, 2, 11), Utc(2026, 2, 12), "Partial refund"),

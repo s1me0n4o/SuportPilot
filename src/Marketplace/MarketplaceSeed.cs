@@ -120,9 +120,11 @@ public static class MarketplaceSeed
                     throw Invalid(tenantId, $"payment '{payment.Id}' is OnHold but has no holdReason or expectedReleaseAt.");
                 }
 
+                // The seed has no refunded amount: a Refunded payment was refunded in full, any other not at all.
                 return new Payment(
                     payment.Id, tenantId, payment.OrderId, payment.Amount, payment.Currency, payment.Status,
-                    payment.CreatedAt, payment.HoldReason, payment.ExpectedReleaseAt, payment.ReleasedAt);
+                    payment.CreatedAt, payment.HoldReason, payment.ExpectedReleaseAt, payment.ReleasedAt,
+                    payment.Status == PaymentStatus.Refunded ? payment.Amount : 0m);
             })
             .ToList();
 
