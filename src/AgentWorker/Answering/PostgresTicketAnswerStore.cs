@@ -9,8 +9,10 @@ namespace SupportPilot.AgentWorker.Answering;
 /// <summary>
 /// Reads tickets (tenant, requester, status, subject and body) and stores answers in PostgreSQL with parameterized SQL.
 /// An answer and its refund proposal are stored in one transaction: the proposal becomes a Pending
-/// <c>refund_requests</c> row whose tenant, ticket and requester come from the stored ticket row. The schema comes
-/// from the <c>SupportPilot.Database</c> migrations; this store never creates it.
+/// <c>refund_requests</c> row whose tenant, ticket and requester come from the stored ticket row. The McpServer proposes
+/// the order's full amount from the seed, so the proposal is reduced here by what earlier Executed requests of the same
+/// tenant and order already refunded (their approved amounts): only the remainder is proposed, and nothing when nothing
+/// is left. The schema comes from the <c>SupportPilot.Database</c> migrations; this store never creates it.
 /// </summary>
 public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 {
@@ -27,6 +29,14 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
         SELECT $3, t.tenant_id, t.id, t.requester_id, $4, $5, $6, $7, $8, 'Pending', $9, $10
         FROM tickets t WHERE t.id = $1 AND t.tenant_id = $2
         ON CONFLICT (tenant_id, order_id) WHERE status = 'Pending' DO NOTHING
+        """;
+
+    // What the executor has already refunded on the order: an Executed request refunded its approved amount (before
+    // migration 0010, its whole amount).
+    private const string ExecutedAmountSql = """
+        SELECT COALESCE(SUM(COALESCE(approved_amount, amount)), 0)
+        FROM refund_requests
+        WHERE tenant_id = $1 AND order_id = $2 AND status = 'Executed'
         """;
 
     private readonly NpgsqlDataSource _dataSource;
@@ -68,6 +78,23 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
         // Disposing the transaction without a commit rolls it back, so any exception leaves nothing behind.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
+        var nothingLeft = false;
+        if (refund is not null)
+        {
+            var executed = await ReadExecutedAmountAsync(connection, transaction, tenantId, refund.OrderId, cancellationToken);
+            if (refund.Amount - executed <= 0)
+            {
+                // Earlier refunds already cover the order: no request, and the customer is not told one was sent.
+                nothingLeft = true;
+                answer = AgentTicketAnswerer.HandOffAnswer;
+                refund = null;
+            }
+            else if (executed > 0)
+            {
+                refund = refund with { Amount = refund.Amount - executed };
+            }
+        }
+
         await using (var update = new NpgsqlCommand(SaveAnswerSql, connection, transaction))
         {
             AddTicketAndTenant(update, ticketId, tenantId);
@@ -81,7 +108,7 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
             }
         }
 
-        var result = AnswerSaveResult.Saved;
+        var result = nothingLeft ? AnswerSaveResult.NothingLeftToRefund : AnswerSaveResult.Saved;
         if (refund is not null)
         {
             await using var insert = new NpgsqlCommand(InsertRefundRequestSql, connection, transaction);
@@ -110,6 +137,15 @@ public sealed class PostgresTicketAnswerStore : ITicketAnswerStore
 
         await transaction.CommitAsync(cancellationToken);
         return result;
+    }
+
+    private static async Task<decimal> ReadExecutedAmountAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string tenantId, string orderId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(ExecutedAmountSql, connection, transaction);
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = orderId, NpgsqlDbType = NpgsqlDbType.Text });
+        return (decimal)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     private static void AddTicketAndTenant(NpgsqlCommand command, Guid ticketId, string tenantId)

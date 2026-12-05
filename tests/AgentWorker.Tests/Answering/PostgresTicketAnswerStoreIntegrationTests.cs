@@ -159,6 +159,68 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Fact]
+    public async Task SaveAnswerAsync_WithRefund_PartlyRefundedOrder_ProposesOnlyTheRemainder()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var earlier = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        // Executed on this order: 100.00 and 125.00. Not counted: a Failed and an Approved request of the order, an
+        // Executed request of another order and one of another tenant.
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 100.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 125.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Failed", 50.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 40.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1002", "Executed", 300.00m);
+        var globexTicket = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, globexTicket, "globex", status: "Answered");
+        await InsertDecidedRequestAsync(schema.DataSource, "globex", globexTicket, "ord-1001", "Executed", 400.00m);
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        Assert.Equal(
+            (TicketStatus.Answered, (string?)AgentTicketAnswerer.RefundPendingAnswer, (DateTimeOffset?)AnsweredAt),
+            await ReadAnswerAsync(schema.DataSource, id));
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
+        Assert.Equal(("ord-1001", "Pending", 225.00m), (row.OrderId, row.Status, row.Amount));
+        Assert.Equal(["pay-1001", "pay-1002"], row.PaymentIds);
+    }
+
+    [Theory]
+    [InlineData(450.00)]
+    [InlineData(500.00)]
+    public async Task SaveAnswerAsync_WithRefund_FullyRefundedOrder_StoresNoRequestAndHandsOff(decimal executed)
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var earlier = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 200.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", executed - 200.00m);
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.NothingLeftToRefund, result);
+        // The customer is not told a refund was sent for approval.
+        Assert.Equal(
+            (TicketStatus.Answered, (string?)AgentTicketAnswerer.HandOffAnswer, (DateTimeOffset?)AnsweredAt),
+            await ReadAnswerAsync(schema.DataSource, id));
+        Assert.DoesNotContain(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
+
+        // A ticket that is no longer Pending is still not saved.
+        Assert.Equal(
+            AnswerSaveResult.NotSaved,
+            await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct));
+    }
+
+    [Fact]
     public async Task SaveAnswerAsync_WithRefund_NotPendingOrOtherTenant_IsNotSaved()
     {
         SkipUnlessOptedIn();
@@ -222,6 +284,27 @@ public class PostgresTicketAnswerStoreIntegrationTests
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = status });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = requesterId });
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    private static async Task InsertDecidedRequestAsync(
+        NpgsqlDataSource dataSource, string tenantId, Guid ticketId, string orderId, string status, decimal approvedAmount)
+    {
+        await using var command = dataSource.CreateCommand("""
+            INSERT INTO refund_requests
+                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind,
+                 decided_at, decided_by, approved_amount, executed_at, failure_reason)
+            VALUES ($1, $2, $3, 'user-42', $4, ARRAY['pay-1001'], 450.00, 'USD', 'earlier', $5, now(), 'refund',
+                now(), 'jane', $6,
+                CASE WHEN $5 IN ('Executed', 'Failed') THEN now() END,
+                CASE WHEN $5 = 'Failed' THEN 'amount_mismatch' END)
+            """);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = Guid.CreateVersion7() });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = ticketId });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = orderId });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = status });
+        command.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = approvedAmount });
         await command.ExecuteNonQueryAsync(Ct);
     }
 

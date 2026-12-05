@@ -227,6 +227,7 @@ public class AnsweringTicketHandlerTests
     [Theory]
     [InlineData(AnswerSaveResult.SavedWithRefundRequest, AnsweringTicketHandler.RefundRequestCreated)]
     [InlineData(AnswerSaveResult.RefundAlreadyPending, AnsweringTicketHandler.RefundRequestExists)]
+    [InlineData(AnswerSaveResult.NothingLeftToRefund, AnsweringTicketHandler.RefundNothingLeft)]
     public async Task Handle_RefundProposal_IsSavedWithAnswer(AnswerSaveResult result, string logged)
     {
         var provider = new CapturingLoggerProvider();
@@ -296,6 +297,7 @@ public class AnsweringTicketHandlerTests
     [InlineData(TicketStatus.Pending, AnswerSaveResult.NotSaved)]
     [InlineData(TicketStatus.Pending, AnswerSaveResult.SavedWithRefundRequest)]
     [InlineData(TicketStatus.Pending, AnswerSaveResult.RefundAlreadyPending)]
+    [InlineData(TicketStatus.Pending, AnswerSaveResult.NothingLeftToRefund)]
     [InlineData(TicketStatus.Answered, AnswerSaveResult.Saved)]
     [InlineData(null, AnswerSaveResult.Saved)]
     public async Task Logs_NeverContainTicketContentOrAnswer(TicketStatus? status, AnswerSaveResult saveResult)
