@@ -30,7 +30,10 @@ public sealed record RefundExecutionOutcome(RefundClaimResult Claim, RefundExecu
 /// recorded, the request stays Approved with its attempt counted and the exception propagates; a later attempt, after
 /// the backoff, replays the backend's result through the same key. When the backend fences the call
 /// (<see cref="PaymentRefundResult.Fenced"/>: the lease token is older than one it has seen), nothing is recorded either,
-/// and <see cref="RefundFencedException"/> propagates: this Gateway no longer holds the lease.
+/// and <see cref="RefundFencedException"/> propagates: this Gateway no longer holds the lease. The stored kind is sent
+/// with the refund (<see cref="RefundRequestKind.Refund"/> as <see cref="PaymentRefundKind.HeldFunds"/>,
+/// <see cref="RefundRequestKind.Clawback"/> as <see cref="PaymentRefundKind.Clawback"/>); an undefined kind throws
+/// before the backend is called, so nothing is recorded.
 /// </summary>
 public sealed partial class RefundExecutor : IRefundExecutor
 {
@@ -144,8 +147,17 @@ public sealed partial class RefundExecutor : IRefundExecutor
         }
     }
 
+    /// <summary>The marketplace kind of a stored kind. An undefined kind throws <see cref="ArgumentOutOfRangeException"/>.</summary>
+    private static PaymentRefundKind BackendKind(RefundRequestKind kind) => kind switch
+    {
+        RefundRequestKind.Refund => PaymentRefundKind.HeldFunds,
+        RefundRequestKind.Clawback => PaymentRefundKind.Clawback,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown refund request kind."),
+    };
+
     private async Task<RefundExecutionRecord> RefundAsync(ApprovedRefund refund, long? fencingToken, CancellationToken cancellationToken)
     {
+        var kind = BackendKind(refund.Kind);
         // Every field comes from the stored request; the key makes a retry replay the first result.
         var result = await _writer.RefundPaymentsAsync(
             new PaymentRefund(
@@ -156,7 +168,8 @@ public sealed partial class RefundExecutor : IRefundExecutor
                 refund.PaymentIds,
                 refund.Amount,
                 refund.Currency,
-                fencingToken),
+                fencingToken,
+                kind),
             cancellationToken);
         var executedAt = _timeProvider.GetUtcNow();
 

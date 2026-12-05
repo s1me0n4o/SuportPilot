@@ -1,7 +1,10 @@
+using SupportPilot.Shared.Refunds;
+
 namespace SupportPilot.Gateway.Refunds;
 
 /// <summary>
-/// A refund request as the approval endpoints return it. <see cref="Status"/> is the status name,
+/// A refund request as the approval endpoints return it. <see cref="Status"/> is the status name, <see cref="Kind"/>
+/// <c>refund</c> or <c>clawback</c>,
 /// <see cref="ApprovedBy"/> the approvers so far, and <see cref="RequiredApprovals"/> how many different approvers the
 /// request needs under the current <see cref="RefundApprovalPolicy"/>.
 /// </summary>
@@ -15,6 +18,7 @@ public sealed record RefundRequestResponse(
     string Currency,
     string Reason,
     string Status,
+    string Kind,
     DateTimeOffset CreatedAt,
     DateTimeOffset? DecidedAt,
     string? DecidedBy,
@@ -23,8 +27,8 @@ public sealed record RefundRequestResponse(
 {
     public static RefundRequestResponse From(RefundRequestView view, string tenantId, RefundApprovalPolicy policy) => new(
         view.Id, view.TicketId, view.RequesterId, view.OrderId, view.PaymentIds, view.Amount, view.Currency, view.Reason,
-        view.Status.ToString(), view.CreatedAt, view.DecidedAt, view.DecidedBy, view.ApprovedBy.ToArray(),
-        policy.RequiredApprovals(tenantId, view.Currency, view.Amount));
+        view.Status.ToString(), RefundRequestKindText.ToStored(view.Kind), view.CreatedAt, view.DecidedAt, view.DecidedBy,
+        view.ApprovedBy.ToArray(), policy.RequiredApprovals(tenantId, view.Currency, view.Amount, view.Kind));
 }
 
 /// <summary>Body of <c>GET /refund-requests</c>.</summary>

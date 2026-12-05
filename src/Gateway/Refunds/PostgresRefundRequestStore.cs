@@ -11,7 +11,7 @@ namespace SupportPilot.Gateway.Refunds;
 public sealed class PostgresRefundRequestStore : IRefundRequestStore
 {
     private const string Columns =
-        "id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by";
+        "id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by, kind";
 
     private const string ApprovedBySql = """
         COALESCE(
@@ -78,7 +78,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            requests.Add(await ReadAsync(reader, reader.GetFieldValue<string[]>(12), cancellationToken));
+            requests.Add(await ReadAsync(reader, reader.GetFieldValue<string[]>(13), cancellationToken));
         }
 
         return requests;
@@ -123,7 +123,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
             }
         }
 
-        var required = _policy.RequiredApprovals(command.TenantId, current.Currency, current.Amount);
+        var required = _policy.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind);
         var outcome = RefundDecisionRules.Decide(current.Status, approvedBy, required, command.Action, command.Approver);
 
         RefundRequestView decided;
@@ -205,6 +205,7 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         reader.GetString(6),
         reader.GetString(7),
         RefundRequestStatusText.Parse(reader.GetString(8)),
+        RefundRequestKindText.Parse(reader.GetString(12)),
         reader.GetFieldValue<DateTimeOffset>(9),
         await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetFieldValue<DateTimeOffset>(10),
         await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),

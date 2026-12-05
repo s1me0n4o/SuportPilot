@@ -6,8 +6,8 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 
 /// <summary>
 /// In-memory <see cref="IRefundRequestStore"/> over a fixed set of requests per tenant. It records calls, applies the
-/// real <see cref="RefundDecisionRules"/> under a lock with <see cref="Policy"/> (one approval when unset), keeps the
-/// applied decisions like the audit table, and can throw or wait until cancelled.
+/// real <see cref="RefundDecisionRules"/> under a lock with <see cref="Policy"/> (when unset: one approval, two for a
+/// clawback), keeps the applied decisions like the audit table, and can throw or wait until cancelled.
 /// </summary>
 internal sealed class FakeRefundRequestStore : IRefundRequestStore
 {
@@ -64,7 +64,8 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
             }
 
             var current = entry.Request;
-            var required = Policy?.RequiredApprovals(command.TenantId, current.Currency, current.Amount) ?? 1;
+            var required = Policy?.RequiredApprovals(command.TenantId, current.Currency, current.Amount, current.Kind)
+                ?? (current.Kind == RefundRequestKind.Clawback ? 2 : 1);
             var outcome = RefundDecisionRules.Decide(current.Status, current.ApprovedBy, required, command.Action, command.Approver);
 
             RefundRequestView decided;

@@ -105,7 +105,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
 
         var first = items[0];
         Assert.Equal(
-            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "currency", "reason", "status", "createdAt", "decidedAt", "decidedBy", "approvedBy", "requiredApprovals"],
+            ["id", "ticketId", "requesterId", "orderId", "paymentIds", "amount", "currency", "reason", "status", "kind", "createdAt", "decidedAt", "decidedBy", "approvedBy", "requiredApprovals"],
             first.EnumerateObject().Select(property => property.Name));
         Assert.Equal(older.TicketId, first.GetProperty("ticketId").GetGuid());
         Assert.Equal("usr-1001", first.GetProperty("requesterId").GetString());
@@ -114,6 +114,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal(450.00m, first.GetProperty("amount").GetDecimal());
         Assert.Equal("USD", first.GetProperty("currency").GetString());
         Assert.Equal(Reason, first.GetProperty("reason").GetString());
+        Assert.Equal("refund", first.GetProperty("kind").GetString());
         Assert.Equal(Created, first.GetProperty("createdAt").GetDateTimeOffset());
         Assert.Equal(JsonValueKind.Null, first.GetProperty("decidedAt").ValueKind);
         Assert.Equal(JsonValueKind.Null, first.GetProperty("decidedBy").ValueKind);
@@ -433,6 +434,93 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal([2, 1, 2], items.Select(item => item.GetProperty("requiredApprovals").GetInt32()));
     }
 
+    [Fact]
+    public async Task Clawback_NeedsTwoDifferentApprovers()
+    {
+        // No thresholds are configured: a refund would need one approval, a clawback always needs two.
+        var request = Request(orderId: "ord-1008", amount: 250.00m, currency: "EUR", kind: RefundRequestKind.Clawback);
+        var store = new FakeRefundRequestStore().Add(Acme, request);
+        using var client = CreateClient(store);
+        var path = $"{RefundRequestEndpoints.Path}/{request.Id}/approve";
+
+        using var first = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        using (var document = JsonDocument.Parse(await first.Content.ReadAsStringAsync(Ct)))
+        {
+            var root = document.RootElement;
+            Assert.Equal("Pending", root.GetProperty("status").GetString());
+            Assert.Equal("clawback", root.GetProperty("kind").GetString());
+            Assert.Equal(2, root.GetProperty("requiredApprovals").GetInt32());
+            Assert.Equal([TestApiKeys.AcmeApproverPerson], root.GetProperty("approvedBy").EnumerateArray().Select(item => item.GetString()));
+        }
+
+        using var same = await SendAsync(client, "POST", path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.Conflict, same.StatusCode);
+        using (var document = JsonDocument.Parse(await same.Content.ReadAsStringAsync(Ct)))
+        {
+            Assert.Equal(RefundRequestEndpoints.SameApproverTitle, document.RootElement.GetProperty("title").GetString());
+        }
+
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
+
+        using var second = await SendAsync(client, "POST", path, TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        using (var document = JsonDocument.Parse(await second.Content.ReadAsStringAsync(Ct)))
+        {
+            var root = document.RootElement;
+            Assert.Equal("Approved", root.GetProperty("status").GetString());
+            Assert.Equal("clawback", root.GetProperty("kind").GetString());
+            Assert.Equal(TestApiKeys.AcmeSecondApproverPerson, root.GetProperty("decidedBy").GetString());
+            Assert.Equal(
+                [TestApiKeys.AcmeApproverPerson, TestApiKeys.AcmeSecondApproverPerson],
+                root.GetProperty("approvedBy").EnumerateArray().Select(item => item.GetString()));
+        }
+
+        Assert.Equal(
+            [RefundRequestStatus.Pending, RefundRequestStatus.Approved],
+            store.Decisions.Select(decision => decision.ResultingStatus));
+    }
+
+    [Fact]
+    public async Task Clawback_BelowTheThreshold_StillNeedsTwoApprovers()
+    {
+        // 250 EUR is below a 1000 EUR threshold: a refund would be approved at once.
+        var clawback = Request(orderId: "ord-1008", amount: 250.00m, currency: "EUR", kind: RefundRequestKind.Clawback);
+        var refund = Request(orderId: "ord-1003", amount: 250.00m, currency: "EUR");
+        var store = new FakeRefundRequestStore().Add(Acme, clawback).Add(Acme, refund);
+        using var client = CreateClient(store, settings: [new("Refunds:SecondApprovalThresholds:acme:EUR", "1000")]);
+
+        using var clawbackResponse = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{clawback.Id}/approve", TestApiKeys.AcmeApprover);
+        using var refundResponse = await SendAsync(client, "POST", $"{RefundRequestEndpoints.Path}/{refund.Id}/approve", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(RefundRequestStatus.Pending, store.Get(clawback.Id).Status);
+        Assert.Equal(RefundRequestStatus.Approved, store.Get(refund.Id).Status);
+        using var document = JsonDocument.Parse(await clawbackResponse.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(2, document.RootElement.GetProperty("requiredApprovals").GetInt32());
+    }
+
+    [Fact]
+    public async Task List_IncludesKind()
+    {
+        var refund = Request(orderId: "ord-1001");
+        var clawback = Request(created: Created.AddHours(1), orderId: "ord-1008", amount: 250.00m, currency: "EUR", kind: RefundRequestKind.Clawback);
+        var store = new FakeRefundRequestStore().Add(Acme, refund).Add(Acme, clawback);
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct));
+        var items = document.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal([refund.Id, clawback.Id], items.Select(item => item.GetProperty("id").GetGuid()));
+        Assert.Equal(["refund", "clawback"], items.Select(item => item.GetProperty("kind").GetString()));
+        // No thresholds: the refund needs one approver, the clawback two.
+        Assert.Equal([1, 2], items.Select(item => item.GetProperty("requiredApprovals").GetInt32()));
+    }
+
     [Theory]
     [InlineData("Refunds:SecondApprovalThresholds:ACME:USD", "400")]
     [InlineData("Refunds:SecondApprovalThresholds:acme:usd", "400")]
@@ -660,9 +748,10 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         string? decidedBy = null,
         decimal amount = 450.00m,
         string currency = "USD",
-        string[]? approvedBy = null) =>
+        string[]? approvedBy = null,
+        RefundRequestKind kind = RefundRequestKind.Refund) =>
         new(Guid.CreateVersion7(), Guid.CreateVersion7(), "usr-1001", orderId, ["pay-1001"], amount, currency, Reason, status,
-            created ?? Created, decidedAt, decidedBy, approvedBy ?? []);
+            kind, created ?? Created, decidedAt, decidedBy, approvedBy ?? []);
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {

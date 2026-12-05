@@ -28,7 +28,7 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
 
     // SKIP LOCKED: a row another executor holds is skipped rather than waited for.
     private const string SelectForUpdateSql = """
-        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at
+        SELECT ticket_id, requester_id, order_id, payment_ids, amount, currency, status, attempt_count, next_attempt_at, kind
         FROM refund_requests
         WHERE id = $1 AND tenant_id = $2
         FOR UPDATE SKIP LOCKED
@@ -209,7 +209,8 @@ public sealed class PostgresRefundExecutionStore : IRefundExecutionStore
             reader.GetString(2),
             reader.GetFieldValue<string[]>(3),
             reader.GetDecimal(4),
-            reader.GetString(5));
+            reader.GetString(5),
+            RefundRequestKindText.Parse(reader.GetString(9)));
         return new LockedRequest(
             refund,
             RefundRequestStatusText.Parse(reader.GetString(6)),

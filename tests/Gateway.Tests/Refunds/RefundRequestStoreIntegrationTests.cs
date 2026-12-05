@@ -101,10 +101,53 @@ public class RefundRequestStoreIntegrationTests
         Assert.Equal("USD", first.Currency);
         Assert.Equal("Wrong logo ✓", first.Reason);
         Assert.Equal(RefundRequestStatus.Pending, first.Status);
+        Assert.Equal(RefundRequestKind.Refund, first.Kind);
         Assert.Equal(start.AddMinutes(1), first.CreatedAt);
         Assert.Null(first.DecidedAt);
         Assert.Null(first.DecidedBy);
         Assert.Empty(first.ApprovedBy);
+    }
+
+    [Fact]
+    public async Task Clawback_ListsItsKindAndNeedsTwoDifferentApproversWithoutThresholds()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+        var clawback = await InsertAsync(schema.DataSource, "acme", ticket, "ord-1008", "Pending", Utc(), 250.00m, "EUR", kind: "clawback");
+        // No thresholds at all: a refund would be approved by one approver.
+        var store = Store(schema.DataSource);
+        var start = Utc();
+
+        Assert.Equal([RefundRequestKind.Clawback], (await store.ListPendingAsync("acme", 100, Ct)).Select(request => request.Kind));
+
+        var first = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "jane", "key-jane", start), Ct)).Request;
+        var same = await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "jane", "key-jane", start.AddMinutes(1)), Ct);
+        var second = Assert.IsType<RefundDecisionResult.Decided>(
+            await store.DecideAsync(Command(clawback, "acme", RefundAction.Approve, "john", "key-john", start.AddMinutes(2)), Ct)).Request;
+
+        Assert.Equal((RefundRequestStatus.Pending, RefundRequestKind.Clawback), (first.Status, first.Kind));
+        Assert.IsType<RefundDecisionResult.SameApprover>(same);
+        Assert.Equal((RefundRequestStatus.Approved, RefundRequestKind.Clawback, "john"), (second.Status, second.Kind, second.DecidedBy));
+        Assert.Equal(["jane", "john"], second.ApprovedBy);
+        Assert.Equal(("Approved", "john"), await ReadRequestAsync(schema.DataSource, clawback));
+    }
+
+    [Fact]
+    public async Task ListPending_CorruptKind_Throws()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var ticket = await AddTicketAsync(schema.DataSource, "acme");
+
+        // The check constraint keeps an unknown kind out of the table.
+        var refused = await Assert.ThrowsAsync<PostgresException>(
+            () => InsertAsync(schema.DataSource, "acme", ticket, "ord-1", "Pending", Utc(), kind: "partial"));
+        Assert.Equal("refund_requests_kind_check", refused.ConstraintName);
+        Assert.Empty(await Store(schema.DataSource).ListPendingAsync("acme", 100, Ct));
     }
 
     [Fact]
@@ -470,13 +513,14 @@ public class RefundRequestStoreIntegrationTests
         decimal amount = 450.00m,
         string currency = "USD",
         DateTimeOffset? decidedAt = null,
-        string? decidedBy = null)
+        string? decidedBy = null,
+        string kind = "refund")
     {
         var id = Guid.CreateVersion7();
         await using var command = dataSource.CreateCommand("""
             INSERT INTO refund_requests
-                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by)
-            VALUES ($1, $2, $3, 'usr-1001', $4, ARRAY['pay-1', 'pay-2'], $5, $6, 'Wrong logo ✓', $7, $8, $9, $10)
+                (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, decided_at, decided_by, kind)
+            VALUES ($1, $2, $3, 'usr-1001', $4, ARRAY['pay-1', 'pay-2'], $5, $6, 'Wrong logo ✓', $7, $8, $9, $10, $11)
             """);
         command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId });
@@ -488,6 +532,7 @@ public class RefundRequestStoreIntegrationTests
         command.Parameters.Add(new NpgsqlParameter<DateTimeOffset> { TypedValue = createdAt });
         command.Parameters.Add(new NpgsqlParameter { Value = (object?)decidedAt ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.TimestampTz });
         command.Parameters.Add(new NpgsqlParameter { Value = (object?)decidedBy ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = kind });
         await command.ExecuteNonQueryAsync(Ct);
         return id;
     }

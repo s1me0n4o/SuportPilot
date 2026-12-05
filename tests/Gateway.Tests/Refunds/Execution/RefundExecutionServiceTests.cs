@@ -522,7 +522,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     private static ApprovedRefund Approved(string tenantId = "acme") =>
-        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), "usr-1001", "ord-1001", ["pay-1001"], 450.00m, "USD");
+        new(Guid.CreateVersion7(), tenantId, Guid.CreateVersion7(), "usr-1001", "ord-1001", ["pay-1001"], 450.00m, "USD", RefundRequestKind.Refund);
 
     private static string Exec(ApprovedRefund request) => $"exec {request.Id}";
 
