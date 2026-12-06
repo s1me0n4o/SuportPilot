@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Marketplace\Marketplace.csproj" />
+    <!-- The opt-in ledger integration tests apply the migrations to a temporary schema. -->
+    <ProjectReference Include="..\..\src\Database\Database.csproj" />
   </ItemGroup>
 
   <ItemGroup>

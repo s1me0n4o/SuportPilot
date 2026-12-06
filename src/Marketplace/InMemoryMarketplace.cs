@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Text.RegularExpressions;
 
 namespace SupportPilot.Marketplace;
 
@@ -21,7 +20,7 @@ namespace SupportPilot.Marketplace;
 /// the same snapshot. A read takes the current snapshot without the lock, so it sees every completed refund and never a
 /// half-applied one.
 /// </remarks>
-public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLocalRefundWriter
+public sealed class InMemoryMarketplace : IMarketplaceReader, IProcessLocalRefundWriter
 {
     private static readonly IReadOnlyList<Payment> NoPayments = Array.AsReadOnly(Array.Empty<Payment>());
 
@@ -179,7 +178,7 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
             _highestFencingToken = Math.Max(_highestFencingToken ?? current, current);
         }
 
-        if (!IsWellFormed(refund))
+        if (!RefundPlanner.IsWellFormed(refund))
         {
             return Refused(PaymentRefundRefusal.InvalidRequest);
         }
@@ -187,95 +186,25 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         var key = (refund.TenantId, refund.IdempotencyKey);
         if (_refunds.TryGetValue(key, out var earlier))
         {
-            return SamePayload(earlier, refund)
+            return RefundIdempotency.SamePayload(earlier, refund)
                 ? new PaymentRefundResult.Refunded(earlier.PaymentIds, earlier.Amount, earlier.Currency, Replayed: true)
                 : Refused(PaymentRefundRefusal.IdempotencyConflict);
         }
 
+        // The order, its dispute records and its payments are all read from the same snapshot.
         var state = _state;
         var tenantOrders = state.Orders.GetValueOrDefault(refund.TenantId);
-        if (tenantOrders is null || !tenantOrders.TryGetValue(refund.OrderId, out var order))
+        var order = tenantOrders?.GetValueOrDefault(refund.OrderId);
+        var tenantPayments = state.Payments.GetValueOrDefault(refund.TenantId) ?? ImmutableDictionary<string, Payment>.Empty;
+        var disputes = state.Disputes.GetValueOrDefault(refund.TenantId)?.Values ?? [];
+        var plan = RefundPlanner.Plan(refund, order, tenantPayments, disputes);
+        if (plan.Refusal is { } refusal)
         {
-            return Refused(PaymentRefundRefusal.OrderNotFound);
+            return Refused(refusal);
         }
 
-        if (!string.Equals(order.ClientId, refund.RequesterId, StringComparison.Ordinal))
-        {
-            return Refused(PaymentRefundRefusal.NotClient);
-        }
-
-        if (!RefundEligibility.OrderStatusesFor(refund.Kind).Contains(order.Status))
-        {
-            return Refused(PaymentRefundRefusal.OrderNotRefundable);
-        }
-
-        // A clawback also needs an Open dispute record on the order that its client opened, not only the Disputed
-        // status. It is read from the same snapshot as the order and the payments.
-        if (refund.Kind == PaymentRefundKind.Clawback
-            && !RefundEligibility.HasClawbackDispute(order.Id, order.ClientId, state.Disputes[refund.TenantId].Values))
-        {
-            return Refused(PaymentRefundRefusal.OrderNotRefundable);
-        }
-
-        var paymentStatuses = RefundEligibility.PaymentStatusesFor(refund.Kind);
-        var tenantPayments = state.Payments[refund.TenantId];
-        var payments = new List<Payment>(refund.PaymentIds.Count);
-        foreach (var paymentId in refund.PaymentIds)
-        {
-            if (!tenantPayments.TryGetValue(paymentId, out var payment)
-                || !string.Equals(payment.OrderId, order.Id, StringComparison.Ordinal)
-                || !paymentStatuses.Contains(payment.Status))
-            {
-                return Refused(PaymentRefundRefusal.PaymentNotRefundable);
-            }
-
-            payments.Add(payment);
-        }
-
-        if (!string.Equals(order.Currency, refund.Currency, StringComparison.Ordinal)
-            || payments.Any(payment => !string.Equals(payment.Currency, refund.Currency, StringComparison.Ordinal)))
-        {
-            return Refused(PaymentRefundRefusal.CurrencyMismatch);
-        }
-
-        if (payments.Sum(payment => payment.RemainingAmount) < refund.Amount)
-        {
-            return Refused(PaymentRefundRefusal.AmountMismatch);
-        }
-
-        // Filled in the listed order: each payment takes the smaller of its remaining amount and what is still to refund.
-        var changed = new List<KeyValuePair<string, Payment>>(payments.Count);
-        var toRefund = refund.Amount;
-        foreach (var payment in payments)
-        {
-            var share = Math.Min(payment.RemainingAmount, toRefund);
-            if (share <= 0)
-            {
-                continue;
-            }
-
-            toRefund -= share;
-            var refundedAmount = payment.RefundedAmount + share;
-            changed.Add(KeyValuePair.Create(
-                payment.Id,
-                refundedAmount == payment.Amount
-                    ? payment with
-                    {
-                        Status = PaymentStatus.Refunded,
-                        HoldReason = null,
-                        ExpectedReleaseAt = null,
-                        ReleasedAt = null,
-                        RefundedAmount = refundedAmount,
-                    }
-                    : payment with { RefundedAmount = refundedAmount }));
-        }
-
-        var refunded = tenantPayments.SetItems(changed);
-        // A full refund (every payment of the order now Refunded) cancels the order; a partial one leaves it as it is.
-        var fullyRefunded = refunded.Values
-            .Where(payment => string.Equals(payment.OrderId, order.Id, StringComparison.Ordinal))
-            .All(payment => payment.Status == PaymentStatus.Refunded);
-        var orders = fullyRefunded ? tenantOrders.SetItem(order.Id, order with { Status = OrderStatus.Cancelled }) : tenantOrders;
+        var refunded = tenantPayments.SetItems(plan.ChangedPayments.Select(payment => KeyValuePair.Create(payment.Id, payment)));
+        var orders = plan.CancelsOrder ? tenantOrders!.SetItem(order!.Id, order with { Status = OrderStatus.Cancelled }) : tenantOrders!;
 
         // The idempotency record, the payments and the order change in one step under the lock.
         var remembered = refund with { PaymentIds = Array.AsReadOnly(refund.PaymentIds.ToArray()) };
@@ -288,28 +217,6 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
 
         return new PaymentRefundResult.Refunded(remembered.PaymentIds, refund.Amount, refund.Currency, Replayed: false);
     }
-
-    /// <summary>
-    /// At least one payment id, none blank or repeated, a positive amount with at most two decimal places, a three-letter
-    /// currency and a defined kind.
-    /// </summary>
-    private static bool IsWellFormed(PaymentRefund refund) =>
-        Enum.IsDefined(refund.Kind)
-        && refund.PaymentIds is { Count: > 0 } paymentIds
-        && paymentIds.All(paymentId => !string.IsNullOrWhiteSpace(paymentId))
-        && paymentIds.Distinct(StringComparer.Ordinal).Count() == paymentIds.Count
-        && refund.Amount > 0
-        && refund.Amount == decimal.Round(refund.Amount, 2)
-        && refund.Currency is not null
-        && CurrencyPattern().IsMatch(refund.Currency);
-
-    private static bool SamePayload(PaymentRefund earlier, PaymentRefund refund) =>
-        string.Equals(earlier.OrderId, refund.OrderId, StringComparison.Ordinal)
-        && string.Equals(earlier.RequesterId, refund.RequesterId, StringComparison.Ordinal)
-        && earlier.PaymentIds.SequenceEqual(refund.PaymentIds, StringComparer.Ordinal)
-        && earlier.Amount == refund.Amount
-        && string.Equals(earlier.Currency, refund.Currency, StringComparison.Ordinal)
-        && earlier.Kind == refund.Kind;
 
     private static PaymentRefundResult Refused(PaymentRefundRefusal reason) => new PaymentRefundResult.Refused(reason);
 
@@ -341,10 +248,6 @@ public sealed partial class InMemoryMarketplace : IMarketplaceReader, IProcessLo
         ImmutableDictionary<string, ImmutableDictionary<string, Payment>> Payments,
         ImmutableDictionary<string, ImmutableDictionary<string, Order>> Orders,
         ImmutableDictionary<string, ImmutableDictionary<string, Dispute>> Disputes);
-
-    // \z rather than $: $ also matches before a trailing newline.
-    [GeneratedRegex(@"^[A-Z]{3}\z", RegexOptions.CultureInvariant)]
-    private static partial Regex CurrencyPattern();
 
     private static void Validate(string tenantId, string id, string idParameterName)
     {
