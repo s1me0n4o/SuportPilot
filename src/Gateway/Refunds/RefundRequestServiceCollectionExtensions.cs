@@ -18,7 +18,8 @@ public static class RefundRequestServiceCollectionExtensions
             .ValidateOnStart();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<RefundOptions>, RefundOptionsValidator>());
         services.AddSingleton<RefundApprovalPolicy>();
-        // Reads the IMarketplaceReader that AddSampleMarketplaceWithRefunds registers (the state the executor refunds).
+        // Reads the IMarketplaceReader that AddLedgerMarketplaceWithRefunds registers (the shared ledger the executor refunds
+        // through).
         services.AddSingleton<IRefundBalanceReader, MarketplaceRefundBalanceReader>();
         services.AddSingleton<IRefundRequestStore, PostgresRefundRequestStore>();
 
