@@ -739,4 +739,53 @@ public class MarketplaceWriteToolsTests
             ["orderId", "reason", "cancellationToken"],
             method.GetParameters().Select(parameter => parameter.Name));
     }
+
+    [Fact]
+    public async Task IssueRefund_LedgerThrows_ReturnsFixedErrorAndNoProposal()
+    {
+        var ledger = new FakeRefundLedger { ThrowOnCall = new InvalidOperationException("ledger secret detail") };
+        var (tools, _, logger) = Create(inner: ledger.Marketplace());
+
+        var result = await tools.IssueRefundAsync("ord-1001", Reason, Ct);
+
+        AssertError(result, MarketplaceWriteTools.BackendErrorMessage);
+        Assert.DoesNotContain("ledger secret detail", ToolResultText.Of(result));
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("backend_error", entry.Message);
+        Assert.DoesNotContain("ledger secret detail", entry.Message);
+    }
+
+    [Fact]
+    public async Task IssueRefund_LedgerCancelled_Throws()
+    {
+        var ledger = new FakeRefundLedger { WaitUntilCancelled = true };
+        var (tools, _, _) = Create(inner: ledger.Marketplace());
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var call = tools.IssueRefundAsync("ord-1001", Reason, cancellation.Token);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+    }
+
+    [Fact]
+    public async Task IssueRefund_PartlyRefundedInTheLedger_ProposesTheLiveRemainder()
+    {
+        var ledger = new FakeRefundLedger().Set("acme", "pay-1001", 200.00m);
+        var (tools, _, _) = Create(inner: ledger.Marketplace());
+
+        var json = Json(await tools.IssueRefundAsync("ord-1001", Reason, Ct));
+
+        Assert.Equal(250.00m, json.GetProperty("amount").GetDecimal());
+        Assert.Equal(["pay-1001"], json.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+    }
+
+    [Fact]
+    public async Task IssueRefund_FullyRefundedInTheLedger_IsNotRefundable()
+    {
+        var ledger = new FakeRefundLedger().Set("acme", "pay-1001", 450.00m);
+        var (tools, _, _) = Create(inner: ledger.Marketplace());
+
+        AssertError(await tools.IssueRefundAsync("ord-1001", Reason, Ct), MarketplaceWriteTools.NotRefundableMessage);
+    }
 }

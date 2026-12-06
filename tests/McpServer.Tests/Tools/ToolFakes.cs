@@ -122,3 +122,72 @@ internal sealed class StubMarketplaceReader(
             new UserHistory(user, own, _disputes.Where(dispute => orderIds.Contains(dispute.OrderId)).ToArray()));
     }
 }
+
+/// <summary>
+/// An in-memory <see cref="IRefundLedgerReader"/> keyed by tenant and payment id, that can throw a given exception or
+/// wait until its call is cancelled. Empty by default, so a <see cref="LedgerMarketplace"/> over it reads like the seed.
+/// </summary>
+internal sealed class FakeRefundLedger : IRefundLedgerReader
+{
+    private readonly ConcurrentDictionary<(string TenantId, string PaymentId), decimal> _rows = new();
+
+    public ConcurrentQueue<string> Tenants { get; } = new();
+
+    public Exception? ThrowOnCall { get; set; }
+
+    public bool WaitUntilCancelled { get; set; }
+
+    public FakeRefundLedger Set(string tenantId, string paymentId, decimal amount)
+    {
+        _rows[(tenantId, paymentId)] = amount;
+        return this;
+    }
+
+    public async Task<IReadOnlyDictionary<string, decimal>> GetRefundedAmountsAsync(
+        string tenantId, IReadOnlyCollection<string> paymentIds, CancellationToken cancellationToken)
+    {
+        Tenants.Enqueue(tenantId);
+        if (WaitUntilCancelled)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+
+        if (ThrowOnCall is not null)
+        {
+            throw ThrowOnCall;
+        }
+
+        return paymentIds
+            .Where(paymentId => _rows.ContainsKey((tenantId, paymentId)))
+            .ToDictionary(paymentId => paymentId, paymentId => _rows[(tenantId, paymentId)], StringComparer.Ordinal);
+    }
+
+    /// <summary>The seed marketplace read through this ledger, as the McpServer reads it.</summary>
+    public LedgerMarketplace Marketplace() => new(MarketplaceSeed.LoadEmbedded(), this);
+}
+
+/// <summary>Collects every formatted log line of a host, with its exception text when there is one.</summary>
+internal sealed class CapturingLoggerProvider : ILoggerProvider
+{
+    public ConcurrentQueue<string> Lines { get; } = new();
+
+    public string AllText => string.Join(Environment.NewLine, Lines);
+
+    public ILogger CreateLogger(string categoryName) => new Logger(this);
+
+    public void Dispose()
+    {
+    }
+
+    private sealed class Logger(CapturingLoggerProvider provider) : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            provider.Lines.Enqueue($"{logLevel}: {formatter(state, exception)} {exception}");
+        }
+    }
+}

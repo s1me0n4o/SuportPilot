@@ -387,4 +387,52 @@ public class MarketplaceReadToolsTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Call(tools, tool, Ct));
     }
+
+    [Theory]
+    [InlineData("get_order")]
+    [InlineData("get_payment")]
+    [InlineData("get_user_history")]
+    public async Task Tools_LedgerThrows_ReturnsBackendErrorAndNeverTheSeedAmounts(string tool)
+    {
+        var ledger = new FakeRefundLedger { ThrowOnCall = new InvalidOperationException("ledger secret detail") };
+        var (tools, _, logger) = Create(inner: ledger.Marketplace());
+
+        var result = await Call(tools, tool, Ct);
+
+        AssertError(result, MarketplaceReadTools.BackendErrorMessage);
+        Assert.DoesNotContain("ledger secret detail", ToolResultText.Of(result));
+        Assert.Equal(["acme"], ledger.Tenants.Distinct());
+        var entry = Assert.Single(logger.Entries, entry => entry.Level >= LogLevel.Warning);
+        Assert.Contains("backend_error", entry.Message);
+        Assert.DoesNotContain("ledger secret detail", entry.Message);
+    }
+
+    [Theory]
+    [InlineData("get_order")]
+    [InlineData("get_payment")]
+    [InlineData("get_user_history")]
+    public async Task Tools_LedgerCancelled_Throws(string tool)
+    {
+        var ledger = new FakeRefundLedger { WaitUntilCancelled = true };
+        var (tools, _, logger) = Create(inner: ledger.Marketplace());
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var call = Call(tools, tool, cancellation.Token);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("backend_error"));
+    }
+
+    [Fact]
+    public async Task GetPayment_PartlyRefundedInTheLedger_ReturnsTheLiveRefundedAmount()
+    {
+        var ledger = new FakeRefundLedger().Set("acme", "pay-1001", 200.00m).Set("globex", "pay-1002", 950.00m);
+        var (tools, _, _) = Create(inner: ledger.Marketplace());
+
+        var json = Json(await tools.GetPaymentAsync("pay-1001", Ct));
+
+        Assert.Equal(200.00m, json.GetProperty("refundedAmount").GetDecimal());
+        Assert.Equal("OnHold", json.GetProperty("status").GetString());
+    }
 }
