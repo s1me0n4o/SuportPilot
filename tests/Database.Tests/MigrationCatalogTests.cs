@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -307,6 +307,24 @@ public class MigrationCatalogTests
         // Migrations run in a transaction, where CREATE INDEX CONCURRENTLY is not allowed.
         Assert.DoesNotContain("CONCURRENTLY", eleventh.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("public.", eleventh.Sql);
+    }
+
+    [Fact]
+    public void Embedded_TwelfthMigrationCreatesTheMarketplaceRefundLedger()
+    {
+        var twelfth = MigrationCatalog.Embedded[11];
+
+        Assert.Equal(12, twelfth.Version);
+        Assert.Equal("create_marketplace_refund_ledger", twelfth.Name);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_payment_refunds", twelfth.Sql);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_refund_records", twelfth.Sql);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_refund_fencing", twelfth.Sql);
+        Assert.Contains("ON CONFLICT (id) DO NOTHING", twelfth.Sql);
+        Assert.Contains("CREATE ROLE supportpilot_marketplace_reader NOLOGIN", twelfth.Sql);
+        // The reader role gets SELECT on the ledger and nothing else.
+        var grants = twelfth.Sql.Split('\n').Where(line => line.TrimStart().StartsWith("GRANT", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.Equal(["GRANT SELECT ON marketplace_payment_refunds TO supportpilot_marketplace_reader;"], grants.Select(line => line.Trim()));
+        Assert.DoesNotContain("public.", twelfth.Sql);
     }
 
     [Fact]

@@ -41,9 +41,9 @@ public class PostgresMigrationRunnerIntegrationTests
         var journalAfterFirst = await ReadJournalAsync(schema.DataSource);
         var second = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")], first.Select(migration => (migration.Version, migration.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order"), (12, "create_marketplace_refund_ledger")], first.Select(migration => (migration.Version, migration.Name)));
         Assert.Empty(second);
-        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")], journalAfterFirst.Select(row => (row.Version, row.Name)));
+        Assert.Equal([(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order"), (12, "create_marketplace_refund_ledger")], journalAfterFirst.Select(row => (row.Version, row.Name)));
         Assert.Equal(journalAfterFirst, await ReadJournalAsync(schema.DataSource));
         Assert.True(await ExistsAsync(schema.DataSource, "tickets"));
         Assert.True(await ExistsAsync(schema.DataSource, "ix_tickets_tenant_id"));
@@ -106,6 +106,107 @@ public class PostgresMigrationRunnerIntegrationTests
         Assert.Equal(
             "CREATE INDEX ix_refund_requests_tenant_order_status ON refund_requests USING btree (tenant_id, order_id, status)",
             await IndexDefinitionAsync(schema.DataSource, "ix_refund_requests_tenant_order_status"));
+
+        // And the ledger migration's: the tables, the one fencing row and the role grant stay as they are.
+        await ExecuteAsync(schema.DataSource, MigrationCatalog.Embedded[11].Sql);
+        Assert.True(await ExistsAsync(schema.DataSource, "marketplace_payment_refunds"));
+        Assert.Equal(1L, await ScalarAsync<long>(schema.DataSource, "SELECT count(*) FROM marketplace_refund_fencing"));
+    }
+
+    [Fact]
+    public async Task MarketplaceLedger_CreatesTheTablesAndTheEmptyFencingRow()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+
+        await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        Assert.True(await ExistsAsync(schema.DataSource, "marketplace_payment_refunds"));
+        Assert.True(await ExistsAsync(schema.DataSource, "marketplace_refund_records"));
+        Assert.True(await ExistsAsync(schema.DataSource, "marketplace_refund_fencing"));
+        Assert.Equal(
+            1L,
+            await ScalarAsync<long>(schema.DataSource, "SELECT count(*) FROM marketplace_refund_fencing WHERE id = 1 AND highest_token IS NULL"));
+        Assert.Equal(0L, await ScalarAsync<long>(schema.DataSource, "SELECT count(*) FROM marketplace_payment_refunds"));
+
+        // The checks: a second fencing row, a non-positive token or amount, a bad currency or kind are all rejected.
+        foreach (var sql in new[]
+        {
+            "INSERT INTO marketplace_refund_fencing (id, highest_token) VALUES (2, NULL)",
+            "UPDATE marketplace_refund_fencing SET highest_token = 0",
+            "INSERT INTO marketplace_payment_refunds VALUES ('acme', 'pay-1001', 0, now())",
+            "INSERT INTO marketplace_refund_records VALUES ('acme', 'k', 'ord-1001', 'usr-1001', '{pay-1001}', 1, 'usd', 'HeldFunds', now())",
+            "INSERT INTO marketplace_refund_records VALUES ('acme', 'k', 'ord-1001', 'usr-1001', '{pay-1001}', 1, 'USD', 'Other', now())",
+            "INSERT INTO marketplace_refund_records VALUES ('acme', 'k', 'ord-1001', 'usr-1001', '{pay-1001}', 0, 'USD', 'HeldFunds', now())",
+        })
+        {
+            await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(schema.DataSource, sql));
+        }
+    }
+
+    [Fact]
+    public async Task MarketplaceLedger_ReaderRoleCanOnlySelectTheLedger()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+
+        Assert.True(await ScalarAsync<bool>(
+            schema.DataSource, "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'supportpilot_marketplace_reader')"));
+        // The role cannot log in by itself: a login role joins it (README, role setup).
+        Assert.False(await ScalarAsync<bool>(
+            schema.DataSource, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'supportpilot_marketplace_reader'"));
+
+        Assert.True(await ReaderHasPrivilegeAsync(schema.DataSource, "marketplace_payment_refunds", "SELECT"));
+        foreach (var privilege in new[] { "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER" })
+        {
+            Assert.False(await ReaderHasPrivilegeAsync(schema.DataSource, "marketplace_payment_refunds", privilege), privilege);
+        }
+
+        string[] otherTables =
+        [
+            "tickets", "refund_requests", "refund_decisions", "refund_executions", "marketplace_refund_records",
+            "marketplace_refund_fencing", "policy_chunks", PostgresMigrationRunner.JournalTable,
+        ];
+        foreach (var table in otherTables)
+        {
+            foreach (var privilege in new[] { "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER" })
+            {
+                Assert.False(await ReaderHasPrivilegeAsync(schema.DataSource, table, privilege), $"{table} {privilege}");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MarketplaceLedger_AppliesInASecondSchemaWithTheExistingRole()
+    {
+        SkipUnlessOptedIn();
+        // The role is cluster-wide: a second schema (or database) that migrates finds it and only adds its own grant.
+        await using var first = await TempSchema.CreateAsync();
+        await using var second = await TempSchema.CreateAsync();
+
+        await NewRunner(first.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+        await NewRunner(second.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
+        await ExecuteAsync(second.DataSource, MigrationCatalog.Embedded[11].Sql);
+
+        Assert.True(await ReaderHasPrivilegeAsync(first.DataSource, "marketplace_payment_refunds", "SELECT"));
+        Assert.True(await ReaderHasPrivilegeAsync(second.DataSource, "marketplace_payment_refunds", "SELECT"));
+        Assert.Equal(1L, await ScalarAsync<long>(second.DataSource, "SELECT count(*) FROM marketplace_refund_fencing"));
+    }
+
+    // Resolves the table through the search_path, so it checks the test's schema only.
+    private static async Task<bool> ReaderHasPrivilegeAsync(NpgsqlDataSource dataSource, string table, string privilege)
+    {
+        await using var command = dataSource.CreateCommand("SELECT has_table_privilege('supportpilot_marketplace_reader', $1, $2)");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = table });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = privilege });
+        return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static async Task<T> ScalarAsync<T>(NpgsqlDataSource dataSource, string sql)
+    {
+        await using var command = dataSource.CreateCommand(sql);
+        return (T)(await command.ExecuteScalarAsync(Ct))!;
     }
 
     // The index's definition without its schema, from the test's schema only.
@@ -140,7 +241,7 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([10, 11], applied.Select(migration => migration.Version));
+        Assert.Equal([10, 11, 12], applied.Select(migration => migration.Version));
         foreach (var (status, id) in byStatus)
         {
             await using var read = schema.DataSource.CreateCommand($"SELECT approved_amount FROM refund_requests WHERE id = '{id}'");
@@ -297,9 +398,9 @@ public class PostgresMigrationRunnerIntegrationTests
 
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(Ct);
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], applied.Select(migration => migration.Version));
         Assert.Equal(
-            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order")],
+            [(1, "create_tickets"), (2, "add_ticket_answer"), (3, "create_policy_chunks"), (4, "create_refund_requests"), (5, "create_refund_decisions"), (6, "add_refund_execution"), (7, "harden_refund_execution"), (8, "create_refund_executor_fencing_tokens"), (9, "add_refund_request_kind"), (10, "add_refund_approved_amount"), (11, "index_refund_requests_order"), (12, "create_marketplace_refund_ledger")],
             (await ReadJournalAsync(schema.DataSource)).Select(row => (row.Version, row.Name)));
         await using var read = schema.DataSource.CreateCommand(
             "SELECT count(*) FROM tickets WHERE id = $1 AND tenant_id = 'acme' AND answer IS NULL AND answered_at IS NULL");
@@ -349,8 +450,8 @@ public class PostgresMigrationRunnerIntegrationTests
         var applied = await NewRunner(schema.DataSource, MigrationCatalog.Embedded).MigrateAsync(timeout.Token);
         stopwatch.Stop();
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], applied.Select(migration => migration.Version));
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], applied.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], (await ReadJournalAsync(schema.DataSource)).Select(row => row.Version));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Took {stopwatch.Elapsed}.");
     }
 
