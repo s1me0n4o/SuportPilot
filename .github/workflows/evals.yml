@@ -29,10 +29,12 @@ jobs:
     env:
       # Non-secret values only. Development selects the McpServer dll path and Retrieval:BaseUrl
       # (http://127.0.0.1:8010) from src/AgentWorker/appsettings.Development.json. The database
-      # credentials are the compose dev defaults for the throwaway Postgres container of this run.
+      # credentials are the compose dev defaults for the throwaway Postgres container of this run;
+      # Development lets the McpServer's marketplace connection use the same user.
       DOTNET_ENVIRONMENT: Development
       RAG_DATABASE_URL: postgresql://supportpilot:supportpilot@127.0.0.1:5432/supportpilot
       ConnectionStrings__Postgres: Host=127.0.0.1;Port=5432;Database=supportpilot;Username=supportpilot;Password=supportpilot
+      McpServer__MarketplaceConnectionString: Host=127.0.0.1;Port=5432;Database=supportpilot;Username=supportpilot;Password=supportpilot
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
