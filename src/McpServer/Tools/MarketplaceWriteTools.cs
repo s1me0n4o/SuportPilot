@@ -15,7 +15,9 @@ namespace SupportPilot.McpServer.Tools;
 /// and a reason, never an amount, a payment id, a tenant or a requester. The kind of the proposal (<c>refund</c> of held
 /// funds, or <c>clawback</c> of payments already released to the freelancer) is decided here from the live records,
 /// never by the model: held funds are preferred, and a clawback is proposed only for a disputed order with an Open
-/// dispute record that has no held payment but has released ones.
+/// dispute record that has no held payment but has released ones. Only payments with something left to refund
+/// (<see cref="Payment.RemainingAmount"/> above zero) count, and the proposed amount is what is still refundable on
+/// them, so a partly refunded payment is proposed for its remainder.
 /// </summary>
 [McpServerToolType]
 public sealed partial class MarketplaceWriteTools
@@ -60,11 +62,12 @@ public sealed partial class MarketplaceWriteTools
     [McpServerTool(Name = IssueRefundName, ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Asks a human to approve a refund to the customer for one of their orders. This tool does not move money: " +
-        "it returns a refund proposal for the order's paid amount that the platform still holds (pending or on-hold " +
-        "payments), and a human must approve it before any refund is issued. Only the client of the order can ask; " +
+        "it returns a refund proposal for the part of the order's paid amount that the platform still holds (pending or " +
+        "on-hold payments) and that has not been refunded yet, and a human must approve it before any refund is " +
+        "issued. Only the client of the order can ask; " +
         "the amount is always computed from the order, never chosen. When the payment was already released to the " +
         "freelancer, a refund can only be proposed while a dispute the client opened on the order is open, and it " +
-        "then needs two approvers. " +
+        "then needs two approvers and covers the part of the released payments not refunded yet. " +
         "Returns 'Order not found.' when the order does not exist or the customer is not a party to it.")]
     public async Task<CallToolResult> IssueRefundAsync(
         [Description("The order id, for example ord-1001.")] string orderId,
@@ -113,11 +116,13 @@ public sealed partial class MarketplaceWriteTools
         // Held funds first: a clawback is proposed only when a disputed order has no held payment left.
         var kind = RefundKind;
         var eligible = RefundEligibility.OrderStatuses.Contains(order.Status)
-            ? payments.Where(payment => RefundEligibility.PaymentStatuses.Contains(payment.Status)).ToArray()
+            ? payments.Where(payment => RefundEligibility.PaymentStatuses.Contains(payment.Status) && HasRemainder(payment)).ToArray()
             : [];
         if (eligible.Length == 0 && RefundEligibility.ClawbackOrderStatuses.Contains(order.Status))
         {
-            var released = payments.Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status)).ToArray();
+            var released = payments
+                .Where(payment => RefundEligibility.ClawbackPaymentStatuses.Contains(payment.Status) && HasRemainder(payment))
+                .ToArray();
             // The Disputed status alone is not enough: the order also needs an Open dispute record that its client
             // opened. The client's history holds the disputes on every order of theirs, this one included.
             UserHistory? history = null;
@@ -154,7 +159,7 @@ public sealed partial class MarketplaceWriteTools
             kind,
             order.Id,
             eligible.Select(payment => payment.Id).ToArray(),
-            eligible.Sum(payment => payment.Amount),
+            eligible.Sum(payment => payment.RemainingAmount),
             order.Currency,
             reason.Trim(),
             isClawback ? ClawbackProposalMessage : ProposalMessage);
@@ -177,6 +182,9 @@ public sealed partial class MarketplaceWriteTools
         return reason.Trim().Length <= MaxReasonLength
             && !reason.Any(character => char.IsControl(character) && character != '\n');
     }
+
+    // A payment with nothing left is Refunded in any correct backend; this is defence in depth.
+    private static bool HasRemainder(Payment payment) => payment.RemainingAmount > 0;
 
     private bool IsClient(Order order) => string.Equals(order.ClientId, _context.RequesterId, StringComparison.Ordinal);
 

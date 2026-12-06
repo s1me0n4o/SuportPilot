@@ -195,6 +195,35 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Theory]
+    [InlineData(0.00, 450.00)]
+    [InlineData(150.00, 300.00)]
+    public async Task SaveAnswerAsync_WithRefund_OtherCurrencyRequests_AreNotSubtracted(decimal executedUsd, decimal expected)
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var earlier = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        // Executed and Approved requests of the same tenant and order, but in EUR: they do not reduce a USD proposal.
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 200.00m, currency: "EUR");
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 300.00m, currency: "EUR");
+        if (executedUsd > 0)
+        {
+            // A same-currency Executed request is still subtracted, as before.
+            await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", executedUsd);
+        }
+
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
+        Assert.Equal(("ord-1001", "Pending", expected, "USD"), (row.OrderId, row.Status, row.Amount, row.Currency));
+    }
+
+    [Theory]
     [InlineData(450.00, "Executed")]
     [InlineData(500.00, "Executed")]
     [InlineData(450.00, "Approved")]
@@ -296,13 +325,14 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     private static async Task InsertDecidedRequestAsync(
-        NpgsqlDataSource dataSource, string tenantId, Guid ticketId, string orderId, string status, decimal approvedAmount)
+        NpgsqlDataSource dataSource, string tenantId, Guid ticketId, string orderId, string status, decimal approvedAmount,
+        string currency = "USD")
     {
         await using var command = dataSource.CreateCommand("""
             INSERT INTO refund_requests
                 (id, tenant_id, ticket_id, requester_id, order_id, payment_ids, amount, currency, reason, status, created_at, kind,
                  decided_at, decided_by, approved_amount, executed_at, failure_reason)
-            VALUES ($1, $2, $3, 'user-42', $4, ARRAY['pay-1001'], 450.00, 'USD', 'earlier', $5, now(), 'refund',
+            VALUES ($1, $2, $3, 'user-42', $4, ARRAY['pay-1001'], 450.00, $7, 'earlier', $5, now(), 'refund',
                 now(), 'jane', CASE WHEN $5 <> 'Rejected' THEN $6 END,
                 CASE WHEN $5 IN ('Executed', 'Failed', 'DeadLettered') THEN now() END,
                 CASE WHEN $5 = 'Failed' THEN 'amount_mismatch' END)
@@ -313,6 +343,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = orderId });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = status });
         command.Parameters.Add(new NpgsqlParameter<decimal> { TypedValue = approvedAmount });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = currency });
         await command.ExecuteNonQueryAsync(Ct);
     }
 

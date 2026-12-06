@@ -5,7 +5,7 @@ namespace SupportPilot.McpServer.Tools;
 // What the tools return to the model. Each view maps the domain record field by field and leaves out TenantId:
 // the tenant is fixed by the ticket context, so the model never needs it. Enums serialize as their names.
 
-/// <summary>An order with the ids and statuses of its payments, oldest payment first.</summary>
+/// <summary>An order with the ids, statuses and refunded amounts of its payments, oldest payment first.</summary>
 public sealed record OrderView(
     string Id,
     string Title,
@@ -22,12 +22,15 @@ public sealed record OrderView(
     public static OrderView From(Order order, IEnumerable<Payment> payments) => new(
         order.Id, order.Title, order.ClientId, order.FreelancerId, order.Amount, order.Currency, order.Status,
         order.CreatedAt, order.DueAt, order.DeliveredAt,
-        payments.Select(payment => new PaymentSummary(payment.Id, payment.Status)).ToArray());
+        payments.Select(payment => new PaymentSummary(payment.Id, payment.Status, payment.RefundedAmount)).ToArray());
 }
 
-public sealed record PaymentSummary(string Id, PaymentStatus Status);
+public sealed record PaymentSummary(string Id, PaymentStatus Status, decimal RefundedAmount);
 
-/// <summary>A payment; <see cref="HoldReason"/> and <see cref="ExpectedReleaseAt"/> are set when it is on hold.</summary>
+/// <summary>
+/// A payment; <see cref="HoldReason"/> and <see cref="ExpectedReleaseAt"/> are set when it is on hold.
+/// <see cref="RefundedAmount"/> is how much of <see cref="Amount"/> has been refunded so far.
+/// </summary>
 public sealed record PaymentView(
     string Id,
     string OrderId,
@@ -37,11 +40,12 @@ public sealed record PaymentView(
     DateTimeOffset CreatedAt,
     string? HoldReason,
     DateTimeOffset? ExpectedReleaseAt,
-    DateTimeOffset? ReleasedAt)
+    DateTimeOffset? ReleasedAt,
+    decimal RefundedAmount)
 {
     public static PaymentView From(Payment payment) => new(
         payment.Id, payment.OrderId, payment.Amount, payment.Currency, payment.Status, payment.CreatedAt,
-        payment.HoldReason, payment.ExpectedReleaseAt, payment.ReleasedAt);
+        payment.HoldReason, payment.ExpectedReleaseAt, payment.ReleasedAt, payment.RefundedAmount);
 }
 
 /// <summary>
@@ -101,8 +105,9 @@ public sealed record DisputeView(
 /// <summary>
 /// What <c>issue_refund</c> returns: a refund a human must approve. <see cref="Kind"/> is <c>refund</c> when
 /// <see cref="PaymentIds"/> are the order's pending and on-hold payments, or <c>clawback</c> when they are the payments
-/// of a disputed order already released to the freelancer (two approvers needed). They are oldest first, and
-/// <see cref="Amount"/> is their sum. No money has moved.
+/// of a disputed order already released to the freelancer (two approvers needed), each with something left to refund.
+/// They are oldest first, and <see cref="Amount"/> is what is still refundable on them: the sum of their
+/// <see cref="Payment.RemainingAmount"/>. No money has moved.
 /// </summary>
 public sealed record RefundProposalView(
     string Status,
