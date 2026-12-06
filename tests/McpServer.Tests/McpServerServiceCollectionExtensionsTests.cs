@@ -105,7 +105,7 @@ public class McpServerServiceCollectionExtensionsTests
 
     public static TheoryData<string?> InvalidMarketplaceConnectionStrings() => new()
     {
-        null,
+        null!,
         "",
         "   ",
         "Hots=127.0.0.1;Password=" + SentinelPassword,
