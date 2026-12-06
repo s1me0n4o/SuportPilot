@@ -18,4 +18,12 @@ public sealed class McpServerLaunchOptions
     public string[]? Arguments { get; set; }
 
     public string? WorkingDirectory { get; set; }
+
+    /// <summary>
+    /// The McpServer's read-only connection string to the shared refund ledger: a login in the
+    /// <c>supportpilot_marketplace_reader</c> role, never the worker's own <c>ConnectionStrings:Postgres</c> user outside
+    /// Development. It reaches the child only as the <c>ConnectionStrings__Marketplace</c> environment variable, never
+    /// on its command line.
+    /// </summary>
+    public string? MarketplaceConnectionString { get; set; }
 }

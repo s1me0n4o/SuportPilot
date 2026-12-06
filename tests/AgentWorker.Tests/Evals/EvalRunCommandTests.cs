@@ -132,6 +132,7 @@ public class EvalRunCommandTests
         { "Model:ApiKey", "Model:ApiKey is required." },
         { "Retrieval:ServiceToken", "Retrieval:ServiceToken is required." },
         { "McpServer:Command", "McpServer:Command is required." },
+        { "McpServer:MarketplaceConnectionString", "McpServer:MarketplaceConnectionString is required." },
     };
 
     [Theory]
@@ -158,6 +159,7 @@ public class EvalRunCommandTests
         Assert.Contains("Agent:MaxSteps must be between", text);
         Assert.DoesNotContain(SentinelApiKey, text);
         Assert.DoesNotContain(RetrievalOptionsTests.SentinelToken, text);
+        Assert.DoesNotContain(ModelOptionsTests.SentinelMarketplacePassword, text);
         Assert.DoesNotContain("999", text);
         Assert.Empty(agent.Tickets);
         Assert.False(File.Exists(output));

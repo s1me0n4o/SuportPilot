@@ -10,6 +10,11 @@ namespace SupportPilot.AgentWorker.Tests.Answering;
 public class ModelOptionsTests
 {
     private const string SentinelApiKey = "sk-ant-SENTINEL-api-key-9f3c";
+
+    /// <summary>The McpServer's read-only marketplace credential in the valid settings; its password is a sentinel.</summary>
+    internal const string SentinelMarketplacePassword = "SENTINEL-marketplace-pw-5d1e";
+    internal const string MarketplaceConnectionString =
+        "Host=localhost;Port=5432;Database=supportpilot;Username=supportpilot_mcp;Password=" + SentinelMarketplacePassword;
     private const string SentinelProvider = "SentinelProvider-77";
 
     public static TheoryData<string, string?, string> InvalidSettings => new()
@@ -181,6 +186,7 @@ public class ModelOptionsTests
         ["Model:ApiKey"] = SentinelApiKey,
         ["Model:MaxOutputTokens"] = "512",
         ["McpServer:Command"] = "dotnet",
+        ["McpServer:MarketplaceConnectionString"] = MarketplaceConnectionString,
         ["Retrieval:BaseUrl"] = "http://127.0.0.1:8010",
         ["Retrieval:ServiceToken"] = RetrievalOptionsTests.SentinelToken,
     };

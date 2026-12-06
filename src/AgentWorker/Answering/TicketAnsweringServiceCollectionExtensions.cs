@@ -26,6 +26,9 @@ public static class TicketAnsweringServiceCollectionExtensions
     private const string McpStartupTimeoutKey = AgentOptions.SectionName + ":" + nameof(AgentOptions.McpStartupTimeout);
     private const string CommandKey = McpServerLaunchOptions.SectionName + ":" + nameof(McpServerLaunchOptions.Command);
     private const string ArgumentsKey = McpServerLaunchOptions.SectionName + ":" + nameof(McpServerLaunchOptions.Arguments);
+    private const string MarketplaceConnectionStringKey =
+        McpServerLaunchOptions.SectionName + ":" + nameof(McpServerLaunchOptions.MarketplaceConnectionString);
+    private const string PostgresConnectionStringKey = "ConnectionStrings:" + PostgresConnectionName;
     private const string BaseUrlKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.BaseUrl);
     private const string ServiceTokenKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.ServiceToken);
     private const string TopKKey = RetrievalOptions.SectionName + ":" + nameof(RetrievalOptions.TopK);
@@ -92,6 +95,20 @@ public static class TicketAnsweringServiceCollectionExtensions
             .Validate(
                 options => options.Arguments is null || !options.Arguments.Any(SetsTicketContext),
                 $"{ArgumentsKey} must not set the ticket context.")
+            .Validate(
+                options => options.Arguments is null || !options.Arguments.Any(SetsConnectionString),
+                $"{ArgumentsKey} must not set a connection string.")
+            .Validate(
+                options => !string.IsNullOrWhiteSpace(options.MarketplaceConnectionString),
+                $"{MarketplaceConnectionStringKey} is required.")
+            .Validate(
+                options => string.IsNullOrWhiteSpace(options.MarketplaceConnectionString)
+                    || TryGetUsername(options.MarketplaceConnectionString, out _),
+                $"{MarketplaceConnectionStringKey} must be a valid PostgreSQL connection string.")
+            .Validate<IServiceProvider>(
+                (options, provider) => IsDevelopment(provider)
+                    || !HasTheWorkersUser(options.MarketplaceConnectionString, configuration.GetConnectionString(PostgresConnectionName)),
+                $"{MarketplaceConnectionStringKey} must use another database user than {PostgresConnectionStringKey} outside Development.")
             .ValidateOnStart();
 
         services.AddOptions<RetrievalOptions>()
@@ -148,6 +165,43 @@ public static class TicketAnsweringServiceCollectionExtensions
         // Both separators, so a Windows path is recognized on any OS.
         var fileName = Path.GetFileNameWithoutExtension(command.Trim().Replace('\\', '/'));
         return Shells.Contains(fileName, StringComparer.OrdinalIgnoreCase);
+    }
+
+    // Any form the command-line configuration provider reads as a ConnectionStrings key.
+    private static bool SetsConnectionString(string? argument) =>
+        argument is not null
+        && (argument.TrimStart().StartsWith("--ConnectionStrings", StringComparison.OrdinalIgnoreCase)
+            || argument.TrimStart().StartsWith("/ConnectionStrings", StringComparison.OrdinalIgnoreCase));
+
+    // Without a host environment (a bare service provider), the strict, non-Development rules apply.
+    private static bool IsDevelopment(IServiceProvider provider) =>
+        provider.GetService<IHostEnvironment>()?.IsDevelopment() == true;
+
+    /// <summary>
+    /// Whether the marketplace connection string logs in as the same database user (compared ordinally) as the worker's
+    /// own connection string, so the worker's full-access credential would reach the model-facing process. Unparseable or
+    /// missing values are reported by the other rules.
+    /// </summary>
+    private static bool HasTheWorkersUser(string? marketplace, string? postgres) =>
+        !string.IsNullOrWhiteSpace(marketplace)
+        && !string.IsNullOrWhiteSpace(postgres)
+        && TryGetUsername(marketplace, out var marketplaceUser)
+        && TryGetUsername(postgres, out var postgresUser)
+        && string.Equals(marketplaceUser, postgresUser, StringComparison.Ordinal);
+
+    // The parser's message can quote the value, so it is dropped.
+    private static bool TryGetUsername(string connectionString, out string? username)
+    {
+        try
+        {
+            username = new NpgsqlConnectionStringBuilder(connectionString).Username;
+            return true;
+        }
+        catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidCastException or OverflowException)
+        {
+            username = null;
+            return false;
+        }
     }
 
     private static bool SetsTicketContext(string? argument) =>
