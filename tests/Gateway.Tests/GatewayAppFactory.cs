@@ -2,9 +2,11 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using SupportPilot.Database;
 using SupportPilot.Gateway.Authentication;
 using SupportPilot.Gateway.Tests.Authentication;
+using SupportPilot.Marketplace;
 
 namespace SupportPilot.Gateway.Tests;
 
@@ -12,13 +14,17 @@ namespace SupportPilot.Gateway.Tests;
 /// The Gateway under test, with the migration runner replaced by a fake so no test touches
 /// PostgreSQL (the factory runs in Development, where migrations run on startup), and the
 /// <see cref="TestApiKeys"/> configured unless <see cref="ConfigureApiKeys"/> is false. Refund execution is off, so
-/// no background poller touches PostgreSQL or the marketplace.
+/// no background poller touches PostgreSQL or the marketplace. Unless <see cref="UseInMemoryMarketplace"/> is false, the
+/// production ledger marketplace (which reads PostgreSQL) is replaced by the in-memory sample
+/// (<c>AddSampleMarketplaceWithRefunds</c>), so endpoint tests see the seed without a database.
 /// </summary>
 public class GatewayAppFactory : WebApplicationFactory<Program>
 {
     public FakeMigrationRunner MigrationRunner { get; } = new();
 
     public bool ConfigureApiKeys { get; init; } = true;
+
+    public bool UseInMemoryMarketplace { get; init; } = true;
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -41,7 +47,17 @@ public class GatewayAppFactory : WebApplicationFactory<Program>
             }
         }
 
-        builder.ConfigureTestServices(services => services.AddSingleton<IMigrationRunner>(MigrationRunner));
+        builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton<IMigrationRunner>(MigrationRunner);
+            if (UseInMemoryMarketplace)
+            {
+                services.RemoveAll<IMarketplaceReader>();
+                services.RemoveAll<IMarketplaceRefundWriter>();
+                services.RemoveAll<IRefundLedgerReader>();
+                services.AddSampleMarketplaceWithRefunds();
+            }
+        });
     }
 }
 

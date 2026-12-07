@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -307,6 +307,35 @@ public class MigrationCatalogTests
         // Migrations run in a transaction, where CREATE INDEX CONCURRENTLY is not allowed.
         Assert.DoesNotContain("CONCURRENTLY", eleventh.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("public.", eleventh.Sql);
+    }
+
+    [Fact]
+    public void Embedded_TwelfthMigrationCreatesTheMarketplaceRefundLedger()
+    {
+        var twelfth = MigrationCatalog.Embedded[11];
+
+        Assert.Equal(12, twelfth.Version);
+        Assert.Equal("create_marketplace_refund_ledger", twelfth.Name);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_payment_refunds", twelfth.Sql);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_refund_records", twelfth.Sql);
+        Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_refund_fencing", twelfth.Sql);
+        Assert.Contains("ON CONFLICT (id) DO NOTHING", twelfth.Sql);
+        Assert.Contains("CREATE ROLE supportpilot_marketplace_reader NOLOGIN", twelfth.Sql);
+        // The reader role gets SELECT on the ledger, USAGE on public and on the migrations' schema, and nothing else.
+        var grants = twelfth.Sql.Split('\n').Where(line => line.TrimStart().StartsWith("GRANT", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.Equal(
+            [
+                "GRANT SELECT ON marketplace_payment_refunds TO supportpilot_marketplace_reader;",
+                "GRANT USAGE ON SCHEMA public TO supportpilot_marketplace_reader;",
+            ],
+            grants.Select(line => line.Trim()));
+        Assert.Contains("EXECUTE format('GRANT USAGE ON SCHEMA %I TO supportpilot_marketplace_reader', current_schema());", twelfth.Sql);
+        // CREATE is revoked from the reader on both schemas. PUBLIC's grant is left to the operator (README, role setup).
+        Assert.Contains("REVOKE CREATE ON SCHEMA public FROM supportpilot_marketplace_reader;", twelfth.Sql);
+        Assert.Contains("EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM supportpilot_marketplace_reader', current_schema());", twelfth.Sql);
+        Assert.DoesNotContain("GRANT CREATE", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GRANT ALL", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("public.", twelfth.Sql);
     }
 
     [Fact]

@@ -10,7 +10,8 @@ public static class RefundExecutionServiceCollectionExtensions
     /// <see cref="RefundExecutionService"/> only when <c>Refunds:Execution:Enabled</c> is true (read once, here). The
     /// options are bound and validated by <c>AddRefundRequests</c>, the store reuses the <c>NpgsqlDataSource</c> of
     /// <c>AddTickets</c>, the lease opens its own unpooled connections to the same <c>ConnectionStrings:Postgres</c>, and
-    /// the executor needs an <see cref="IMarketplaceRefundWriter"/> (<c>AddSampleMarketplaceWithRefunds</c>).
+    /// the executor needs an <see cref="IMarketplaceRefundWriter"/> (<c>AddLedgerMarketplaceWithRefunds</c>, shared and
+    /// durable, so no lease is taken for it; a process-local writer such as <c>AddSampleMarketplaceWithRefunds</c> takes one).
     /// </summary>
     public static IServiceCollection AddRefundExecution(this IServiceCollection services, IConfiguration configuration)
     {

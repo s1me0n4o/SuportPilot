@@ -341,6 +341,21 @@ public class GitHubWorkflowTests
     }
 
     [Fact]
+    public void EvalsWorkflow_JobEnvGivesTheMcpServerTheDevMarketplaceConnection()
+    {
+        var job = Assert.IsType<YamlMappingNode>(Workflow.Jobs(Workflow.Load(PathOf(Evals)))["evals"]);
+        var env = Workflow.Env(job);
+
+        // The non-secret compose dev string, the same as the worker's own: allowed because the job runs in Development.
+        var marketplace = Workflow.Scalar(env, "McpServer__MarketplaceConnectionString");
+        Assert.Equal(Workflow.Scalar(env, "ConnectionStrings__Postgres"), marketplace);
+        Assert.Equal("Host=127.0.0.1;Port=5432;Database=supportpilot;Username=supportpilot;Password=supportpilot", marketplace);
+        Assert.Equal("Development", Workflow.Scalar(env, "DOTNET_ENVIRONMENT"));
+        Assert.DoesNotContain("secrets.", marketplace, StringComparison.Ordinal);
+        Assert.DoesNotContain(env.Children.Values, value => ((YamlScalarNode)value).Value?.Contains("secrets.", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
     public void EvalsWorkflow_UploadsResultsEvenOnFailure()
     {
         var upload = Assert.Single(AllSteps(Evals), s => Workflow.Uses(s).StartsWith("actions/upload-artifact@", StringComparison.Ordinal));

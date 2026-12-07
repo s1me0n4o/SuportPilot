@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.Internal;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
 using SupportPilot.AgentWorker.Answering;
@@ -25,6 +27,21 @@ public class AgentOptionsTests
         { "McpServer:Arguments:0", "--Ticket:TenantId", "McpServer:Arguments must not set the ticket context." },
         { "McpServer:Arguments:0", "--ticket:RequesterId=usr-2002", "McpServer:Arguments must not set the ticket context." },
         { "McpServer:Arguments:0", "/Ticket:TenantId", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "--ConnectionStrings:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "--connectionstrings:Postgres", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "  --ConnectionStrings__Marketplace", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "/ConnectionStrings:Marketplace", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "connectionstrings:postgres=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "  CONNECTIONSTRINGS:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings__Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "connectionStrings__Postgres=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:MarketplaceConnectionString", null, "McpServer:MarketplaceConnectionString is required." },
+        { "McpServer:MarketplaceConnectionString", " ", "McpServer:MarketplaceConnectionString is required." },
+        { "McpServer:MarketplaceConnectionString", "Hots=db;Password=SENTINEL-bad-pw", "McpServer:MarketplaceConnectionString must be a valid PostgreSQL connection string." },
+        { "McpServer:MarketplaceConnectionString", "Host=db;Port=SENTINEL-port", "McpServer:MarketplaceConnectionString must be a valid PostgreSQL connection string." },
+        { "McpServer:MarketplaceConnectionString", "SENTINEL-no-pairs", "McpServer:MarketplaceConnectionString must be a valid PostgreSQL connection string." },
         { "Agent:MaxSteps", "0", "Agent:MaxSteps must be between 1 and 20." },
         { "Agent:MaxSteps", "21", "Agent:MaxSteps must be between 1 and 20." },
         { "Agent:MaxToolCalls", "-1", "Agent:MaxToolCalls must be between 0 and 50." },
@@ -74,6 +91,11 @@ public class AgentOptionsTests
     [InlineData("McpServer:Command", "bashful-server")]
     [InlineData("McpServer:Arguments:0", "McpServer.dll")]
     [InlineData("McpServer:Arguments:0", "--Logging:LogLevel:Default=Warning")]
+    [InlineData("McpServer:Arguments:0", "--Connection-timeout")]
+    [InlineData("McpServer:Arguments:0", "ConnectionStrings.json")]
+    [InlineData("McpServer:Arguments:0", "--Logging:Category=ConnectionStrings:Marketplace")]
+    [InlineData("McpServer:Arguments:0", "SampleConnectionStrings:Marketplace=docs")]
+    [InlineData("McpServer:MarketplaceConnectionString", "Host=db.internal;Username=mcp_reader")]
     public void Validation_ValidValues_Pass(string key, string value)
     {
         var settings = ValidSettings();
@@ -109,6 +131,7 @@ public class AgentOptionsTests
             {
                 ["Model:ApiKey"] = "sk-ant-fake",
                 ["McpServer:Command"] = "dotnet",
+                ["McpServer:MarketplaceConnectionString"] = ModelOptionsTests.MarketplaceConnectionString,
                 ["Retrieval:BaseUrl"] = "https://rag.internal.example",
                 ["Retrieval:ServiceToken"] = new string('t', 32),
             })
@@ -145,6 +168,8 @@ public class AgentOptionsTests
         var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
 
         Assert.Contains("McpServer:Command is required.", exception.Failures);
+        // Nor is there a marketplace credential: it is set per deployment, never in appsettings.json.
+        Assert.Contains("McpServer:MarketplaceConnectionString is required.", exception.Failures);
     }
 
     [Fact]
@@ -160,10 +185,82 @@ public class AgentOptionsTests
         var dll = configuration["McpServer:Arguments:0"];
         Assert.Equal("../McpServer/bin/Debug/net9.0/McpServer.dll", dll);
         Assert.Null(configuration["McpServer:Arguments:1"]);
+        // Development hands the compose dev credentials, the worker's own, to the McpServer; only Development may.
+        Assert.Equal(configuration["ConnectionStrings:Postgres"], configuration["McpServer:MarketplaceConnectionString"]);
         // McpServer.csproj sets no AssemblyName, so its output assembly is McpServer.dll.
         var project = File.ReadAllText(Path.Combine(RepoRoot.Find(), "src", "McpServer", "McpServer.csproj"));
         Assert.DoesNotContain("<AssemblyName>", project);
         Assert.Contains("<TargetFramework>net9.0</TargetFramework>", File.ReadAllText(Path.Combine(RepoRoot.Find(), "Directory.Build.props")));
+    }
+
+    private const string WorkerPostgres = "Host=localhost;Port=5432;Database=supportpilot;Username=supportpilot;Password=SENTINEL-worker-pw";
+    private const string SameUserMarketplace = "Host=localhost;Port=5432;Database=supportpilot;Username=supportpilot;Password=SENTINEL-other-pw";
+    private const string SameUserMessage =
+        "McpServer:MarketplaceConnectionString must use another database user than ConnectionStrings:Postgres outside Development.";
+
+    [Theory]
+    [InlineData("Production")]
+    [InlineData("Staging")]
+    [InlineData(null)]
+    public void MarketplaceConnectionString_WorkersOwnUserOutsideDevelopment_Fails(string? environment)
+    {
+        var settings = ValidSettings();
+        settings["ConnectionStrings:Postgres"] = WorkerPostgres;
+        settings["McpServer:MarketplaceConnectionString"] = SameUserMarketplace;
+        using var provider = BuildProvider(settings, environment);
+
+        var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+        Assert.Contains(SameUserMessage, exception.Failures);
+        Assert.DoesNotContain("supportpilot", exception.Message);
+        Assert.DoesNotContain("SENTINEL", exception.Message);
+        Assert.DoesNotContain("localhost", exception.Message);
+    }
+
+    [Theory]
+    // Synonyms of Username are parsed: the user, not the text, is compared.
+    [InlineData("Host=other;User ID=supportpilot;Password=x")]
+    // Neither string names a user: both log in as the same default user.
+    [InlineData("Host=localhost;Password=x")]
+    public void MarketplaceConnectionString_SameUserWrittenDifferently_FailsOutsideDevelopment(string marketplace)
+    {
+        var settings = ValidSettings();
+        settings["ConnectionStrings:Postgres"] = marketplace.Contains("User ID", StringComparison.Ordinal) ? WorkerPostgres : "Host=localhost;Password=y";
+        settings["McpServer:MarketplaceConnectionString"] = marketplace;
+        using var provider = BuildProvider(settings, "Production");
+
+        var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+        Assert.Contains(SameUserMessage, exception.Failures);
+    }
+
+    [Theory]
+    [InlineData("Production", "Host=localhost;Username=supportpilot_mcp;Password=x")]
+    // Compared ordinally: another case is another PostgreSQL role.
+    [InlineData("Production", "Host=localhost;Username=SupportPilot;Password=x")]
+    [InlineData("Development", SameUserMarketplace)]
+    public void MarketplaceConnectionString_OtherUserOrDevelopment_Passes(string environment, string marketplace)
+    {
+        var settings = ValidSettings();
+        settings["ConnectionStrings:Postgres"] = WorkerPostgres;
+        settings["McpServer:MarketplaceConnectionString"] = marketplace;
+        using var provider = BuildProvider(settings, environment);
+
+        provider.GetRequiredService<IStartupValidator>().Validate();
+
+        Assert.Equal(marketplace, provider.GetRequiredService<IOptions<McpServerLaunchOptions>>().Value.MarketplaceConnectionString);
+    }
+
+    [Fact]
+    public void MarketplaceConnectionString_DevelopmentStillNeedsAValidValue()
+    {
+        var settings = ValidSettings();
+        settings["McpServer:MarketplaceConnectionString"] = null;
+        using var provider = BuildProvider(settings, "Development");
+
+        var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+        Assert.Contains("McpServer:MarketplaceConnectionString is required.", exception.Failures);
     }
 
     private static Dictionary<string, string?> ValidSettings()
@@ -176,9 +273,20 @@ public class AgentOptionsTests
     private static ServiceProvider BuildProvider(Dictionary<string, string?> settings) =>
         BuildProvider(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
 
-    private static ServiceProvider BuildProvider(IConfiguration configuration)
+    private static ServiceProvider BuildProvider(Dictionary<string, string?> settings, string? environment)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+        return BuildProvider(configuration, environment is null ? null : new HostingEnvironment { EnvironmentName = environment });
+    }
+
+    private static ServiceProvider BuildProvider(IConfiguration configuration, IHostEnvironment? environment = null)
     {
         var services = new ServiceCollection();
+        if (environment is not null)
+        {
+            services.AddSingleton(environment);
+        }
+
         services.AddLogging();
         services.AddSingleton(configuration);
         services.AddTicketConsumer(configuration);

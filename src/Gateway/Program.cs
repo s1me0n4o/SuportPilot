@@ -4,6 +4,7 @@ using SupportPilot.Gateway.Authentication;
 using SupportPilot.Gateway.Refunds;
 using SupportPilot.Gateway.Refunds.Execution;
 using SupportPilot.Gateway.Tickets;
+using Npgsql;
 using SupportPilot.Marketplace;
 
 if (ApiKeyCommand.IsRequested(args))
@@ -18,7 +19,9 @@ builder.Services.AddHealthChecks();
 builder.Services.AddApiKeyAuthentication(builder.Configuration);
 builder.Services.AddTickets(builder.Configuration);
 builder.Services.AddRefundRequests(builder.Configuration);
-builder.Services.AddSampleMarketplaceWithRefunds();
+// The sample marketplace with the shared refund ledger in PostgreSQL, over the data source AddTickets registers: the
+// McpServer processes read the same ledger, and it survives a restart.
+builder.Services.AddLedgerMarketplaceWithRefunds(sp => sp.GetRequiredService<NpgsqlDataSource>());
 builder.Services.AddRefundExecution(builder.Configuration);
 builder.Services.AddDatabaseMigrations(builder.Configuration);
 

@@ -2,17 +2,21 @@ using System.IO.Pipelines;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
+using SupportPilot.Marketplace;
 using SupportPilot.McpServer.Context;
+using SupportPilot.McpServer.Tools;
 using SupportPilot.McpServer.Tests.Tools;
 
 namespace SupportPilot.McpServer.Tests;
 
 /// <summary>
 /// A real MCP client talking to the server over a pair of in-memory pipes, with the production tool registration.
-/// No child process and no network.
+/// No child process and no network: the refund ledger is a fake (empty unless a test fills it), so no test touches a
+/// database although a valid <c>ConnectionStrings:Marketplace</c> is configured.
 /// </summary>
 public class McpServerProtocolTests
 {
@@ -32,7 +36,11 @@ public class McpServerProtocolTests
         }
     }
 
-    private static async Task<Connection> ConnectAsync(string tenantId, string requesterId, CancellationToken cancellationToken)
+    // Valid but never opened: the fake ledger replaces the Postgres one.
+    private const string MarketplaceConnectionString = "Host=127.0.0.1;Port=1;Database=none;Username=reader;Password=none";
+
+    private static async Task<Connection> ConnectAsync(
+        string tenantId, string requesterId, CancellationToken cancellationToken, FakeRefundLedger? ledger = null)
     {
         var clientToServer = new Pipe();
         var serverToClient = new Pipe();
@@ -42,10 +50,12 @@ public class McpServerProtocolTests
         {
             ["Ticket:TenantId"] = tenantId,
             ["Ticket:RequesterId"] = requesterId,
+            ["ConnectionStrings:Marketplace"] = MarketplaceConnectionString,
         });
         builder.Services.AddSupportPilotMcpServer(
             builder.Configuration,
             mcp => mcp.WithStreamServerTransport(clientToServer.Reader.AsStream(), serverToClient.Writer.AsStream()));
+        builder.Services.Replace(ServiceDescriptor.Singleton<IRefundLedgerReader>(ledger ?? new FakeRefundLedger()));
         var host = builder.Build();
         await host.StartAsync(cancellationToken);
 
@@ -205,6 +215,77 @@ public class McpServerProtocolTests
 
         Assert.True(result.IsError);
         Assert.Equal("The paymentId is not valid.", ToolResultText.Of(result));
+    }
+
+    [Fact]
+    public async Task LiveLedger_PartlyRefunded_ReadsAndProposesTheRemainder()
+    {
+        using var timeout = TimeoutSource();
+        var ledger = new FakeRefundLedger().Set("acme", "pay-1001", 200.00m);
+        await using var connection = await ConnectAsync("acme", "usr-1001", timeout.Token, ledger);
+
+        var payment = await connection.Client.CallToolAsync(
+            "get_payment", new Dictionary<string, object?> { ["paymentId"] = "pay-1001" }, cancellationToken: timeout.Token);
+        Assert.NotEqual(true, payment.IsError);
+        using (var json = JsonDocument.Parse(ToolResultText.Of(payment)))
+        {
+            Assert.Equal(200.00m, json.RootElement.GetProperty("refundedAmount").GetDecimal());
+            Assert.Equal("OnHold", json.RootElement.GetProperty("status").GetString());
+        }
+
+        var refund = await connection.Client.CallToolAsync(
+            "issue_refund",
+            new Dictionary<string, object?> { ["orderId"] = "ord-1001", ["reason"] = "The logo does not match the brief." },
+            cancellationToken: timeout.Token);
+        Assert.NotEqual(true, refund.IsError);
+        using (var json = JsonDocument.Parse(ToolResultText.Of(refund)))
+        {
+            Assert.Equal(250.00m, json.RootElement.GetProperty("amount").GetDecimal());
+            Assert.Equal("USD", json.RootElement.GetProperty("currency").GetString());
+            Assert.Equal(["pay-1001"], json.RootElement.GetProperty("paymentIds").EnumerateArray().Select(id => id.GetString()));
+        }
+
+        Assert.Equal(["acme"], ledger.Tenants.Distinct());
+    }
+
+    [Fact]
+    public async Task LiveLedger_FullyRefunded_OrderIsCancelledAndNotRefundable()
+    {
+        using var timeout = TimeoutSource();
+        var ledger = new FakeRefundLedger().Set("acme", "pay-1001", 450.00m);
+        await using var connection = await ConnectAsync("acme", "usr-1001", timeout.Token, ledger);
+
+        var order = await connection.Client.CallToolAsync(
+            "get_order", new Dictionary<string, object?> { ["orderId"] = "ord-1001" }, cancellationToken: timeout.Token);
+        Assert.NotEqual(true, order.IsError);
+        using (var json = JsonDocument.Parse(ToolResultText.Of(order)))
+        {
+            Assert.Equal("Cancelled", json.RootElement.GetProperty("status").GetString());
+            var payment = Assert.Single(json.RootElement.GetProperty("payments").EnumerateArray());
+            Assert.Equal("Refunded", payment.GetProperty("status").GetString());
+            Assert.Equal(450.00m, payment.GetProperty("refundedAmount").GetDecimal());
+        }
+
+        var refund = await connection.Client.CallToolAsync(
+            "issue_refund",
+            new Dictionary<string, object?> { ["orderId"] = "ord-1001", ["reason"] = "The logo does not match the brief." },
+            cancellationToken: timeout.Token);
+        Assert.True(refund.IsError);
+        Assert.Equal(MarketplaceWriteTools.NotRefundableMessage, ToolResultText.Of(refund));
+    }
+
+    [Fact]
+    public async Task LiveLedger_Unavailable_ReturnsTheBackendError()
+    {
+        using var timeout = TimeoutSource();
+        var ledger = new FakeRefundLedger { ThrowOnCall = new InvalidOperationException("ledger down") };
+        await using var connection = await ConnectAsync("acme", "usr-1001", timeout.Token, ledger);
+
+        var payment = await connection.Client.CallToolAsync(
+            "get_payment", new Dictionary<string, object?> { ["paymentId"] = "pay-1001" }, cancellationToken: timeout.Token);
+
+        Assert.True(payment.IsError);
+        Assert.Equal(MarketplaceReadTools.BackendErrorMessage, ToolResultText.Of(payment));
     }
 
     private static string[] PropertyNames(JsonElement schema) =>

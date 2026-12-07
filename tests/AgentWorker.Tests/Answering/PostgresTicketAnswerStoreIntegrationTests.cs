@@ -159,7 +159,7 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Fact]
-    public async Task SaveAnswerAsync_WithRefund_PartlyRefundedOrder_ProposesOnlyTheRemainder()
+    public async Task SaveAnswerAsync_WithRefund_PartlyReservedOrder_ProposesOnlyTheRemainder()
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -167,9 +167,10 @@ public class PostgresTicketAnswerStoreIntegrationTests
         var id = Guid.CreateVersion7();
         await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
         await InsertPendingAsync(schema.DataSource, id, "acme");
-        // On this order: 100.00 Executed and 125.00 Approved (reserved, not executed yet). Not counted: a Failed, a
-        // DeadLettered and a Rejected request of the order, which freed their amounts, Executed and Approved requests of
-        // another order, and Executed and Approved requests of another tenant.
+        // On this order: 125.00 Approved (reserved, not executed yet). Not counted: a 100.00 Executed request, which the
+        // McpServer's live proposal already left out (the ledger holds it), a Failed, a DeadLettered and a Rejected request
+        // of the order, which freed their amounts, Executed and Approved requests of another order, and Executed and
+        // Approved requests of another tenant.
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 100.00m);
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 125.00m);
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Failed", 50.00m);
@@ -190,14 +191,14 @@ public class PostgresTicketAnswerStoreIntegrationTests
             (TicketStatus.Answered, (string?)AgentTicketAnswerer.RefundPendingAnswer, (DateTimeOffset?)AnsweredAt),
             await ReadAnswerAsync(schema.DataSource, id));
         var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
-        Assert.Equal(("ord-1001", "Pending", 225.00m), (row.OrderId, row.Status, row.Amount));
+        Assert.Equal(("ord-1001", "Pending", 325.00m), (row.OrderId, row.Status, row.Amount));
         Assert.Equal(["pay-1001", "pay-1002"], row.PaymentIds);
     }
 
     [Theory]
     [InlineData(0.00, 450.00)]
     [InlineData(150.00, 300.00)]
-    public async Task SaveAnswerAsync_WithRefund_OtherCurrencyRequests_AreNotSubtracted(decimal executedUsd, decimal expected)
+    public async Task SaveAnswerAsync_WithRefund_OtherCurrencyRequests_AreNotSubtracted(decimal approvedUsd, decimal expected)
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -208,10 +209,10 @@ public class PostgresTicketAnswerStoreIntegrationTests
         // Executed and Approved requests of the same tenant and order, but in EUR: they do not reduce a USD proposal.
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 200.00m, currency: "EUR");
         await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 300.00m, currency: "EUR");
-        if (executedUsd > 0)
+        if (approvedUsd > 0)
         {
-            // A same-currency Executed request is still subtracted, as before.
-            await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", executedUsd);
+            // A same-currency Approved request is still subtracted.
+            await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", approvedUsd);
         }
 
         var store = new PostgresTicketAnswerStore(schema.DataSource);
@@ -224,12 +225,9 @@ public class PostgresTicketAnswerStoreIntegrationTests
     }
 
     [Theory]
-    [InlineData(450.00, "Executed")]
-    [InlineData(500.00, "Executed")]
-    [InlineData(450.00, "Approved")]
-    [InlineData(500.00, "Approved")]
-    public async Task SaveAnswerAsync_WithRefund_FullyRefundedOrReservedOrder_StoresNoRequestAndHandsOff(
-        decimal executed, string secondStatus)
+    [InlineData(450.00)]
+    [InlineData(500.00)]
+    public async Task SaveAnswerAsync_WithRefund_FullyReservedOrder_StoresNoRequestAndHandsOff(decimal reserved)
     {
         SkipUnlessOptedIn();
         await using var schema = await TempSchema.CreateAsync();
@@ -237,9 +235,9 @@ public class PostgresTicketAnswerStoreIntegrationTests
         var id = Guid.CreateVersion7();
         await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
         await InsertPendingAsync(schema.DataSource, id, "acme");
-        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 200.00m);
-        // The second part is refunded already, or approved and not executed yet: either way nothing is left.
-        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", secondStatus, executed - 200.00m);
+        // Two Approved requests, not executed yet, reserve the whole proposal (or more): nothing is left.
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 200.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", reserved - 200.00m);
         var store = new PostgresTicketAnswerStore(schema.DataSource);
 
         var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
@@ -294,6 +292,52 @@ public class PostgresTicketAnswerStoreIntegrationTests
 
         Assert.Equal((TicketStatus.Pending, (string?)null, (DateTimeOffset?)null), await ReadAnswerAsync(schema.DataSource, id));
         Assert.Empty(await ReadRefundRequestsAsync(schema.DataSource));
+    }
+
+    [Theory]
+    [InlineData(100.00)]
+    [InlineData(450.00)]
+    public async Task SaveAnswerAsync_WithRefund_ExecutedRequests_AreNotSubtracted(decimal executed)
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var earlier = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        // The McpServer reads the shared refund ledger, which holds this executed refund: its 450.00 proposal is already
+        // the live remainder, so subtracting the Executed request again would count it twice.
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", executed);
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        Assert.Equal(
+            (TicketStatus.Answered, (string?)AgentTicketAnswerer.RefundPendingAnswer, (DateTimeOffset?)AnsweredAt),
+            await ReadAnswerAsync(schema.DataSource, id));
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
+        Assert.Equal(("ord-1001", "Pending", 450.00m), (row.OrderId, row.Status, row.Amount));
+    }
+
+    [Fact]
+    public async Task SaveAnswerAsync_WithRefund_ExecutedAndApproved_SubtractsOnlyTheApproved()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        var earlier = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await InsertPendingAsync(schema.DataSource, earlier, "acme", status: "Answered");
+        await InsertPendingAsync(schema.DataSource, id, "acme");
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Executed", 400.00m);
+        await InsertDecidedRequestAsync(schema.DataSource, "acme", earlier, "ord-1001", "Approved", 125.00m);
+        var store = new PostgresTicketAnswerStore(schema.DataSource);
+
+        var result = await store.SaveAnswerAsync(id, "acme", AgentTicketAnswerer.RefundPendingAnswer, Proposal(), AnsweredAt, Ct);
+
+        Assert.Equal(AnswerSaveResult.SavedWithRefundRequest, result);
+        var row = Assert.Single(await ReadRefundRequestsAsync(schema.DataSource), request => request.TicketId == id);
+        Assert.Equal(325.00m, row.Amount);
     }
 
     [Fact]
