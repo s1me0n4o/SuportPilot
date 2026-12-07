@@ -27,6 +27,17 @@ public class AgentOptionsTests
         { "McpServer:Arguments:0", "--Ticket:TenantId", "McpServer:Arguments must not set the ticket context." },
         { "McpServer:Arguments:0", "--ticket:RequesterId=usr-2002", "McpServer:Arguments must not set the ticket context." },
         { "McpServer:Arguments:0", "/Ticket:TenantId", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "Ticket:TenantId=other", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "ticket:tenantid=other", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "  TICKET:RequesterId=usr-9", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "Ticket__TenantId=other", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "ticket__RequesterId=usr-9", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "Ticket=x", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "--Ticket__TenantId=other", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "/Ticket__TenantId=other", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "--Ticket=x", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "--ticket", "McpServer:Arguments must not set the ticket context." },
+        { "McpServer:Arguments:0", "/Ticket", "McpServer:Arguments must not set the ticket context." },
         { "McpServer:Arguments:0", "--ConnectionStrings:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
         { "McpServer:Arguments:0", "--connectionstrings:Postgres", "McpServer:Arguments must not set a connection string." },
         { "McpServer:Arguments:0", "  --ConnectionStrings__Marketplace", "McpServer:Arguments must not set a connection string." },
@@ -95,6 +106,12 @@ public class AgentOptionsTests
     [InlineData("McpServer:Arguments:0", "ConnectionStrings.json")]
     [InlineData("McpServer:Arguments:0", "--Logging:Category=ConnectionStrings:Marketplace")]
     [InlineData("McpServer:Arguments:0", "SampleConnectionStrings:Marketplace=docs")]
+    [InlineData("McpServer:Arguments:0", "Tickets.json")]
+    [InlineData("McpServer:Arguments:0", "--TicketsPath=x")]
+    [InlineData("McpServer:Arguments:0", "TicketArchive:Path=x")]
+    [InlineData("McpServer:Arguments:0", "--Logging:Category=Ticket:TenantId")]
+    [InlineData("McpServer:Arguments:0", "SampleTicket:TenantId=docs")]
+    [InlineData("McpServer:Arguments:0", "TicketContext:TenantId=x")]
     [InlineData("McpServer:MarketplaceConnectionString", "Host=db.internal;Username=mcp_reader")]
     public void Validation_ValidValues_Pass(string key, string value)
     {
@@ -103,6 +120,22 @@ public class AgentOptionsTests
         using var provider = BuildProvider(settings);
 
         provider.GetRequiredService<IStartupValidator>().Validate();
+    }
+
+    [Theory]
+    [InlineData("Ticket:TenantId=other")]
+    [InlineData("--Ticket__TenantId=other")]
+    public void Validation_TicketContextAfterTheDll_FailsOnStart(string argument)
+    {
+        var settings = ValidSettings();
+        settings["McpServer:Arguments:0"] = "McpServer.dll";
+        settings["McpServer:Arguments:1"] = argument;
+        using var provider = BuildProvider(settings);
+
+        var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+        Assert.Contains("McpServer:Arguments must not set the ticket context.", exception.Failures);
+        Assert.DoesNotContain(argument, exception.Message);
     }
 
     [Fact]
@@ -263,14 +296,14 @@ public class AgentOptionsTests
         Assert.Contains("McpServer:MarketplaceConnectionString is required.", exception.Failures);
     }
 
-    private static Dictionary<string, string?> ValidSettings()
+    internal static Dictionary<string, string?> ValidSettings()
     {
         var settings = ModelOptionsTests.ValidSettings();
         settings["TicketConsumer:HandlerTimeout"] = "00:03:00";
         return settings;
     }
 
-    private static ServiceProvider BuildProvider(Dictionary<string, string?> settings) =>
+    internal static ServiceProvider BuildProvider(Dictionary<string, string?> settings) =>
         BuildProvider(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
 
     private static ServiceProvider BuildProvider(Dictionary<string, string?> settings, string? environment)
