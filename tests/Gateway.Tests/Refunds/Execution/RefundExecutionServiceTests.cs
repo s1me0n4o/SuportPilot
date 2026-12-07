@@ -607,7 +607,7 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
-    public async Task Fenced_SharedWriter_StillHoldingTheLease_LogsCriticalAndStops()
+    public async Task Fenced_SharedWriter_StillHoldingTheLease_LogsCriticalAndStopsExecutionOnly()
     {
         var first = Approved();
         var fenced = Approved("globex");
@@ -621,17 +621,19 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         using var service = Service(store, executor, logs: logs, writer: new SharedWriter(), lease: lease);
 
         await service.StartAsync(Ct);
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!.WaitAsync(WaitLimit, Ct));
+        // The service ends by itself, without an exception.
+        await service.ExecuteTask!.WaitAsync(WaitLimit, Ct);
+        Assert.True(service.ExecuteTask.IsCompletedSuccessfully);
+
+        // Later polls would have come every 20 ms: none does, so no further lease, list or executor call.
+        await Task.Delay(TimeSpan.FromMilliseconds(200), Ct);
         await service.StopAsync(Ct);
 
-        Assert.Contains("different database", exception.Message, StringComparison.Ordinal);
-        Assert.Contains("fencing-token sequence was reset", exception.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(fenced.Id.ToString(), exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("globex", exception.Message, StringComparison.Ordinal);
         Assert.Equal(
             ["lease", "list", "lease", Exec(first), "lease", Exec(fenced), "lease"],
             events.ToArray());
         Assert.Equal([first.Id, fenced.Id], executor.Calls.Select(call => call.Id).ToArray());
+        Assert.Equal(4, lease.Calls.Count);
         Assert.Single(store.ListCalls);
         var critical = Assert.Single(logs.Lines, line => line.StartsWith("Critical:", StringComparison.Ordinal));
         Assert.Contains($"Refund request {fenced.Id} for tenant globex: the marketplace fenced the call", critical);
@@ -640,6 +642,76 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
         Assert.DoesNotContain(logs.Lines, line => line.StartsWith("Warning:", StringComparison.Ordinal));
         Assert.DoesNotContain(new RefundFencedException().Message, logs.AllText);
         Assert.DoesNotContain("Exception", logs.AllText);
+    }
+
+    [Fact]
+    public async Task Fenced_SharedWriter_StillHoldingTheLease_HostKeepsRunning()
+    {
+        var request = Approved("globex");
+        var store = new FakeRefundExecutionStore().Add(request);
+        var lease = new FakeLease(store, 3L);
+        var executor = new FakeExecutor { Failures = { [request.Id] = new RefundFencedException() } };
+        using var service = Service(store, executor, writer: new SharedWriter(), lease: lease);
+        using var host = HostWith(service);
+        var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+
+        await host.StartAsync(Ct);
+        await service.ExecuteTask!.WaitAsync(WaitLimit, Ct);
+        // Give the host the same time it takes to react to a faulted service (see the process-local test below).
+        await Task.Delay(TimeSpan.FromMilliseconds(200), Ct);
+
+        Assert.True(service.ExecuteTask.IsCompletedSuccessfully);
+        Assert.False(lifetime.ApplicationStopping.IsCancellationRequested);
+        await host.StopAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Fenced_ProcessLocalWriter_StillStopsTheHost()
+    {
+        var request = Approved("globex");
+        var store = new FakeRefundExecutionStore().Add(request);
+        var lease = new FakeLease(store, 3L);
+        var executor = new FakeExecutor { Failures = { [request.Id] = new RefundFencedException() } };
+        using var service = Service(store, executor, writer: new ProcessLocalWriter(), lease: lease);
+        using var host = HostWith(service);
+        var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+
+        await host.StartAsync(Ct);
+        await WaitUntilAsync(() => lifetime.ApplicationStopping.IsCancellationRequested);
+        await host.StopAsync(Ct);
+
+        Assert.True(service.ExecuteTask!.IsFaulted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_DuringLeaseRecheckAfterFence_EndsCleanly(bool recheckThrows)
+    {
+        var request = Approved("globex");
+        var store = new FakeRefundExecutionStore().Add(request);
+        // The list check and the request check answer 3; the re-check after the fenced call hangs until shutdown.
+        var lease = new FakeLease(store, 3L, 3L, FakeLease.Hang)
+        {
+            ThrowWhenCancelled = recheckThrows ? new TimeoutException("secret-detail") : null,
+        };
+        var executor = new FakeExecutor { Failures = { [request.Id] = new RefundFencedException() } };
+        var logs = new CapturingLoggerProvider();
+        using var service = Service(store, executor, logs: logs, writer: new SharedWriter(), lease: lease);
+        using var host = HostWith(service);
+        var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+
+        await host.StartAsync(Ct);
+        await WaitUntilAsync(() => lease.Calls.Count == 3);
+        await service.StopAsync(Ct).WaitAsync(WaitLimit, Ct);
+
+        Assert.True(lease.HungCallCancelled);
+        Assert.True(service.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.False(lifetime.ApplicationStopping.IsCancellationRequested);
+        Assert.Single(executor.Calls);
+        AssertNothingAboveDebug(logs);
+        Assert.DoesNotContain("fenced", logs.AllText, StringComparison.OrdinalIgnoreCase);
+        await host.StopAsync(Ct);
     }
 
     [Fact]
@@ -876,6 +948,14 @@ public class RefundExecutionServiceTests : IClassFixture<GatewayAppFactory>
             timeProvider ?? TimeProvider.System,
             Options(TimeSpan.FromMilliseconds(20), batchSize, requestTimeout), loggerFactory.CreateLogger<RefundExecutionService>());
     }
+
+    private static IHost HostWith(RefundExecutionService service) =>
+        new HostBuilder()
+            .ConfigureServices(services => services
+                .Configure<HostOptions>(options =>
+                    options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.StopHost)
+                .AddSingleton<IHostedService>(service))
+            .Build();
 
     private static RefundExecutor RealExecutor(IRefundExecutionStore store, IMarketplaceRefundWriter writer, TimeProvider clock) =>
         new(store, writer, clock, Options(TimeSpan.FromMilliseconds(20), 20), LoggerFactory.Create(_ => { }).CreateLogger<RefundExecutor>());
