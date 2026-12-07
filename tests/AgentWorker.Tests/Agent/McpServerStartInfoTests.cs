@@ -27,7 +27,7 @@ public class McpServerStartInfoTests
         Assert.Equal("", startInfo.Arguments);
         Assert.Equal("dotnet", startInfo.FileName);
         Assert.Equal(
-            ["../McpServer/bin/Debug/net9.0/McpServer.dll", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"],
+            ["../McpServer/bin/Debug/net9.0/McpServer.dll", "--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"],
             startInfo.ArgumentList);
         Assert.Equal("", startInfo.WorkingDirectory);
     }
@@ -39,7 +39,7 @@ public class McpServerStartInfoTests
             new McpServerLaunchOptions { Command = @"C:\tools\McpServer.exe", WorkingDirectory = @"C:\tools" }, Context, Environment);
 
         Assert.Equal(@"C:\tools\McpServer.exe", startInfo.FileName);
-        Assert.Equal(["--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], startInfo.ArgumentList);
+        Assert.Equal(["--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], startInfo.ArgumentList);
         Assert.Equal(@"C:\tools", startInfo.WorkingDirectory);
     }
 
@@ -51,7 +51,7 @@ public class McpServerStartInfoTests
 
         var startInfo = McpServerStartInfo.Build(options, Context, Environment);
 
-        Assert.Equal([.. baseArguments, "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], startInfo.ArgumentList);
+        Assert.Equal([.. baseArguments, "--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], startInfo.ArgumentList);
         Assert.Equal("", startInfo.Arguments);
         Assert.Equal(@"C:\Program Files\dotnet\dotnet.exe", startInfo.FileName);
     }
@@ -106,7 +106,7 @@ public class McpServerStartInfoTests
                 .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase),
             startInfo.Environment.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase));
         Assert.Equal(
-            ["../McpServer/bin/Debug/net9.0/McpServer.dll", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"],
+            ["../McpServer/bin/Debug/net9.0/McpServer.dll", "--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"],
             startInfo.ArgumentList);
         Assert.All(startInfo.ArgumentList, argument =>
         {

@@ -216,10 +216,29 @@ public static class TicketAnsweringServiceCollectionExtensions
         }
     }
 
-    private static bool SetsTicketContext(string? argument) =>
-        argument is not null
-        && (argument.TrimStart().StartsWith("--Ticket:", StringComparison.OrdinalIgnoreCase)
-            || argument.TrimStart().StartsWith("/Ticket:", StringComparison.OrdinalIgnoreCase));
+    private static readonly string[] BareTicketContextPrefixes = ["Ticket:", "Ticket__", "Ticket="];
+
+    private static readonly string[] TicketContextSwitches = ["--Ticket", "/Ticket"];
+
+    // Any form the command-line configuration provider reads as a Ticket key: --key or /key (followed by ':', '__', '='
+    // or nothing, when the value is the next argument) and the bare key=value form (with ':' or '__' as the separator).
+    // A bare argument only counts when the word is followed by a separator, so an ordinary value that merely starts with
+    // it (Tickets.json, say) is still accepted.
+    private static bool SetsTicketContext(string? argument)
+    {
+        if (argument is null)
+        {
+            return false;
+        }
+
+        var trimmed = argument.TrimStart();
+        return TicketContextSwitches.Any(prefix => IsTicketSwitch(trimmed, prefix))
+            || BareTicketContextPrefixes.Any(prefix => trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsTicketSwitch(string trimmed, string prefix) =>
+        trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+        && (trimmed.Length == prefix.Length || trimmed[prefix.Length] is ':' or '_' or '=');
 
     private static string GetRequiredConnectionString(IConfiguration configuration, string name)
     {

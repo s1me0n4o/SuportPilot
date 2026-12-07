@@ -73,7 +73,7 @@ public class McpServerProcessLauncherTests
 
         var started = Assert.Single(starts);
         Assert.False(started.UseShellExecute);
-        Assert.Equal(["McpServer.dll", "--Ticket:TenantId", tenantId, "--Ticket:RequesterId", requesterId], started.ArgumentList);
+        Assert.Equal(["McpServer.dll", "--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", tenantId, "--Ticket:RequesterId", requesterId], started.ArgumentList);
         Assert.Equal(environment, started.Environment.ToDictionary(pair => pair.Key, pair => pair.Value));
     }
 
@@ -119,7 +119,7 @@ public class McpServerProcessLauncherTests
         Assert.Equal(
             new Dictionary<string, string?> { ["PATH"] = "/bin", ["ConnectionStrings__Marketplace"] = marketplace },
             started.Environment.ToDictionary(pair => pair.Key, pair => pair.Value));
-        Assert.Equal(["McpServer.dll", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], started.ArgumentList);
+        Assert.Equal(["McpServer.dll", "--SupportPilot:ArgumentsEnd=1", "--Ticket:TenantId", "acme", "--Ticket:RequesterId", "usr-1001"], started.ArgumentList);
         Assert.DoesNotContain(started.ArgumentList, argument => argument.Contains(password, StringComparison.Ordinal));
         Assert.DoesNotContain(password, started.Arguments);
     }
