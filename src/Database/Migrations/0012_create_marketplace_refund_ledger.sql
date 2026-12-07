@@ -45,3 +45,17 @@ EXCEPTION
 END
 $$;
 GRANT SELECT ON marketplace_payment_refunds TO supportpilot_marketplace_reader;
+
+-- Schema rights: USAGE so the reader can resolve the ledger, and never CREATE. Both cover public and the schema the
+-- migrations run in (the first schema of the search_path; public in production). A role-level REVOKE cannot undo a
+-- grant to PUBLIC: PostgreSQL 15 and later give PUBLIC no CREATE on public, but 14 and older do, and there only
+-- REVOKE CREATE ON SCHEMA public FROM PUBLIC (README, role setup) stops the reader. The migration leaves that to the
+-- operator, because other roles of the database may rely on it. GRANT and REVOKE repeat safely.
+GRANT USAGE ON SCHEMA public TO supportpilot_marketplace_reader;
+REVOKE CREATE ON SCHEMA public FROM supportpilot_marketplace_reader;
+DO $$
+BEGIN
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO supportpilot_marketplace_reader', current_schema());
+    EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM supportpilot_marketplace_reader', current_schema());
+END
+$$;

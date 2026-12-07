@@ -321,9 +321,20 @@ public class MigrationCatalogTests
         Assert.Contains("CREATE TABLE IF NOT EXISTS marketplace_refund_fencing", twelfth.Sql);
         Assert.Contains("ON CONFLICT (id) DO NOTHING", twelfth.Sql);
         Assert.Contains("CREATE ROLE supportpilot_marketplace_reader NOLOGIN", twelfth.Sql);
-        // The reader role gets SELECT on the ledger and nothing else.
+        // The reader role gets SELECT on the ledger, USAGE on public and on the migrations' schema, and nothing else.
         var grants = twelfth.Sql.Split('\n').Where(line => line.TrimStart().StartsWith("GRANT", StringComparison.OrdinalIgnoreCase)).ToArray();
-        Assert.Equal(["GRANT SELECT ON marketplace_payment_refunds TO supportpilot_marketplace_reader;"], grants.Select(line => line.Trim()));
+        Assert.Equal(
+            [
+                "GRANT SELECT ON marketplace_payment_refunds TO supportpilot_marketplace_reader;",
+                "GRANT USAGE ON SCHEMA public TO supportpilot_marketplace_reader;",
+            ],
+            grants.Select(line => line.Trim()));
+        Assert.Contains("EXECUTE format('GRANT USAGE ON SCHEMA %I TO supportpilot_marketplace_reader', current_schema());", twelfth.Sql);
+        // CREATE is revoked from the reader on both schemas. PUBLIC's grant is left to the operator (README, role setup).
+        Assert.Contains("REVOKE CREATE ON SCHEMA public FROM supportpilot_marketplace_reader;", twelfth.Sql);
+        Assert.Contains("EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM supportpilot_marketplace_reader', current_schema());", twelfth.Sql);
+        Assert.DoesNotContain("GRANT CREATE", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GRANT ALL", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("public.", twelfth.Sql);
     }
 

@@ -175,6 +175,13 @@ public class PostgresMigrationRunnerIntegrationTests
                 Assert.False(await ReaderHasPrivilegeAsync(schema.DataSource, table, privilege), $"{table} {privilege}");
             }
         }
+
+        // USAGE to resolve the ledger, never CREATE: on public and on the schema the migrations ran in.
+        foreach (var name in new[] { "public", await ScalarAsync<string>(schema.DataSource, "SELECT current_schema()") })
+        {
+            Assert.True(await ReaderHasSchemaPrivilegeAsync(schema.DataSource, name, "USAGE"), $"{name} USAGE");
+            Assert.False(await ReaderHasSchemaPrivilegeAsync(schema.DataSource, name, "CREATE"), $"{name} CREATE");
+        }
     }
 
     [Fact]
@@ -191,6 +198,8 @@ public class PostgresMigrationRunnerIntegrationTests
 
         Assert.True(await ReaderHasPrivilegeAsync(first.DataSource, "marketplace_payment_refunds", "SELECT"));
         Assert.True(await ReaderHasPrivilegeAsync(second.DataSource, "marketplace_payment_refunds", "SELECT"));
+        Assert.True(await ReaderHasSchemaPrivilegeAsync(second.DataSource, await ScalarAsync<string>(second.DataSource, "SELECT current_schema()"), "USAGE"));
+        Assert.False(await ReaderHasSchemaPrivilegeAsync(second.DataSource, "public", "CREATE"));
         Assert.Equal(1L, await ScalarAsync<long>(second.DataSource, "SELECT count(*) FROM marketplace_refund_fencing"));
     }
 
@@ -199,6 +208,14 @@ public class PostgresMigrationRunnerIntegrationTests
     {
         await using var command = dataSource.CreateCommand("SELECT has_table_privilege('supportpilot_marketplace_reader', $1, $2)");
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = table });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = privilege });
+        return (bool)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static async Task<bool> ReaderHasSchemaPrivilegeAsync(NpgsqlDataSource dataSource, string schema, string privilege)
+    {
+        await using var command = dataSource.CreateCommand("SELECT has_schema_privilege('supportpilot_marketplace_reader', $1, $2)");
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = schema });
         command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = privilege });
         return (bool)(await command.ExecuteScalarAsync(Ct))!;
     }
