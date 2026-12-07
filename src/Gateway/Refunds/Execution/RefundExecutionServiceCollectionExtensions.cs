@@ -11,7 +11,9 @@ public static class RefundExecutionServiceCollectionExtensions
     /// options are bound and validated by <c>AddRefundRequests</c>, the store reuses the <c>NpgsqlDataSource</c> of
     /// <c>AddTickets</c>, the lease opens its own unpooled connections to the same <c>ConnectionStrings:Postgres</c>, and
     /// the executor needs an <see cref="IMarketplaceRefundWriter"/> (<c>AddLedgerMarketplaceWithRefunds</c>, shared and
-    /// durable, so no lease is taken for it; a process-local writer such as <c>AddSampleMarketplaceWithRefunds</c> takes one).
+    /// durable, or a process-local writer such as <c>AddSampleMarketplaceWithRefunds</c>). The service holds the lease and
+    /// sends its fencing token with either; the registration of an <see cref="IProcessLocalRefundWriter"/> only decides
+    /// whether a Gateway that finds the lease held elsewhere stops (process-local) or stands by (shared).
     /// </summary>
     public static IServiceCollection AddRefundExecution(this IServiceCollection services, IConfiguration configuration)
     {

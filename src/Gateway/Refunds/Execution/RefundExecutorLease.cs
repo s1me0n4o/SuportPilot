@@ -3,8 +3,10 @@ using Npgsql;
 namespace SupportPilot.Gateway.Refunds.Execution;
 
 /// <summary>
-/// A database-wide lease that only one Gateway at a time can hold: it keeps refund execution through an
-/// <see cref="Marketplace.IProcessLocalRefundWriter"/> to a single process. Disposing it releases the lease.
+/// A database-wide lease that only one Gateway at a time can hold: it keeps refund execution to a single process, and
+/// its fencing token lets the refund writer fence a Gateway that lost it. With an
+/// <see cref="Marketplace.IProcessLocalRefundWriter"/> a second Gateway stops; with a shared writer it stands by until the
+/// lease is free. Disposing it releases the lease.
 /// </summary>
 public interface IRefundExecutorLease : IAsyncDisposable
 {
