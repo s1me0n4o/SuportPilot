@@ -35,6 +35,12 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
     /// <summary>When set, each <see cref="ListDueAsync"/> call adds "list", so a test can order it among other fakes' calls.</summary>
     public ConcurrentQueue<string>? Events { get; set; }
 
+    /// <summary>
+    /// When set, each <see cref="ListDueAsync"/> call waits until its token is cancelled and then throws this exception,
+    /// like a backend call that fails late, after shutdown began.
+    /// </summary>
+    public Exception? HangThenThrow { get; set; }
+
     public ConcurrentQueue<(Guid Id, string TenantId)> ClaimCalls { get; } = new();
 
     public ConcurrentQueue<(Guid Id, string TenantId)> ExecuteCalls { get; } = new();
@@ -92,10 +98,22 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
         }
     }
 
-    public Task<IReadOnlyList<ApprovedRefundKey>> ListDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<ApprovedRefundKey>> ListDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
     {
         ListCalls.Enqueue(limit);
         Events?.Enqueue("list");
+        if (HangThenThrow is { } late)
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw late;
+            }
+        }
+
         if (ListFailures.TryDequeue(out var failure))
         {
             throw failure;
@@ -112,7 +130,7 @@ internal sealed class FakeRefundExecutionStore : IRefundExecutionStore
                 .Select(entry => new ApprovedRefundKey(entry.Refund.Id, entry.Refund.TenantId))
                 .Take(limit)
                 .ToArray();
-            return Task.FromResult(keys);
+            return keys;
         }
     }
 

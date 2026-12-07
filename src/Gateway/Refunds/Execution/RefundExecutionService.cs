@@ -23,8 +23,21 @@ namespace SupportPilot.Gateway.Refunds.Execution;
 /// around the writer cannot turn the hard stop off. With a process-local writer the service logs Critical and throws,
 /// which stops the host: two processes would each refund once with the same key. With a shared writer (such as
 /// <c>PostgresRefundLedgerWriter</c>) the Gateway stands by: it skips the rest of that poll, asks the lease again on the
-/// next one, and takes over when the holder goes away. A fenced call during shutdown ends the service like any other
-/// shutdown.
+/// next one, and takes over when the holder goes away.
+/// </para>
+/// <para>
+/// When a shared writer's call is fenced, the service checks the lease once more. If it still holds the lease with the
+/// token it sent, its hold never broke, so no other Gateway can have taken this lease: the newer token came from another
+/// token source (a Gateway that takes the lease from a different database, or a reset fencing-token sequence). It logs
+/// Critical once and ends <see cref="ExecuteAsync"/> normally: refund execution stays off in this Gateway until it is
+/// restarted, with no further lease, list or refund call, while the host and the rest of the Gateway (ticket intake, the
+/// refund request and approval API, health checks) keep running. No exception escapes, so
+/// <see cref="BackgroundServiceExceptionBehavior"/> plays no part. Any other answer (another holder, a newer token of its
+/// own, or a check that fails) keeps the stand-by.
+/// </para>
+/// <para>
+/// A backend call (the lease check, the list or a request) that fails once shutdown has begun, fenced or not, ends the
+/// poll without logging, so the service always ends like any other shutdown.
 /// </para>
 /// </remarks>
 public sealed partial class RefundExecutionService : BackgroundService
@@ -64,7 +77,11 @@ public sealed partial class RefundExecutionService : BackgroundService
         {
             do
             {
-                await PollAsync(stoppingToken);
+                if (!await PollAsync(stoppingToken))
+                {
+                    // Refund execution stays off in this Gateway until it is restarted.
+                    return;
+                }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
         }
@@ -74,11 +91,12 @@ public sealed partial class RefundExecutionService : BackgroundService
         }
     }
 
-    private async Task PollAsync(CancellationToken stoppingToken)
+    /// <summary>One poll; false when refund execution must stop for the rest of the process lifetime.</summary>
+    private async Task<bool> PollAsync(CancellationToken stoppingToken)
     {
         if (await HoldLeaseAsync(stoppingToken) is null)
         {
-            return;
+            return true;
         }
 
         IReadOnlyList<ApprovedRefundKey> due;
@@ -91,7 +109,12 @@ public sealed partial class RefundExecutionService : BackgroundService
         catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
         {
             LogNotListed(_logger, exception.GetType().FullName);
-            return;
+            return true;
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Failed after shutdown began: the service ends like any other shutdown.
+            return true;
         }
 
         foreach (var key in due)
@@ -100,7 +123,7 @@ public sealed partial class RefundExecutionService : BackgroundService
             var fencingToken = await HoldLeaseAsync(stoppingToken);
             if (fencingToken is null)
             {
-                return;
+                return true;
             }
 
             try
@@ -118,21 +141,38 @@ public sealed partial class RefundExecutionService : BackgroundService
                         "The marketplace fenced this Gateway's refund call: a newer refund executor lease holder exists; refund execution stops.");
                 }
 
-                // A shared ledger: stand by, and ask the lease again on the next poll.
+                // A shared ledger: a fenced call while this Gateway still holds the same unbroken lease hold cannot be a
+                // hand-over, so the newer token came from another token source.
+                var heldToken = await HoldLeaseAsync(stoppingToken);
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    return true;
+                }
+
+                if (heldToken == fencingToken)
+                {
+                    // Stop refund execution only: no exception, so the host (and the approval API) keeps running.
+                    LogFencedWhileHoldingLease(_logger, key.Id, key.TenantId);
+                    return false;
+                }
+
+                // Another Gateway took the lease: stand by, and ask the lease again on the next poll.
                 LogFencedStandby(_logger, key.Id, key.TenantId);
-                return;
-            }
-            catch (RefundFencedException)
-            {
-                // Fenced during shutdown: the service ends like any other shutdown.
-                return;
+                return true;
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
                 // The executor has logged the details; the request stays Approved and a later poll retries it.
                 LogFailed(_logger, key.Id, key.TenantId, exception.GetType().FullName);
             }
+            catch (Exception) when (stoppingToken.IsCancellationRequested)
+            {
+                // Failed (or fenced) after shutdown began: the service ends like any other shutdown.
+                return true;
+            }
         }
+
+        return true;
     }
 
     /// <summary>
@@ -151,6 +191,11 @@ public sealed partial class RefundExecutionService : BackgroundService
         catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
         {
             LogLeaseUnavailable(_logger, exception.GetType().FullName);
+            return null;
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Failed after shutdown began: the service ends like any other shutdown.
             return null;
         }
 
@@ -187,6 +232,9 @@ public sealed partial class RefundExecutionService : BackgroundService
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Another Gateway holds the refund executor lease; this instance stands by and checks again on the next poll.")]
     private static partial void LogLeaseStandby(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Refund request {RequestId} for tenant {TenantId}: the marketplace fenced the call while this Gateway still holds the refund executor lease: another Gateway takes the lease from a different database, or the fencing-token sequence was reset; this instance stops executing refunds. It stays Approved.")]
+    private static partial void LogFencedWhileHoldingLease(ILogger logger, Guid requestId, string tenantId);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Refund request {RequestId} for tenant {TenantId}: the marketplace fenced the call, another Gateway took the refund executor lease; this instance stands by. It stays Approved.")]
     private static partial void LogFencedStandby(ILogger logger, Guid requestId, string tenantId);
