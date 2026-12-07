@@ -167,11 +167,23 @@ public static class TicketAnsweringServiceCollectionExtensions
         return Shells.Contains(fileName, StringComparer.OrdinalIgnoreCase);
     }
 
-    // Any form the command-line configuration provider reads as a ConnectionStrings key.
-    private static bool SetsConnectionString(string? argument) =>
-        argument is not null
-        && (argument.TrimStart().StartsWith("--ConnectionStrings", StringComparison.OrdinalIgnoreCase)
-            || argument.TrimStart().StartsWith("/ConnectionStrings", StringComparison.OrdinalIgnoreCase));
+    private static readonly string[] BareConnectionStringPrefixes = ["ConnectionStrings:", "ConnectionStrings__", "ConnectionStrings="];
+
+    // Any form the command-line configuration provider reads as a ConnectionStrings key: --key, /key and the bare
+    // key=value form (with ':' or '__' as the separator). A bare argument only counts when the word is followed by a
+    // separator, so an ordinary value that merely contains it (a file name, say) is still accepted.
+    private static bool SetsConnectionString(string? argument)
+    {
+        if (argument is null)
+        {
+            return false;
+        }
+
+        var trimmed = argument.TrimStart();
+        return trimmed.StartsWith("--ConnectionStrings", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("/ConnectionStrings", StringComparison.OrdinalIgnoreCase)
+            || BareConnectionStringPrefixes.Any(prefix => trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+    }
 
     // Without a host environment (a bare service provider), the strict, non-Development rules apply.
     private static bool IsDevelopment(IServiceProvider provider) =>

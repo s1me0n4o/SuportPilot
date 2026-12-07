@@ -31,6 +31,12 @@ public class AgentOptionsTests
         { "McpServer:Arguments:0", "--connectionstrings:Postgres", "McpServer:Arguments must not set a connection string." },
         { "McpServer:Arguments:0", "  --ConnectionStrings__Marketplace", "McpServer:Arguments must not set a connection string." },
         { "McpServer:Arguments:0", "/ConnectionStrings:Marketplace", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "connectionstrings:postgres=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "  CONNECTIONSTRINGS:Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings__Marketplace=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "connectionStrings__Postgres=Host=evil", "McpServer:Arguments must not set a connection string." },
+        { "McpServer:Arguments:0", "ConnectionStrings=Host=evil", "McpServer:Arguments must not set a connection string." },
         { "McpServer:MarketplaceConnectionString", null, "McpServer:MarketplaceConnectionString is required." },
         { "McpServer:MarketplaceConnectionString", " ", "McpServer:MarketplaceConnectionString is required." },
         { "McpServer:MarketplaceConnectionString", "Hots=db;Password=SENTINEL-bad-pw", "McpServer:MarketplaceConnectionString must be a valid PostgreSQL connection string." },
@@ -86,6 +92,9 @@ public class AgentOptionsTests
     [InlineData("McpServer:Arguments:0", "McpServer.dll")]
     [InlineData("McpServer:Arguments:0", "--Logging:LogLevel:Default=Warning")]
     [InlineData("McpServer:Arguments:0", "--Connection-timeout")]
+    [InlineData("McpServer:Arguments:0", "ConnectionStrings.json")]
+    [InlineData("McpServer:Arguments:0", "--Logging:Category=ConnectionStrings:Marketplace")]
+    [InlineData("McpServer:Arguments:0", "SampleConnectionStrings:Marketplace=docs")]
     [InlineData("McpServer:MarketplaceConnectionString", "Host=db.internal;Username=mcp_reader")]
     public void Validation_ValidValues_Pass(string key, string value)
     {
