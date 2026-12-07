@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using SupportPilot.AgentWorker.Agent;
 
@@ -7,7 +8,8 @@ namespace SupportPilot.AgentWorker.Tests.Agent;
 
 /// <summary>
 /// Parses the McpServer's built argument list the way its host does (the command-line configuration provider), so a
-/// configured argument can never hand the child another tenant or requester than the ticket's.
+/// configured argument can never hand the child another tenant or requester than the ticket's, not even through a trailing
+/// switch that has no value.
 /// </summary>
 public class TicketContextArgumentsTests
 {
@@ -37,9 +39,15 @@ public class TicketContextArgumentsTests
     {
         string[] arguments = ["Ticket:TenantId=other", "--Foo"];
 
-        // The attack: the trailing switch swallows the appended --Ticket:TenantId, so the bare value would win.
-        var parsed = Parse(new McpServerLaunchOptions { Command = "dotnet", Arguments = arguments });
-        Assert.Equal("other", parsed["Ticket:TenantId"]);
+        // The attack: without the end-of-arguments marker, the trailing switch swallows the appended --Ticket:TenantId,
+        // so the bare value wins.
+        var unmarked = new ConfigurationBuilder()
+            .AddCommandLine([.. arguments, "--Ticket:TenantId", Context.TenantId, "--Ticket:RequesterId", Context.RequesterId])
+            .Build();
+        Assert.Equal("other", unmarked["Ticket:TenantId"]);
+
+        // The marker alone already keeps the ticket's tenant on the command line.
+        Assert.Equal(Context.TenantId, Parse(new McpServerLaunchOptions { Command = "dotnet", Arguments = arguments })["Ticket:TenantId"]);
 
         using var provider = BuildProvider(arguments);
         var exception = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IStartupValidator>().Validate());
@@ -58,18 +66,57 @@ public class TicketContextArgumentsTests
 
         var parsed = Parse(options);
 
-        Assert.Contains(parsed["Ticket:TenantId"], new[] { Context.TenantId, null });
-        Assert.Contains(parsed["Ticket:RequesterId"], new[] { Context.RequesterId, null });
+        Assert.Equal(Context.TenantId, parsed["Ticket:TenantId"]);
+        Assert.Equal(Context.RequesterId, parsed["Ticket:RequesterId"]);
+    }
+
+    [Theory]
+    [InlineData("--Connection-timeout")]
+    [InlineData("/Foo")]
+    public void TrailingSwitchWithoutValue_TakesTheMarker_NotTheTenant(string trailingSwitch)
+    {
+        var parsed = Parse(new McpServerLaunchOptions { Command = "dotnet", Arguments = ["McpServer.dll", trailingSwitch] });
+
+        Assert.Equal(McpServerStartInfo.ArgumentsEndArgument, parsed[trailingSwitch.TrimStart('-', '/')]);
+        Assert.Equal(Context.TenantId, parsed["Ticket:TenantId"]);
+        Assert.Equal(Context.RequesterId, parsed["Ticket:RequesterId"]);
     }
 
     [Fact]
-    public void AcceptedArguments_WithTrailingSwitch_LeaveTheTenantUnset()
+    public void ContentRootFileWithTrailingSwitch_CannotSetAnotherTenant()
     {
-        // Fails closed: the child has no tenant, so its own validation refuses to start.
-        var parsed = Parse(new McpServerLaunchOptions { Command = "dotnet", Arguments = ["McpServer.dll", "--Connection-timeout"] });
+        // The McpServer host (Host.CreateApplicationBuilder) honours --contentRoot and --environment and reads
+        // appsettings*.json from the content root. The command line is its last source, so the ticket context it carries
+        // must win over any such file.
+        var contentRoot = Directory.CreateTempSubdirectory("supportpilot-mcp-args-");
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(contentRoot.FullName, "appsettings.json"),
+                """{ "Ticket": { "TenantId": "other", "RequesterId": "usr-9" } }""");
+            string[] arguments = [$"--contentRoot={contentRoot.FullName}", "--environment=Production", "--Foo"];
 
-        Assert.Null(parsed["Ticket:TenantId"]);
+            using var provider = BuildProvider(arguments);
+            provider.GetRequiredService<IStartupValidator>().Validate();
+            var options = provider.GetRequiredService<IOptions<McpServerLaunchOptions>>().Value;
+
+            // Without the marker, the trailing switch swallows --Ticket:TenantId and the file's tenant wins.
+            var unmarked = HostConfiguration(
+                [.. arguments, "--Ticket:TenantId", Context.TenantId, "--Ticket:RequesterId", Context.RequesterId]);
+            Assert.Equal("other", unmarked["Ticket:TenantId"]);
+
+            var built = HostConfiguration([.. McpServerStartInfo.Build(options, Context, Environment).ArgumentList]);
+            Assert.Equal(Context.TenantId, built["Ticket:TenantId"]);
+            Assert.Equal(Context.RequesterId, built["Ticket:RequesterId"]);
+        }
+        finally
+        {
+            contentRoot.Delete(recursive: true);
+        }
     }
+
+    private static IConfiguration HostConfiguration(string[] args) =>
+        Host.CreateApplicationBuilder(args).Configuration;
 
     private static IConfiguration Parse(McpServerLaunchOptions options) =>
         new ConfigurationBuilder().AddCommandLine([.. McpServerStartInfo.Build(options, Context, Environment).ArgumentList]).Build();
