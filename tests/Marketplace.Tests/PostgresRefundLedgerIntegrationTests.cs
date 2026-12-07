@@ -279,6 +279,54 @@ public class PostgresRefundLedgerIntegrationTests
         Assert.Null(await HighestTokenAsync(schema));
     }
 
+    [Fact]
+    public async Task ReaderRole_LoginReadsOnlyTheLedgerAndCannotWriteOrCreate()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await using (var gateway = schema.NewWriter())
+        {
+            await gateway.Writer.RefundPaymentsAsync(Acme("k-1", 200.00m), Ct);
+        }
+
+        // A test-only login in the McpServer's role, dropped when the test ends.
+        await using var login = await schema.CreateReaderLoginAsync();
+        var seedPayment = await new InMemoryMarketplace(Seed).GetPaymentAsync("acme", "pay-1001", Ct);
+
+        // It reads the ledger through the McpServer's reader.
+        Assert.Equal(
+            new Dictionary<string, decimal> { ["pay-1001"] = 200.00m },
+            await new PostgresRefundLedger(login.DataSource).GetRefundedAmountsAsync("acme", ["pay-1001", "pay-1002"], Ct));
+        var marketplace = new LedgerMarketplace(Seed, new PostgresRefundLedger(login.DataSource));
+        Assert.Equal(seedPayment! with { RefundedAmount = 200.00m }, await marketplace.GetPaymentAsync("acme", "pay-1001", Ct));
+
+        // It cannot change the ledger, read any other table, refund through the writer or create a table.
+        string[] denied =
+        [
+            "INSERT INTO marketplace_payment_refunds VALUES ('acme', 'pay-1002', 1.00, now())",
+            "UPDATE marketplace_payment_refunds SET refunded_amount = 1.00",
+            "DELETE FROM marketplace_payment_refunds",
+            "SELECT count(*) FROM tickets",
+            "SELECT count(*) FROM refund_requests",
+            "SELECT count(*) FROM marketplace_refund_records",
+            "SELECT count(*) FROM marketplace_refund_fencing",
+            "CREATE TABLE public.mkt_reader_probe (id int)",
+            "CREATE TABLE mkt_reader_probe (id int)",
+        ];
+        foreach (var sql in denied)
+        {
+            var exception = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(login.DataSource, sql));
+            Assert.True(exception.SqlState == PostgresErrorCodes.InsufficientPrivilege, $"{sql}: {exception.SqlState}");
+        }
+
+        var writerException = await Assert.ThrowsAsync<PostgresException>(
+            () => new PostgresRefundLedgerWriter(login.DataSource, Seed).RefundPaymentsAsync(Acme("k-2", 100.00m), Ct));
+        Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, writerException.SqlState);
+
+        Assert.Equal(["acme/pay-1001=200.00"], await LedgerRowsAsync(schema));
+        Assert.Equal(["acme/k-1 ord-1001 usr-1001 [pay-1001] 200.00 USD HeldFunds"], await RecordRowsAsync(schema));
+    }
+
     private static void SkipUnlessOptedIn() =>
         Assert.SkipUnless(Environment.GetEnvironmentVariable(OptInVariable) == "1", SkipReason);
 
@@ -311,6 +359,12 @@ public class PostgresRefundLedgerIntegrationTests
         }
 
         return rows;
+    }
+
+    private static async Task ExecuteAsync(NpgsqlDataSource dataSource, string sql)
+    {
+        await using var command = dataSource.CreateCommand(sql);
+        await command.ExecuteNonQueryAsync(Ct);
     }
 
     private static async Task<long?> HighestTokenAsync(TempSchema schema)
@@ -356,6 +410,21 @@ public class PostgresRefundLedgerIntegrationTests
 
         public Instance NewReader() => new(NpgsqlDataSource.Create(_connectionString));
 
+        /// <summary>Creates a login in <c>supportpilot_marketplace_reader</c> that resolves tables in this schema.</summary>
+        public async Task<ReaderLogin> CreateReaderLoginAsync()
+        {
+            var role = $"mkt_reader_{Guid.NewGuid():N}";
+            var password = Guid.NewGuid().ToString("N");
+            await using (var create = _admin.CreateCommand(
+                $"CREATE ROLE {role} LOGIN PASSWORD '{password}' IN ROLE supportpilot_marketplace_reader"))
+            {
+                await create.ExecuteNonQueryAsync(Ct);
+            }
+
+            var builder = new NpgsqlConnectionStringBuilder(_connectionString) { Username = role, Password = password };
+            return new ReaderLogin(_admin, role, NpgsqlDataSource.Create(builder.ConnectionString));
+        }
+
         public static async Task<TempSchema> CreateAsync()
         {
             var baseConnectionString = BaseConnectionString();
@@ -394,6 +463,20 @@ public class PostgresRefundLedgerIntegrationTests
 
             var port = Environment.GetEnvironmentVariable("POSTGRES_PORT");
             return $"Host=localhost;Port={(string.IsNullOrWhiteSpace(port) ? "5432" : port)};Database=supportpilot;Username=supportpilot;Password=supportpilot";
+        }
+    }
+
+    /// <summary>A test-only login in the reader role. Dropping it closes its connections, then drops the role.</summary>
+    private sealed class ReaderLogin(NpgsqlDataSource admin, string role, NpgsqlDataSource dataSource) : IAsyncDisposable
+    {
+        public NpgsqlDataSource DataSource { get; } = dataSource;
+
+        public async ValueTask DisposeAsync()
+        {
+            await DataSource.DisposeAsync();
+            // DROP OWNED removes anything the role should never have been able to create.
+            await using var drop = admin.CreateCommand($"DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}");
+            await drop.ExecuteNonQueryAsync(CancellationToken.None);
         }
     }
 }
