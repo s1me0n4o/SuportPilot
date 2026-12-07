@@ -67,7 +67,7 @@ public class RefundExecutorTests
             new FakeRefundExecutionStore.ExecutionRow(refund.Id, "acme", 1, Now, RefundRequestStatus.Executed, "refunded", null, 450.00m, "USD"),
             Assert.Single(store.Executions));
         Assert.Contains($"Refund request {refund.Id} for tenant acme: executed, now Executed", logs.AllText);
-        Assert.DoesNotContain("450.00", logs.AllText);
+        LogAssert.DoesNotContainNumber("450.00", logs.AllText);
         Assert.DoesNotContain("Warning:", logs.AllText);
     }
 
@@ -89,8 +89,8 @@ public class RefundExecutorTests
             call);
         Assert.Equal(["pay-1001"], call.PaymentIds);
         Assert.Equal(225.00m, Assert.Single(store.Executions).Amount);
-        Assert.DoesNotContain("225", logs.AllText);
-        Assert.DoesNotContain("450", logs.AllText);
+        LogAssert.DoesNotContainNumber("225", logs.AllText);
+        LogAssert.DoesNotContainNumber("450", logs.AllText);
     }
 
     [Fact]
@@ -816,7 +816,7 @@ public class RefundExecutorTests
     private static void AssertNoSensitiveLogs(CapturingLoggerProvider logs)
     {
         Assert.DoesNotContain(SecretDetail, logs.AllText);
-        Assert.DoesNotContain("450.00", logs.AllText);
+        LogAssert.DoesNotContainNumber("450.00", logs.AllText);
         Assert.DoesNotContain("Exception:", logs.AllText);
     }
 

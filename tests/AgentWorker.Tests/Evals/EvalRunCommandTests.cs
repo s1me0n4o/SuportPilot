@@ -160,7 +160,7 @@ public class EvalRunCommandTests
         Assert.DoesNotContain(SentinelApiKey, text);
         Assert.DoesNotContain(RetrievalOptionsTests.SentinelToken, text);
         Assert.DoesNotContain(ModelOptionsTests.SentinelMarketplacePassword, text);
-        Assert.DoesNotContain("999", text);
+        LogAssert.DoesNotContainNumber("999", text);
         Assert.Empty(agent.Tickets);
         Assert.False(File.Exists(output));
     }

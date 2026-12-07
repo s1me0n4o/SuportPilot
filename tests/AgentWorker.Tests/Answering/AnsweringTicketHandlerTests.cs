@@ -245,7 +245,7 @@ public class AnsweringTicketHandlerTests
         var logs = provider.AllText;
         Assert.Contains($"Ticket {Ticket.TicketId} for tenant acme: {logged}", logs);
         Assert.DoesNotContain("ord-1001", logs);
-        Assert.DoesNotContain("450", logs);
+        LogAssert.DoesNotContainNumber("450", logs);
         Assert.DoesNotContain("secret", logs);
     }
 

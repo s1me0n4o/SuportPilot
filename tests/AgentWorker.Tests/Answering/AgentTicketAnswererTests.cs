@@ -1211,7 +1211,7 @@ public class AgentTicketAnswererTests
         var logs = provider.AllText;
         Assert.Contains("outcome refund_proposed", logs);
         Assert.DoesNotContain("ord-1001", logs);
-        Assert.DoesNotContain("450", logs);
+        LogAssert.DoesNotContainNumber("450", logs);
         Assert.DoesNotContain(RefundReason, logs);
 
         var refundClient = new FakeChatClient();

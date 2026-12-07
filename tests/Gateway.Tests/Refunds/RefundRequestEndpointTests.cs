@@ -200,7 +200,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Contains(expected.ToString(), line);
         Assert.Contains(TestApiKeys.AcmeApproverName, line);
         Assert.DoesNotContain(Reason, logs.AllText);
-        Assert.DoesNotContain("450", logs.AllText);
+        LogAssert.DoesNotContainNumber("450", logs.AllText);
     }
 
     [Theory]
@@ -312,7 +312,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Contains("awaiting_second_approval", line);
         Assert.Contains(TestApiKeys.AcmeApproverName, line);
         Assert.DoesNotContain(Reason, logs.AllText);
-        Assert.DoesNotContain("450", logs.AllText);
+        LogAssert.DoesNotContainNumber("450", logs.AllText);
     }
 
     [Fact]
@@ -545,8 +545,8 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Equal(225.00m, Assert.Single(store.DecideCalls).Amount);
         Assert.Equal((RefundRequestStatus.Approved, 225.00m), (store.Get(request.Id).Status, store.Get(request.Id).ApprovedAmount));
         // The amount is never logged.
-        Assert.DoesNotContain("225", logs.AllText);
-        Assert.DoesNotContain("450", logs.AllText);
+        LogAssert.DoesNotContainNumber("225", logs.AllText);
+        LogAssert.DoesNotContainNumber("450", logs.AllText);
     }
 
     [Theory]
@@ -750,8 +750,8 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Single(store.Decisions);
         Assert.Equal((RefundRequestStatus.Pending, 300.00m), (store.Get(request.Id).Status, store.Get(request.Id).ApprovedAmount));
         Assert.Contains(logs.Lines, line => line.Contains("amount_differs", StringComparison.Ordinal));
-        Assert.DoesNotContain("300", logs.AllText);
-        Assert.DoesNotContain("250", logs.AllText);
+        LogAssert.DoesNotContainNumber("300", logs.AllText);
+        LogAssert.DoesNotContainNumber("250", logs.AllText);
 
         using var same = await ApproveAsync(client, request.Id, TestApiKeys.AcmeSecondApprover, """{"amount": 300}""");
 
@@ -902,7 +902,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         await AssertUnavailableAsync(response);
         Assert.Equal(225.00m, Assert.Single(store.DecideCalls).Amount);
         Assert.DoesNotContain(SecretDetail, logs.AllText);
-        Assert.DoesNotContain("225", logs.AllText);
+        LogAssert.DoesNotContainNumber("225", logs.AllText);
     }
 
     [Theory]
@@ -1170,7 +1170,7 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
         Assert.Empty(store.Decisions);
         Assert.Equal(RefundRequestStatus.Pending, store.Get(request.Id).Status);
         Assert.Contains(logs.Lines, line => line.Contains(RefundRequestEndpoints.AmountExceedsRemainingCode, StringComparison.Ordinal));
-        Assert.DoesNotContain("225", logs.AllText);
+        LogAssert.DoesNotContainNumber("225", logs.AllText);
 
         using var approved = await ApproveAsync(client, request.Id, TestApiKeys.AcmeApprover, """{"amount": 225.00}""");
 

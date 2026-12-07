@@ -93,7 +93,7 @@ public class MarketplaceWriteToolsTests
         Assert.Contains("proposed", entry.Message);
         Assert.DoesNotContain("proposed_clawback", entry.Message);
         Assert.DoesNotContain("ord-1001", entry.Message);
-        Assert.DoesNotContain("450", entry.Message);
+        LogAssert.DoesNotContainNumber("450", entry.Message);
         Assert.DoesNotContain("logo", entry.Message, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -129,7 +129,7 @@ public class MarketplaceWriteToolsTests
         Assert.Contains("proposed_clawback", entry.Message);
         Assert.Contains("acme", entry.Message);
         Assert.DoesNotContain("ord-1008", entry.Message);
-        Assert.DoesNotContain("250", entry.Message);
+        LogAssert.DoesNotContainNumber("250", entry.Message);
         Assert.DoesNotContain("logo", entry.Message, StringComparison.OrdinalIgnoreCase);
     }
 
