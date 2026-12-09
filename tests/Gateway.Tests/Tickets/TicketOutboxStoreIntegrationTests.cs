@@ -26,9 +26,11 @@ public class TicketOutboxStoreIntegrationTests
         await schema.MigrateAsync();
         var ticketStore = new PostgresTicketStore(schema.DataSource);
         var oldest = await AddAsync(ticketStore, Cutoff.AddMinutes(-5), "acme");
-        // Two tickets with the same created_at come in id order.
+        // Two tickets with the same created_at come in id order, not insertion order. Two v7 ids made in the same
+        // millisecond differ only in random bits, so order the pair the way PostgreSQL compares uuids (byte by byte,
+        // the same as the ordinal order of the lowercase hex strings).
         var sameTime = Cutoff.AddMinutes(-3);
-        var (sameFirst, sameSecond) = (Guid.CreateVersion7(), Guid.CreateVersion7());
+        var (sameFirst, sameSecond) = InUuidOrder(Guid.CreateVersion7(), Guid.CreateVersion7());
         var sameB = await AddAsync(ticketStore, sameTime, "globex", sameSecond);
         var sameA = await AddAsync(ticketStore, sameTime, "acme", sameFirst);
         var atCutoff = await AddAsync(ticketStore, Cutoff, "acme");
@@ -154,6 +156,10 @@ public class TicketOutboxStoreIntegrationTests
 
         Assert.Equal(first, await schema.ReadPublishedAtAsync(ticket.TicketId));
     }
+
+    /// <summary>The two ids with the smaller one in PostgreSQL's uuid order first.</summary>
+    private static (Guid First, Guid Second) InUuidOrder(Guid a, Guid b) =>
+        string.CompareOrdinal(a.ToString(), b.ToString()) <= 0 ? (a, b) : (b, a);
 
     private static async Task<TicketSubmitted> AddAsync(PostgresTicketStore store, DateTimeOffset createdAt, string tenantId, Guid? id = null)
     {
