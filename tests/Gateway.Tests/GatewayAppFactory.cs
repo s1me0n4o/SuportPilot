@@ -71,11 +71,28 @@ public sealed class FakeMigrationRunner : IMigrationRunner
 
     public Exception? ExceptionToThrow { get; init; }
 
+    /// <summary>When set, <see cref="ExceptionToThrow"/> is thrown only after this task completes.</summary>
+    public Task? ThrowAfter { get; init; }
+
     public Task<IReadOnlyList<Migration>> MigrateAsync(CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _calls);
-        return ExceptionToThrow is null
-            ? Task.FromResult<IReadOnlyList<Migration>>([])
-            : Task.FromException<IReadOnlyList<Migration>>(ExceptionToThrow);
+        if (ExceptionToThrow is null)
+        {
+            return Task.FromResult<IReadOnlyList<Migration>>([]);
+        }
+
+        return ThrowAfter is null
+            ? Task.FromException<IReadOnlyList<Migration>>(ExceptionToThrow)
+            : ThrowAfterAsync(ThrowAfter, ExceptionToThrow, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<Migration>> ThrowAfterAsync(
+        Task gate,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken);
+        throw exception;
     }
 }
