@@ -626,7 +626,7 @@ public class RefundRequestStoreIntegrationTests
             await legacy.ExecuteNonQueryAsync(Ct);
         }
 
-        Assert.Equal([10, 11, 12], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
+        Assert.Equal([10, 11, 12, 13], (await MigrateAsync(schema.DataSource)).Select(migration => migration.Version));
         var store = Store(schema.DataSource, threshold: 100m);
 
         Assert.Equal(450.00m, Assert.Single(await store.ListPendingAsync("acme", 100, Ct)).ApprovedAmount);

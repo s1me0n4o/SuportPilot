@@ -33,7 +33,7 @@ public class MigrationCatalogTests
     {
         var embedded = MigrationCatalog.Embedded;
 
-        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], embedded.Select(migration => migration.Version));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], embedded.Select(migration => migration.Version));
     }
 
     [Fact]
@@ -336,6 +336,28 @@ public class MigrationCatalogTests
         Assert.DoesNotContain("GRANT CREATE", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("GRANT ALL", twelfth.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("public.", twelfth.Sql);
+    }
+
+    [Fact]
+    public void Embedded_ThirteenthMigrationAddsTicketPublishedAt()
+    {
+        var thirteenth = MigrationCatalog.Embedded[12];
+
+        Assert.Equal(13, thirteenth.Version);
+        Assert.Equal("add_ticket_published_at", thirteenth.Name);
+        Assert.Contains("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS published_at timestamptz NULL;", thirteenth.Sql);
+        Assert.Contains("UPDATE tickets SET published_at = created_at WHERE published_at IS NULL;", thirteenth.Sql);
+        Assert.Contains(
+            "CREATE INDEX IF NOT EXISTS ix_tickets_unpublished ON tickets (created_at, id) WHERE published_at IS NULL;",
+            thirteenth.Sql);
+        // The column exists before the backfill, and the backfill runs before the index, so the index starts empty.
+        Assert.True(
+            thirteenth.Sql.IndexOf("ADD COLUMN", StringComparison.Ordinal) < thirteenth.Sql.IndexOf("UPDATE tickets", StringComparison.Ordinal));
+        Assert.True(
+            thirteenth.Sql.IndexOf("UPDATE tickets", StringComparison.Ordinal) < thirteenth.Sql.IndexOf("CREATE INDEX", StringComparison.Ordinal));
+        // Migrations run in a transaction, where CREATE INDEX CONCURRENTLY is not allowed.
+        Assert.DoesNotContain("CONCURRENTLY", thirteenth.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("public.", thirteenth.Sql);
     }
 
     [Fact]
