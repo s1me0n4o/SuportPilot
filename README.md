@@ -74,7 +74,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - Named approvers: every `RefundApprover` key names the one person who holds it (`Approver`), and that person, not the key, is recorded as `decidedBy`. One key per person and tenant; approver keys are never shared.
 - Two approvers above a threshold: per tenant and currency, a refund whose order total (what the order's earlier requests refunded or reserved, plus this request) is above `Refunds:SecondApprovalThresholds` needs two different approvers, so splitting an order does not lower it. A clawback of a payment already released to the freelancer always needs two. Every applied decision is written to the append-only `refund_decisions` audit table.
 - Rate limiting per tenant (planned for `/tickets`); `/refund-requests` already has a fixed-window limit per API key (`429` over the limit).
-- Publishes tickets to RabbitMQ and returns immediately (async processing).
+- Stores each ticket, publishes it to RabbitMQ and returns immediately (async processing). The stored row is its own outbox entry: a background relay publishes every ticket whose publish failed, so a stored ticket is always delivered (at least once).
 
 ### `.NET` — Agent Worker (`src/AgentWorker`)
 - Consumes tickets from RabbitMQ and runs the agent loop with tool calling.
@@ -391,6 +391,24 @@ curl -s http://localhost:5270/tickets/<id> -H "X-Api-Key: $SUPPORTPILOT_API_KEY"
 ```
 
 `GET /tickets/{id}` only returns the key's own tenant's tickets: an unknown id and another tenant's ticket both get the same empty 404.
+
+**Ticket flow and the outbox.** `POST /tickets` stores the ticket as `Pending` with `published_at` NULL (migration 0013), publishes `TicketSubmitted` to the `supportpilot.tickets.submitted` queue with publisher confirms, then sets `published_at`. Storing and publishing share `Tickets:DependencyTimeout`. When the store fails or times out, the answer is `503` and nothing is published: nothing was accepted, so the client may retry. Once the ticket is stored, the answer is always `202` with its id and `Location`, even when the publish fails or times out (or the broker took it but setting `published_at` failed). The ticket is accepted and will be delivered, and a retry would only create a second ticket. The Gateway logs a Warning with the ticket and tenant ids and the exception type, never the exception message, subject or body. The `TicketOutboxRelayService` in every Gateway then claims, each poll, the oldest `Pending` tickets whose `published_at` is NULL and that were created at least `Tickets:DependencyTimeout` ago (so an inline publish that may still be running is left alone). It publishes them oldest first, sets `published_at` after each confirmed publish and commits. The rows are claimed with `FOR UPDATE SKIP LOCKED`, so several Gateways can run the relay without publishing the same ticket at the same time; no lease is needed. The first failed or timed-out publish ends that poll's publishing (the broker is likely down); what was published before it is committed, and the rest waits for the next poll. **Delivery is at-least-once:** a ticket can be published twice (the inline publish reached the broker but the mark failed, a publish timed out after the broker took it, or the relay's commit failed). The Agent Worker skips a ticket that is no longer `Pending`, so a duplicate message is harmless, but two copies processed at the same time can both run the model (only one answer is saved).
+
+The `Tickets:Outbox` settings are read at startup:
+
+| Setting | Default | Range |
+|---|---|---|
+| `Enabled` | `true` | runs the relay in this Gateway |
+| `PollInterval` | `00:00:05` | 1 second to 1 hour |
+| `BatchSize` | `50` | 1-500 tickets per poll, oldest first, across all tenants |
+
+For example `Tickets__Outbox__Enabled=false` in the environment. The Gateway refuses to start on a value out of range. Each claim, publish, mark and commit is bounded by `Tickets:DependencyTimeout`.
+
+**Backfill:** migration 0013 marks every ticket stored before it as published (`published_at = created_at`), so the relay does not resend history. Tickets that were stored but never published before the upgrade (the old `503` on a publish failure), or `Pending` tickets the Agent Worker dead-lettered, are therefore not resent automatically. To republish one ticket by hand, clear its mark and the relay publishes it on its next poll:
+
+```sql
+UPDATE tickets SET published_at = NULL WHERE id = '<id>' AND status = 'Pending';
+```
 
 The MCP server speaks MCP over stdio and opens no network port: the Agent Worker starts one server process per ticket. The ticket context is configuration set at launch, `Ticket:TenantId` (the tenant slug) and `Ticket:RequesterId` (the requester's marketplace user id), and the server refuses to start when either is missing or invalid. It also needs `ConnectionStrings:Marketplace`, a PostgreSQL connection string for the refund ledger (the Agent Worker passes it as the `ConnectionStrings__Marketplace` environment variable); it refuses to start when it is missing or does not parse, and the error names the key, never the value. Stdout carries the protocol, so all logs go to stderr. To try it by hand, run it and send JSON-RPC lines on stdin (or point an MCP client such as the MCP Inspector at the same command):
 
