@@ -48,10 +48,12 @@ public class GatewayMigrationStartupTests
     public void Gateway_RegistersPostgresRunnerAndStartupService()
     {
         // A plain factory (no fake runner): resolving the runner must not connect. Refund execution is off too, or its
-        // poller would take the real refund executor lease while the opt-in lease tests run.
+        // poller would take the real refund executor lease while the opt-in lease tests run, and so is the ticket outbox
+        // relay, or it would publish the dev database's unpublished tickets.
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
             .UseSetting("Database:MigrateOnStartup", "false")
-            .UseSetting("Refunds:Execution:Enabled", "false"));
+            .UseSetting("Refunds:Execution:Enabled", "false")
+            .UseSetting("Tickets:Outbox:Enabled", "false"));
 
         Assert.IsType<PostgresMigrationRunner>(factory.Services.GetRequiredService<IMigrationRunner>());
         Assert.Contains(
