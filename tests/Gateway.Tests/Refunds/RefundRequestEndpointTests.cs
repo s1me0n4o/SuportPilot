@@ -1069,6 +1069,184 @@ public class RefundRequestEndpointTests : IClassFixture<GatewayAppFactory>
             && line.Contains("CanceledException", StringComparison.Ordinal));
     }
 
+    private const string TicketSubject = "Refund for ord-1001";
+    private const string TicketBody = "The freelancer missed the deadline.\n<script>alert(1)</script>";
+
+    private static string TicketPath(Guid id) => $"{RefundRequestEndpoints.Path}/{id}/ticket";
+
+    private static RefundTicketView Ticket(RefundRequestView request) =>
+        new(request.TicketId, request.RequesterId, TicketSubject, TicketBody, Created.AddMinutes(-5));
+
+    [Fact]
+    public async Task GetTicket_ReturnsTheRequestsTicketText()
+    {
+        // A decided request's ticket is readable too.
+        var request = Request(status: RefundRequestStatus.Approved, decidedAt: Now, decidedBy: "someone");
+        var store = new FakeRefundRequestStore().Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store);
+
+        using var message = new HttpRequestMessage(HttpMethod.Get, $"{TicketPath(request.Id)}?tenantId={Other}");
+        message.Headers.Add(ApiKeyAuthenticationHandler.HeaderName, TestApiKeys.AcmeApprover);
+        message.Headers.Add("X-Tenant-Id", Other);
+        using var response = await client.SendAsync(message, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(
+            ["ticketId", "requesterId", "subject", "body", "createdAt"],
+            root.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(request.TicketId, root.GetProperty("ticketId").GetGuid());
+        Assert.Equal("usr-1001", root.GetProperty("requesterId").GetString());
+        Assert.Equal(TicketSubject, root.GetProperty("subject").GetString());
+        Assert.Equal(TicketBody, root.GetProperty("body").GetString());
+        Assert.Equal(Created.AddMinutes(-5), root.GetProperty("createdAt").GetDateTimeOffset());
+        Assert.Equal((request.Id, Acme), Assert.Single(store.TicketCalls));
+    }
+
+    [Fact]
+    public async Task GetTicket_UnknownId_Returns404()
+    {
+        var store = new FakeRefundRequestStore();
+        using var client = CreateClient(store);
+        var id = Guid.CreateVersion7();
+
+        using var response = await SendAsync(client, "GET", TicketPath(id), TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal((id, Acme), Assert.Single(store.TicketCalls));
+    }
+
+    [Fact]
+    public async Task GetTicket_OtherTenantsRequest_Returns404()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Other, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal((request.Id, Acme), Assert.Single(store.TicketCalls));
+
+        // The owning tenant's approver reads it.
+        using var own = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.OtherApprover);
+        Assert.Equal(HttpStatusCode.OK, own.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("not-a-guid")]
+    [InlineData("123")]
+    public async Task GetTicket_NonGuidId_Gets404WithoutCallingStore(string id)
+    {
+        var store = new FakeRefundRequestStore();
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(client, "GET", $"{RefundRequestEndpoints.Path}/{id}/ticket", TestApiKeys.AcmeApprover);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Empty(store.TicketCalls);
+    }
+
+    [Fact]
+    public async Task GetTicket_NoKey_Returns401()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store);
+
+        foreach (var key in new string?[] { null, "", "sp_unknown-key", TestApiKeys.AcmeApprover[..^1] + "x" })
+        {
+            using var response = await SendAsync(client, "GET", TicketPath(request.Id), key);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        }
+
+        Assert.Empty(store.TicketCalls);
+    }
+
+    [Fact]
+    public async Task GetTicket_TicketsKey_Returns403()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store);
+
+        using var response = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.Acme);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Empty(store.TicketCalls);
+    }
+
+    [Fact]
+    public async Task GetTicket_StoreThrows_Returns503WithoutTicketTextInLogs()
+    {
+        var logs = new CapturingLoggerProvider();
+        var request = Request();
+        var store = new FakeRefundRequestStore
+        {
+            ExceptionToThrow = new InvalidOperationException(SecretDetail + " " + TicketSubject + " " + TicketBody),
+        }.Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store, loggerProvider: logs);
+
+        using var response = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeApprover);
+
+        await AssertUnavailableAsync(response);
+        await AssertProblemAsync(response, HttpStatusCode.ServiceUnavailable, RefundRequestEndpoints.TicketUnavailableTitle);
+        Assert.Equal("The ticket could not be read. Try again later.", RefundRequestEndpoints.TicketUnavailableTitle);
+        var error = Assert.Single(logs.Lines, line => line.StartsWith("Error:", StringComparison.Ordinal));
+        Assert.Contains(request.Id.ToString(), error);
+        Assert.Contains(Acme, error);
+        Assert.Contains(typeof(InvalidOperationException).FullName!, error);
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+        Assert.DoesNotContain(TicketSubject, logs.AllText);
+        Assert.DoesNotContain("The freelancer missed the deadline.", logs.AllText);
+        Assert.DoesNotContain("<script>", logs.AllText);
+    }
+
+    [Fact]
+    public async Task GetTicket_StoreTimesOut_Returns503()
+    {
+        var logs = new CapturingLoggerProvider();
+        var request = Request();
+        var store = new FakeRefundRequestStore { WaitUntilCancelled = true }.Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store, TimeSpan.FromMilliseconds(200), logs);
+
+        var stopwatch = Stopwatch.StartNew();
+        using var response = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeApprover);
+        stopwatch.Stop();
+
+        await AssertProblemAsync(response, HttpStatusCode.ServiceUnavailable, RefundRequestEndpoints.TicketUnavailableTitle);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4), $"Took {stopwatch.Elapsed}.");
+        Assert.True(store.ObservedCancellation);
+        Assert.Contains(logs.Lines, line => line.StartsWith("Error:", StringComparison.Ordinal)
+            && line.Contains("CanceledException", StringComparison.Ordinal)
+            && line.Contains(request.Id.ToString(), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GetTicket_CountsAgainstApproverRateLimit()
+    {
+        var request = Request();
+        var store = new FakeRefundRequestStore().Add(Acme, request).AddTicket(request.Id, Ticket(request));
+        using var client = CreateClient(store, settings: RateLimitOfTwo);
+
+        using var list = await SendAsync(client, "GET", RefundRequestEndpoints.Path, TestApiKeys.AcmeApprover);
+        using var ticket = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeApprover);
+        using var limited = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeApprover);
+        using var otherKey = await SendAsync(client, "GET", TicketPath(request.Id), TestApiKeys.AcmeSecondApprover);
+
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, ticket.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, otherKey.StatusCode);
+        Assert.Equal(2, store.TicketCalls.Count);
+    }
+
     [Fact]
     public void Services_RegisterPostgresStore()
     {

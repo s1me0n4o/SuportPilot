@@ -16,6 +16,8 @@ namespace SupportPilot.Gateway.Refunds;
 /// <c>{}</c>, approves the full amount); every approval of one request must approve the same amount, and never more than
 /// the order still has to refund (<see cref="AmountExceedsRemainingCode"/>). The list and decision responses show what
 /// the order has already been refunded and what remains, read from the live marketplace (null when the read fails).
+/// <c>GET /refund-requests/{id}/ticket</c> returns the subject and body of the ticket behind a request, so an approver
+/// can check the request's reason against what the customer wrote.
 /// </summary>
 public static partial class RefundRequestEndpoints
 {
@@ -26,6 +28,7 @@ public static partial class RefundRequestEndpoints
     public const string SameApproverTitle = "A second, different approver must approve this refund request.";
     public const string ListUnavailableTitle = "The refund requests could not be read. Try again later.";
     public const string DecideUnavailableTitle = "The refund request could not be decided. Try again later.";
+    public const string TicketUnavailableTitle = "The ticket could not be read. Try again later.";
     public const string AmountTooHighTitle = "The approved amount must be more than zero and at most the requested amount.";
     public const string AmountDiffersTitle =
         "Every approval must approve the same amount. Approve the amount of the first approval, or reject the request.";
@@ -51,6 +54,7 @@ public static partial class RefundRequestEndpoints
         group.MapPost("/{id:guid}/approve", ApproveAsync)
             .WithMetadata(new RequestSizeLimitAttribute(MaxApproveBodySize));
         group.MapPost("/{id:guid}/reject", RejectAsync);
+        group.MapGet("/{id:guid}/ticket", GetTicketAsync);
         return app;
     }
 
@@ -152,6 +156,33 @@ public static partial class RefundRequestEndpoints
 
     private static IResult InvalidBody(string message) =>
         Results.ValidationProblem(new Dictionary<string, string[]> { [AmountKey] = [message] });
+
+    /// <summary>
+    /// The ticket behind the tenant's refund request, so an approver can check the request's reason against what the
+    /// customer wrote. The same bodiless 404 for an unknown id and for another tenant's request.
+    /// </summary>
+    private static async Task<IResult> GetTicketAsync(
+        HttpContext context, Guid id, IRefundRequestStore store, IOptions<TicketOptions> options, ILoggerFactory loggerFactory)
+    {
+        var tenantId = TenantClaims.GetTenantId(context.User);
+
+        var requestAborted = context.RequestAborted;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+        timeout.CancelAfter(options.Value.DependencyTimeout);
+
+        RefundTicketView? ticket;
+        try
+        {
+            ticket = await store.GetTicketAsync(id, tenantId, timeout.Token);
+        }
+        catch (Exception exception) when (!requestAborted.IsCancellationRequested)
+        {
+            LogTicketNotRead(loggerFactory.CreateLogger(LoggerCategory), id, tenantId, exception.GetType().FullName);
+            return Results.Problem(title: TicketUnavailableTitle, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        return ticket is null ? Results.NotFound() : Results.Ok(RefundTicketResponse.From(ticket));
+    }
 
     private static async Task<IResult> ListAsync(
         HttpContext context,
@@ -300,6 +331,10 @@ public static partial class RefundRequestEndpoints
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Refund requests for tenant {TenantId} could not be listed ({ErrorType}).")]
     private static partial void LogNotListed(ILogger logger, string tenantId, string? errorType);
+
+    // Never the subject, the body or the exception message: they can hold customer text.
+    [LoggerMessage(Level = LogLevel.Error, Message = "Refund request {RequestId} for tenant {TenantId}: the ticket could not be read ({ErrorType}).")]
+    private static partial void LogTicketNotRead(ILogger logger, Guid requestId, string tenantId, string? errorType);
 }
 
 /// <summary>

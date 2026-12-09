@@ -98,6 +98,14 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         """;
 
+    // The ticket must belong to the request's tenant too: a request never shows another tenant's ticket.
+    private const string SelectTicketSql = """
+        SELECT t.id, t.requester_id, t.subject, t.body, t.created_at
+        FROM refund_requests r
+        JOIN tickets t ON t.id = r.ticket_id AND t.tenant_id = r.tenant_id
+        WHERE r.id = $1 AND r.tenant_id = $2
+        """;
+
     private readonly NpgsqlDataSource _dataSource;
     private readonly RefundApprovalPolicy _policy;
     private readonly IRefundBalanceReader _balances;
@@ -132,6 +140,26 @@ public sealed class PostgresRefundRequestStore : IRefundRequestStore
         }
 
         return requests;
+    }
+
+    public async Task<RefundTicketView?> GetTicketAsync(Guid requestId, string tenantId, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand(SelectTicketSql);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = requestId, NpgsqlDbType = NpgsqlDbType.Uuid });
+        command.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenantId, NpgsqlDbType = NpgsqlDbType.Text });
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new RefundTicketView(
+            reader.GetGuid(reader.GetOrdinal("id")),
+            reader.GetString(reader.GetOrdinal("requester_id")),
+            reader.GetString(reader.GetOrdinal("subject")),
+            reader.GetString(reader.GetOrdinal("body")),
+            reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("created_at")));
     }
 
     public async Task<RefundDecisionResult> DecideAsync(RefundDecisionCommand command, CancellationToken cancellationToken)
