@@ -19,6 +19,7 @@ namespace SupportPilot.Gateway.Tests.Refunds;
 internal sealed class FakeRefundRequestStore : IRefundRequestStore
 {
     private readonly ConcurrentDictionary<Guid, (string TenantId, RefundRequestView Request)> _requests = new();
+    private readonly ConcurrentDictionary<Guid, RefundTicketView> _tickets = new();
     private readonly Lock _lock = new();
 
     public Exception? ExceptionToThrow { get; init; }
@@ -37,6 +38,8 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
 
     public ConcurrentQueue<RefundDecisionCommand> DecideCalls { get; } = new();
 
+    public ConcurrentQueue<(Guid RequestId, string TenantId)> TicketCalls { get; } = new();
+
     /// <summary>One entry per applied decision, like a <c>refund_decisions</c> row.</summary>
     public ConcurrentQueue<(RefundDecisionCommand Command, RefundRequestStatus ResultingStatus)> Decisions { get; } = new();
 
@@ -46,7 +49,25 @@ internal sealed class FakeRefundRequestStore : IRefundRequestStore
         return this;
     }
 
+    /// <summary>Sets the ticket behind <paramref name="requestId"/>; a request without one has no readable ticket.</summary>
+    public FakeRefundRequestStore AddTicket(Guid requestId, RefundTicketView ticket)
+    {
+        _tickets[requestId] = ticket;
+        return this;
+    }
+
     public RefundRequestView Get(Guid id) => _requests[id].Request;
+
+    public async Task<RefundTicketView?> GetTicketAsync(Guid requestId, string tenantId, CancellationToken cancellationToken)
+    {
+        TicketCalls.Enqueue((requestId, tenantId));
+        await FailIfConfiguredAsync(cancellationToken);
+
+        return _requests.TryGetValue(requestId, out var entry) && entry.TenantId == tenantId
+            && _tickets.TryGetValue(requestId, out var ticket)
+            ? ticket
+            : null;
+    }
 
     public async Task<IReadOnlyList<RefundRequestView>> ListPendingAsync(string tenantId, int limit, CancellationToken cancellationToken)
     {

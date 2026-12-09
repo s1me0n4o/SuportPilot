@@ -938,6 +938,34 @@ public class RefundRequestStoreIntegrationTests
     }
 
     [Fact]
+    public async Task GetTicket_ReturnsOwnTenantsTicketOnly()
+    {
+        SkipUnlessOptedIn();
+        await using var schema = await TempSchema.CreateAsync();
+        await MigrateAsync(schema.DataSource);
+        var start = Utc();
+        var ticket = new Ticket(Guid.CreateVersion7(), "acme", "usr-1001", "Refund ✓", "Line one\n<script>alert(1)</script>", TicketStatus.Pending, start);
+        await new PostgresTicketStore(schema.DataSource).AddAsync(ticket, Ct);
+        var otherTicket = await AddTicketAsync(schema.DataSource, "globex");
+        var own = await InsertAsync(schema.DataSource, "acme", ticket.Id, "ord-1", "Pending", Utc());
+        var decided = await InsertAsync(schema.DataSource, "acme", ticket.Id, "ord-2", "Rejected", Utc(), decidedAt: Utc(), decidedBy: "jane");
+        var globex = await InsertAsync(schema.DataSource, "globex", otherTicket, "ord-1", "Pending", Utc());
+        // A corrupt row: acme's request names globex's ticket. It must never show that ticket.
+        var crossed = await InsertAsync(schema.DataSource, "acme", otherTicket, "ord-3", "Pending", Utc());
+        var store = Store(schema.DataSource);
+
+        var read = await store.GetTicketAsync(own, "acme", Ct);
+
+        Assert.Equal(new RefundTicketView(ticket.Id, "usr-1001", "Refund ✓", "Line one\n<script>alert(1)</script>", start), read);
+        Assert.Equal(ticket.Id, (await store.GetTicketAsync(decided, "acme", Ct))?.TicketId);
+        Assert.Null(await store.GetTicketAsync(globex, "acme", Ct));
+        Assert.Null(await store.GetTicketAsync(own, "globex", Ct));
+        Assert.Null(await store.GetTicketAsync(crossed, "acme", Ct));
+        Assert.Null(await store.GetTicketAsync(Guid.CreateVersion7(), "acme", Ct));
+        Assert.Equal(otherTicket, (await store.GetTicketAsync(globex, "globex", Ct))?.TicketId);
+    }
+
+    [Fact]
     public async Task Decide_InvalidCommand_ThrowsArgumentException()
     {
         // No database needed: the command is checked before any connection opens.

@@ -22,6 +22,13 @@ public interface IRefundRequestStore
     /// <see cref="ArgumentException"/>.
     /// </summary>
     Task<RefundDecisionResult> DecideAsync(RefundDecisionCommand command, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The ticket behind the tenant's request <paramref name="requestId"/>, whatever the request's status, or null when
+    /// the tenant has no request with this id (another tenant's request included) or the ticket row belongs to another
+    /// tenant than the request.
+    /// </summary>
+    Task<RefundTicketView?> GetTicketAsync(Guid requestId, string tenantId, CancellationToken cancellationToken);
 }
 
 /// <summary>
