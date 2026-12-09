@@ -20,8 +20,8 @@
 
 ## Validation
 
-- Run all checks: `bash factory/checks.sh .` — builds and tests the .NET solution and every `python/*` package with a `tests/` folder.
-- Setup: the .NET 9 SDK (NuGet restore happens in `dotnet build`) and Python 3.12+ with `pytest` installed (`python -m pip install pytest`). Then run `bash factory/checks.sh .`.
+- Run all checks: `bash factory/checks.sh .` — builds and tests the .NET solution, every `python/*` package with a `tests/` folder, and the web app in `web/` (`npm ci` + `npm run check`) when `web/package.json` exists.
+- Setup: the .NET 9 SDK (NuGet restore happens in `dotnet build`) Python 3.12+ with `pytest` installed (`python -m pip install pytest`), and Node.js 22.12+ with npm for `web/`. Then run `bash factory/checks.sh .`.
 
 ## Factory
 
