@@ -9,4 +9,9 @@ public interface ITicketStore
     /// belongs to another tenant).
     /// </summary>
     Task<TicketView?> GetAsync(Guid id, string tenantId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Sets <c>published_at</c> for the ticket when it is still NULL. No-op when already set or unknown.
+    /// </summary>
+    Task MarkPublishedAsync(Guid id, DateTimeOffset publishedAt, CancellationToken cancellationToken);
 }

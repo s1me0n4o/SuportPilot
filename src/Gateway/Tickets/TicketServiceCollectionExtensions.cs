@@ -1,4 +1,5 @@
 using Npgsql;
+using SupportPilot.Gateway.Tickets.Outbox;
 
 namespace SupportPilot.Gateway.Tickets;
 
@@ -9,7 +10,9 @@ public static class TicketServiceCollectionExtensions
 
     /// <summary>
     /// Registers the ticket services. Nothing connects here: connection strings are read and
-    /// connections opened only when a ticket is submitted.
+    /// connections opened only when a ticket is submitted or the outbox relay polls. The
+    /// <see cref="TicketOutboxRelayService"/> is registered only when <c>Tickets:Outbox:Enabled</c> is true (the
+    /// default; read once, here).
     /// </summary>
     public static IServiceCollection AddTickets(this IServiceCollection services, IConfiguration configuration)
     {
@@ -25,6 +28,21 @@ public static class TicketServiceCollectionExtensions
         services.AddSingleton<ITicketStore, PostgresTicketStore>();
         services.AddSingleton<ITicketPublisher>(sp => new RabbitMqTicketPublisher(
             sp.GetRequiredService<IConfiguration>().GetRequiredConnectionString(RabbitMqConnectionName)));
+
+        services.AddOptions<TicketOutboxOptions>()
+            .Bind(configuration.GetSection(TicketOutboxOptions.SectionName))
+            .Validate(
+                options => options.PollInterval >= TicketOutboxOptions.MinPollInterval && options.PollInterval <= TicketOutboxOptions.MaxPollInterval,
+                "Tickets:Outbox:PollInterval must be between 1 second and 1 hour.")
+            .Validate(
+                options => options.BatchSize is >= 1 and <= TicketOutboxOptions.MaxBatchSize,
+                "Tickets:Outbox:BatchSize must be between 1 and 500.")
+            .ValidateOnStart();
+        services.AddSingleton<ITicketOutboxStore, PostgresTicketOutboxStore>();
+        if (TicketOutboxRelayService.IsEnabled(configuration))
+        {
+            services.AddHostedService<TicketOutboxRelayService>();
+        }
 
         return services;
     }

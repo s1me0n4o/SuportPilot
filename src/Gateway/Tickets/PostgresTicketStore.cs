@@ -17,6 +17,8 @@ public sealed class PostgresTicketStore : ITicketStore
 
     private const string SelectSql = "SELECT id, status, answer FROM tickets WHERE id = $1 AND tenant_id = $2";
 
+    private const string MarkPublishedSql = "UPDATE tickets SET published_at = $2 WHERE id = $1 AND published_at IS NULL";
+
     private readonly NpgsqlDataSource _dataSource;
 
     public PostgresTicketStore(NpgsqlDataSource dataSource)
@@ -58,5 +60,18 @@ public sealed class PostgresTicketStore : ITicketStore
             reader.GetGuid(0),
             TicketStatusText.Parse(reader.GetString(1)),
             await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2));
+    }
+
+    public async Task MarkPublishedAsync(Guid id, DateTimeOffset publishedAt, CancellationToken cancellationToken)
+    {
+        await using var command = _dataSource.CreateCommand(MarkPublishedSql);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = id, NpgsqlDbType = NpgsqlDbType.Uuid });
+        command.Parameters.Add(new NpgsqlParameter<DateTimeOffset>
+        {
+            TypedValue = publishedAt.ToUniversalTime(),
+            NpgsqlDbType = NpgsqlDbType.TimestampTz,
+        });
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 }

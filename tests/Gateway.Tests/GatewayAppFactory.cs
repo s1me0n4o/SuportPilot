@@ -14,8 +14,9 @@ namespace SupportPilot.Gateway.Tests;
 /// The Gateway under test, with the migration runner replaced by a fake so no test touches
 /// PostgreSQL (the factory runs in Development, where migrations run on startup), and the
 /// <see cref="TestApiKeys"/> configured unless <see cref="ConfigureApiKeys"/> is false. Refund execution is off, so
-/// no background poller touches PostgreSQL or the marketplace. Unless <see cref="UseInMemoryMarketplace"/> is false, the
-/// production ledger marketplace (which reads PostgreSQL) is replaced by the in-memory sample
+/// no background poller touches PostgreSQL or the marketplace. The ticket outbox relay is off too
+/// (<c>Tickets:Outbox:Enabled=false</c>), so endpoint tests never touch PostgreSQL or RabbitMQ in the background.
+/// Unless <see cref="UseInMemoryMarketplace"/> is false, the production ledger marketplace (which reads PostgreSQL) is replaced by the in-memory sample
 /// (<c>AddSampleMarketplaceWithRefunds</c>), so endpoint tests see the seed without a database.
 /// </summary>
 public class GatewayAppFactory : WebApplicationFactory<Program>
@@ -29,6 +30,7 @@ public class GatewayAppFactory : WebApplicationFactory<Program>
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseSetting("Refunds:Execution:Enabled", "false");
+        builder.UseSetting("Tickets:Outbox:Enabled", "false");
 
         if (ConfigureApiKeys)
         {
@@ -69,11 +71,28 @@ public sealed class FakeMigrationRunner : IMigrationRunner
 
     public Exception? ExceptionToThrow { get; init; }
 
+    /// <summary>When set, <see cref="ExceptionToThrow"/> is thrown only after this task completes.</summary>
+    public Task? ThrowAfter { get; init; }
+
     public Task<IReadOnlyList<Migration>> MigrateAsync(CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _calls);
-        return ExceptionToThrow is null
-            ? Task.FromResult<IReadOnlyList<Migration>>([])
-            : Task.FromException<IReadOnlyList<Migration>>(ExceptionToThrow);
+        if (ExceptionToThrow is null)
+        {
+            return Task.FromResult<IReadOnlyList<Migration>>([]);
+        }
+
+        return ThrowAfter is null
+            ? Task.FromException<IReadOnlyList<Migration>>(ExceptionToThrow)
+            : ThrowAfterAsync(ThrowAfter, ExceptionToThrow, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<Migration>> ThrowAfterAsync(
+        Task gate,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken);
+        throw exception;
     }
 }

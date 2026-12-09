@@ -88,6 +88,26 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
+    public async Task Post_ValidTicket_PublishesThenMarksPublished()
+    {
+        var store = new FakeTicketStore();
+        var publisher = new FakeTicketPublisher();
+        using var client = CreateClient(store, publisher);
+
+        var start = DateTimeOffset.UtcNow;
+        using var response = await PostAsync(client, ValidBody());
+        var end = DateTimeOffset.UtcNow;
+
+        var (id, _) = await ReadAcceptedAsync(response);
+        Assert.Equal(id, Assert.Single(publisher.Messages).TicketId);
+        var mark = Assert.Single(store.MarkPublishedCalls);
+        Assert.Equal(id, mark.Id);
+        Assert.InRange(mark.PublishedAt, start, end);
+        Assert.True(store.Sequences[0] < publisher.Sequences[0], "The ticket must be stored before it is published.");
+        Assert.True(publisher.Sequences[0] < mark.Sequence, "The ticket must be published before it is marked published.");
+    }
+
+    [Fact]
     public async Task Post_BodyTenantIdAndId_AreIgnored()
     {
         var store = new FakeTicketStore();
@@ -273,17 +293,51 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
-    public async Task Post_PublishFails_Returns503()
+    public async Task Post_PublishFails_Returns202AndLeavesTicketUnpublished()
     {
+        var logs = new CapturingLoggerProvider();
         var store = new FakeTicketStore();
         var publisher = new FakeTicketPublisher { ExceptionToThrow = new TimeoutException(SecretDetail) };
-        using var client = CreateClient(store, publisher);
+        using var client = CreateClient(store, publisher, loggerProvider: logs);
 
         using var response = await PostAsync(client, ValidBody());
 
-        await AssertUnavailableAsync(response, nameof(TimeoutException));
-        Assert.Single(store.Tickets);
+        var (id, status) = await ReadAcceptedAsync(response);
+        Assert.Equal("Pending", status);
+        Assert.Equal($"/tickets/{id}", response.Headers.Location?.OriginalString);
+        Assert.Equal(id, Assert.Single(store.Tickets).Id);
         Assert.Single(publisher.Messages);
+        Assert.Empty(store.MarkPublishedCalls);
+        var warning = Assert.Single(logs.Lines, line => line.Contains("was stored but not published", StringComparison.Ordinal));
+        Assert.StartsWith("Warning:", warning, StringComparison.Ordinal);
+        Assert.Contains(
+            $"Ticket {id} for tenant {Tenant} was stored but not published ({typeof(TimeoutException).FullName}); the outbox relay will publish it.",
+            warning);
+        Assert.DoesNotContain("could not be accepted", logs.AllText);
+        AssertNoSecretsLogged(logs);
+    }
+
+    [Fact]
+    public async Task Post_MarkPublishedFails_Returns202()
+    {
+        var logs = new CapturingLoggerProvider();
+        var store = new FakeTicketStore { MarkPublishedException = new InvalidOperationException(SecretDetail) };
+        var publisher = new FakeTicketPublisher();
+        using var client = CreateClient(store, publisher, loggerProvider: logs);
+
+        using var response = await PostAsync(client, ValidBody());
+
+        var (id, _) = await ReadAcceptedAsync(response);
+        Assert.Equal($"/tickets/{id}", response.Headers.Location?.OriginalString);
+        Assert.Single(publisher.Messages);
+        Assert.Equal(id, Assert.Single(store.MarkPublishedCalls).Id);
+        var warning = Assert.Single(logs.Lines, line => line.Contains("was published but not marked", StringComparison.Ordinal));
+        Assert.StartsWith("Warning:", warning, StringComparison.Ordinal);
+        Assert.Contains(
+            $"Ticket {id} for tenant {Tenant} was published but not marked ({typeof(InvalidOperationException).FullName}); the outbox relay may publish it again.",
+            warning);
+        Assert.DoesNotContain("was stored but not published", logs.AllText);
+        AssertNoSecretsLogged(logs);
     }
 
     [Fact]
@@ -304,7 +358,7 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
     }
 
     [Fact]
-    public async Task Post_PublishTimesOut_Returns503()
+    public async Task Post_PublishTimesOut_Returns202()
     {
         var store = new FakeTicketStore();
         var publisher = new FakeTicketPublisher { WaitUntilCancelled = true };
@@ -314,10 +368,12 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         using var response = await PostAsync(client, ValidBody());
         stopwatch.Stop();
 
-        await AssertUnavailableAsync(response, nameof(OperationCanceledException));
+        var (id, _) = await ReadAcceptedAsync(response);
+        Assert.Equal($"/tickets/{id}", response.Headers.Location?.OriginalString);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4), $"Took {stopwatch.Elapsed}.");
         Assert.True(publisher.ObservedCancellation);
-        Assert.Single(store.Tickets);
+        Assert.Equal(id, Assert.Single(store.Tickets).Id);
+        Assert.Empty(store.MarkPublishedCalls);
     }
 
     [Fact]
@@ -588,6 +644,13 @@ public class TicketEndpointTests : IClassFixture<GatewayAppFactory>
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{TicketEndpoints.Path}/{id}");
         request.Headers.Add(ApiKeyAuthenticationHandler.HeaderName, apiKey);
         return await client.SendAsync(request, Ct);
+    }
+
+    private static void AssertNoSecretsLogged(CapturingLoggerProvider logs)
+    {
+        Assert.DoesNotContain(SecretDetail, logs.AllText);
+        Assert.DoesNotContain(Subject, logs.AllText);
+        Assert.DoesNotContain(Body, logs.AllText);
     }
 
     private static async Task AssertReadUnavailableAsync(HttpResponseMessage response)

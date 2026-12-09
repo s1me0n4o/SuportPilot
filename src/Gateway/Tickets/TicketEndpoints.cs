@@ -58,14 +58,36 @@ public static partial class TicketEndpoints
         try
         {
             await store.AddAsync(ticket, timeout.Token);
-            await publisher.PublishAsync(
-                new TicketSubmitted(ticket.Id, ticket.TenantId, ticket.RequesterId, ticket.Subject, ticket.Body, ticket.CreatedAt),
-                timeout.Token);
         }
         catch (Exception exception) when (!requestAborted.IsCancellationRequested)
         {
             LogNotAccepted(loggerFactory.CreateLogger(LoggerCategory), exception, ticket.TenantId, ticket.Id);
             return Results.Problem(title: UnavailableTitle, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        // The stored row is the outbox entry (published_at NULL): from here on the ticket is accepted. When the inline
+        // publish or the mark fails, the outbox relay publishes it later, so the client still gets 202 and does not retry
+        // (a retry would create a second ticket).
+        var published = false;
+        try
+        {
+            await publisher.PublishAsync(
+                new TicketSubmitted(ticket.Id, ticket.TenantId, ticket.RequesterId, ticket.Subject, ticket.Body, ticket.CreatedAt),
+                timeout.Token);
+            published = true;
+            await store.MarkPublishedAsync(ticket.Id, timeProvider.GetUtcNow(), timeout.Token);
+        }
+        catch (Exception exception) when (!requestAborted.IsCancellationRequested)
+        {
+            var logger = loggerFactory.CreateLogger(LoggerCategory);
+            if (published)
+            {
+                LogNotMarked(logger, ticket.TenantId, ticket.Id, exception.GetType().FullName);
+            }
+            else
+            {
+                LogNotPublished(logger, ticket.TenantId, ticket.Id, exception.GetType().FullName);
+            }
         }
 
         return Results.Accepted($"{Path}/{ticket.Id}", new SubmitTicketResponse(ticket.Id, ticket.Status.ToString()));
@@ -108,6 +130,14 @@ public static partial class TicketEndpoints
     // Logs ids only: never the subject or body.
     [LoggerMessage(Level = LogLevel.Error, Message = "Ticket {TicketId} for tenant {TenantId} could not be accepted.")]
     private static partial void LogNotAccepted(ILogger logger, Exception exception, string tenantId, Guid ticketId);
+
+    // Logs ids and the exception type only: never the subject, body or exception message.
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Ticket {TicketId} for tenant {TenantId} was stored but not published ({ErrorType}); the outbox relay will publish it.")]
+    private static partial void LogNotPublished(ILogger logger, string tenantId, Guid ticketId, string? errorType);
+
+    // Logs ids and the exception type only: never the subject, body or exception message.
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Ticket {TicketId} for tenant {TenantId} was published but not marked ({ErrorType}); the outbox relay may publish it again.")]
+    private static partial void LogNotMarked(ILogger logger, string tenantId, Guid ticketId, string? errorType);
 
     // Logs ids and the exception type only: never the answer or the exception message.
     [LoggerMessage(Level = LogLevel.Error, Message = "Ticket {TicketId} for tenant {TenantId} could not be read ({ErrorType}).")]

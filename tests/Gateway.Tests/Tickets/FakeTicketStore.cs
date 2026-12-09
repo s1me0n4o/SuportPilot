@@ -6,6 +6,8 @@ namespace SupportPilot.Gateway.Tests.Tickets;
 /// <summary>
 /// In-memory <see cref="ITicketStore"/> that records calls, and can throw or wait until cancelled
 /// (both <see cref="AddAsync"/> and <see cref="GetAsync"/>). <see cref="GetAsync"/> returns <see cref="GetResult"/>.
+/// <see cref="MarkPublishedAsync"/> records each call with its <see cref="CallSequence"/> and throws
+/// <see cref="MarkPublishedException"/> when it is set.
 /// </summary>
 internal sealed class FakeTicketStore : ITicketStore
 {
@@ -24,6 +26,10 @@ internal sealed class FakeTicketStore : ITicketStore
     public TicketView? GetResult { get; init; }
 
     public ConcurrentQueue<(Guid Id, string TenantId)> GetCalls { get; } = new();
+
+    public Exception? MarkPublishedException { get; init; }
+
+    public ConcurrentQueue<(Guid Id, DateTimeOffset PublishedAt, long Sequence)> MarkPublishedCalls { get; } = new();
 
     public async Task AddAsync(Ticket ticket, CancellationToken cancellationToken)
     {
@@ -71,5 +77,12 @@ internal sealed class FakeTicketStore : ITicketStore
         }
 
         return GetResult;
+    }
+
+    public Task MarkPublishedAsync(Guid id, DateTimeOffset publishedAt, CancellationToken cancellationToken)
+    {
+        MarkPublishedCalls.Enqueue((id, publishedAt, CallSequence.Next()));
+
+        return MarkPublishedException is null ? Task.CompletedTask : Task.FromException(MarkPublishedException);
     }
 }
