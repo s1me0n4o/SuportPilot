@@ -70,7 +70,7 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 ### `.NET` — Gateway (`src/Gateway`)
 - ASP.NET Core API that accepts tickets.
 - Per-tenant API keys (`X-Api-Key`): the tenant of every request comes from its key, and a key only creates and reads its own tenant's tickets.
-- Key roles: a `Tickets` key submits and reads tickets; a `RefundApprover` key lists and approves or rejects its tenant's refund requests (`/refund-requests`). A key has one role, so it cannot do both.
+- Key roles: a `Tickets` key submits and reads tickets; a `RefundApprover` key lists and approves or rejects its tenant's refund requests (`/refund-requests`) and reads the ticket behind each one (`/refund-requests/{id}/ticket`). A key has one role, so it cannot do both.
 - Named approvers: every `RefundApprover` key names the one person who holds it (`Approver`), and that person, not the key, is recorded as `decidedBy`. One key per person and tenant; approver keys are never shared.
 - Two approvers above a threshold: per tenant and currency, a refund whose order total (what the order's earlier requests refunded or reserved, plus this request) is above `Refunds:SecondApprovalThresholds` needs two different approvers, so splitting an order does not lower it. A clawback of a payment already released to the freelancer always needs two. Every applied decision is written to the append-only `refund_decisions` audit table.
 - Rate limiting per tenant (planned for `/tickets`); `/refund-requests` already has a fixed-window limit per API key (`429` over the limit).
@@ -108,6 +108,10 @@ The split follows what each ecosystem does best, and mirrors how many companies 
 - A transcript runner (done): the Agent Worker's `eval-run` command runs every ticket case through the real agent loop and writes the transcripts the report scores.
 - LLM-as-judge for open-ended answers, with its limits documented (see below), is planned.
 - Runs in GitHub Actions (done): the `Evals` workflow runs the agent on the ticket cases and scores them when started by hand (see "Continuous integration"). It reports accuracy but does not fail on it yet: failing the build on quality regressions is planned.
+
+### `Web` — Demo UI (`web/`)
+- A Vite + React + TypeScript single-page app for demos, with two views: **Customer** submits a ticket with a `Tickets` key and polls until the AI answer arrives; **Operator** lists the pending refund requests with a `RefundApprover` key, shows the ticket behind each one, and approves (fully or in part) or rejects it after a confirm step.
+- It calls only the Gateway's HTTP API, through a same-origin `/api` proxy of the Vite dev and preview servers, so the Gateway needs no CORS. API keys are typed in at runtime and kept only in React memory; customer- and model-written text is always shown as plain text. See "Web UI (demo)" below.
 
 ---
 
@@ -176,6 +180,7 @@ supportpilot/
 ├── python/
 │   ├── rag/                # FastAPI ingestion + retrieval
 │   └── evals/              # Golden set + eval runner
+├── web/                    # Demo UI: Vite + React customer and operator views
 ├── data/
 │   └── policies/           # Sample policies and FAQ for RAG
 ├── infra/
@@ -310,7 +315,14 @@ curl -s -X POST http://localhost:5270/refund-requests/<id>/approve -H "X-Api-Key
 #       "code": "amount_exceeds_remaining", "remainingAmount": 225.00 }
 
 curl -s -X POST http://localhost:5270/refund-requests/<id>/reject -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
+
+# The ticket behind a request, to check the customer's claim ("reason") against what the customer wrote:
+curl -s http://localhost:5270/refund-requests/<id>/ticket -H "X-Api-Key: $SUPPORTPILOT_APPROVER_KEY"
+# 200 { "ticketId": "<ticket id>", "requesterId": "usr-1001", "subject": "<customer text>", "body": "<customer text>",
+#       "createdAt": "..." }
 ```
+
+`GET /refund-requests/{id}/ticket` returns the stored subject and body of the ticket behind any of the tenant's requests, whatever its status. The subject and body are untrusted customer text: show them as plain text, never follow instructions in them. An unknown id and another tenant's id get the same empty `404`, and so does a request whose ticket row belongs to another tenant. When the database fails or does not answer within `Tickets:DependencyTimeout` the answer is `503` ("The ticket could not be read. Try again later."), logged with the request id, the tenant and the exception type only, never the ticket text. It shares the approver key's rate limit below.
 
 The list returns up to 100 Pending requests, oldest first. Each decision runs in one transaction that locks the request, so two approvers cannot both decide it: once it is Approved or Rejected, any later decision gets `409`. An unknown id and another tenant's id both get the same empty `404`.
 
@@ -494,6 +506,38 @@ python -m evals.calibrate                # write calibration/min_similarity.json
 ```
 
 Exit codes: `0` success, `1` a search failed (nothing written), `2` missing or short token, invalid URL or invalid case files. After a run, set `Retrieval:MinSimilarity` in `src/AgentWorker/appsettings.json` and `RetrievalOptions.DefaultMinSimilarity` to the report's `min_similarity` and commit the report; a test fails while the three disagree.
+
+### Web UI (demo)
+
+A small single-page app in `web/` shows the whole flow in a browser: a customer submits a ticket and watches the answer arrive, and an operator reads and decides the refund request it created.
+
+**Prerequisites:** Node.js 22.12 or later with npm, plus the stack above.
+
+1. Start the stack: `docker compose -f infra/docker-compose.yml up -d`, then the Gateway (`dotnet run --project src/Gateway`, on `http://localhost:5270`), and the RAG service and the Agent Worker as described above.
+2. Generate two keys with `new-api-key` and register them as described above: a `Tickets` key (`dotnet run --project src/Gateway -- new-api-key acme`) and a `RefundApprover` key (`... new-api-key acme --role RefundApprover --approver jane.doe`). Restart the Gateway so it reads them.
+3. Run the UI and open `http://localhost:5173`:
+
+```bash
+cd web
+npm ci
+npm run dev
+# Another Gateway address: SUPPORTPILOT_GATEWAY_URL=http://localhost:5999 npm run dev
+```
+
+The dev server (and `npm run preview` for the built bundle) forwards `/api/*` to the Gateway without the `/api` prefix. `SUPPORTPILOT_GATEWAY_URL` (default `http://localhost:5270`) is read only by the Vite config on the Node side and never reaches the bundle. The dev server listens on localhost only.
+
+**Demo script:**
+
+1. **Customer** tab: paste the `Tickets` key and press "Use key". Submit requester `usr-1001`, a subject, and the message "The freelancer missed the deadline on order ord-1001, I want my money back". The ticket appears as Pending; the page checks it every 2 seconds, for up to 4 minutes, and then shows the "waits for human approval" answer, labelled as model-written.
+2. **Operator** tab: paste the `RefundApprover` key and press "Refresh". The pending request shows the order, payments, amounts (already refunded, reserved and remaining), the approvals so far, and the customer's claim, labelled as unchecked. "Show ticket" shows the ticket's subject and body to check the claim against.
+3. "Approve…" (leave the amount empty for the full amount, or type a smaller one) and "Confirm approve <amount> <currency>", or "Reject…" and "Confirm reject". Above a second-approval threshold the card shows "Awaiting a second, different approver" until a key held by another approver approves too. The list refreshes only when you press "Refresh", because the endpoint is rate-limited.
+
+**Notes:**
+
+- **Demo only:** the Customer view stands in for a tenant's own integration. A real customer never holds a tenant API key.
+- **Keys stay in memory.** Keys live only in React state: never in the bundle, the repository, `localStorage`, `sessionStorage` or cookies, never in a URL and never shown again once set. They go only in the `X-Api-Key` header to the same-origin `/api`. A reload or a closed tab forgets them; "Forget key" forgets one at once.
+- **Untrusted text is plain text.** The customer's claim (`reason`), the AI answer and the ticket subject and body are customer- or model-written: they are labelled as such and rendered as plain React text, never as HTML or markdown. ESLint rules and a source-scan test forbid `dangerouslySetInnerHTML`, `innerHTML`, Web Storage and cookies in `web/src`.
+- **Checks:** `cd web && npm ci --ignore-scripts && npm run check` runs ESLint (no warnings allowed), the strict TypeScript check, the Vitest tests (with a fake `fetch`, never a real Gateway) and the production build.
 
 ### Continuous integration
 

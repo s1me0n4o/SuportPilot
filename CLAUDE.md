@@ -16,11 +16,13 @@
 - Run the tests before calling a task done, and report the result honestly, failures included.
 - .NET: xUnit, in a `*.Tests` project next to the project it tests (for example `src/Gateway` → `tests/Gateway.Tests`).
 - Python: pytest, in a `tests/` folder inside each package (`python/rag/tests`, `python/evals/tests`).
+- Web: Vitest + Testing Library in `web/tests` (mirroring `web/src`), with a fake `fetch`: never a real Gateway.
 - Unit tests never call a real LLM or external service: use fakes or mocks. Real calls belong only in the eval harness.
 
 ## Validation
 
 - Run all checks: `bash factory/checks.sh .` — builds and tests the .NET solution and every `python/*` package with a `tests/` folder.
+- Web: `cd web && npm ci --ignore-scripts && npm run check` (lint, strict typecheck, tests, build; Node 22.12+). `checks.sh` runs it once its web step is on `main`.
 - Setup: the .NET 9 SDK (NuGet restore happens in `dotnet build`) and Python 3.12+ with `pytest` installed (`python -m pip install pytest`). Then run `bash factory/checks.sh .`.
 
 ## Factory
